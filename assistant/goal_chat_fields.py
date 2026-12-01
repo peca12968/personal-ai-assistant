@@ -57,6 +57,8 @@ _ASSIGNMENT = re.compile(rf'(?P<label>「{_LABEL}」|{_LABEL}?)(?P<verb>{_CORREC
 _FORMAL = re.compile(r'^正式(?:更正|確認)\s*[：:]\s*')
 _RETRACT = re.compile(rf'撤回(?:先前|之前)?(?:對)?[「]?(?P<label>{_LABEL}?)[」]?(?:的)?(?:正式)?確認')
 _BARE = re.compile(r'(?P<explicit>(?:正式)?(?:確定|確認)(?:寫|用|為|是)\s*)?(?P<value>.+)')
+_HEADER_CHANGES = {'改為', '改成', '改用'}
+PROJECTION_VERSION = 2
 
 
 def requested_field(text):
@@ -212,8 +214,61 @@ def _record_value(content, field, scope, prefixes, *, reply, shared_field):
     return None
 
 
-def project(db, gid, objective, step_count, requested, *, selected_scope=None, through=None):
+def _guidance_value(content, field, scope, prefixes, *, shared_field):
+    """Treat complete clauses in one saved guidance note as independent field records."""
+    clauses = goal_guidance_sources.standalone_clauses(content)
+    if len(clauses) <= 1 or _NONOPERATIVE.search(content.strip()):
+        return _record_value(content, field, scope, prefixes, reply=False, shared_field=shared_field)
+    formal_note = bool(_FORMAL.match(clauses[0][1]))
+    outcomes = set()
+    for _, clause, inquiry in clauses:
+        if not inquiry and _NONOPERATIVE.search(clause):
+            continue
+        formal = _FORMAL.match(clause)
+        core = clause[formal.end():] if formal else clause
+        assignment = _ASSIGNMENT.fullmatch(core)
+        if inquiry or not (assignment or _RETRACT.fullmatch(core)):
+            # Keep the earlier uncertainty behavior if the sentence can qualify
+            # the apparent corrections rather than state an independent fact.
+            return _record_value(content, field, scope, prefixes, reply=False, shared_field=shared_field)
+        if formal_note and not formal and assignment and assignment['verb'] in _HEADER_CHANGES:
+            clause = '正式更正：' + clause
+        if outcome := _record_value(clause, field, scope, prefixes, reply=False, shared_field=shared_field):
+            outcomes.add(outcome)
+    if len(outcomes) > 1:
+        return 'unverified', None
+    return next(iter(outcomes), None)
+
+
+def check_saved_reply(db, gid, step_count, requested):
+    """Check a whole answer without projecting the contents of any other note."""
+    notes, = db.execute('SELECT notes FROM autonomous_goals WHERE id=?', (gid,)).fetchone()
+    try:
+        replies = goal_reply_sources.read(db, gid, notes, include_positions=True)
+        guidance = goal_guidance_sources.read(db, gid, notes, step_count)
+    except ValueError:
+        return {'status': 'unverified'}
+    for row in reversed(replies):
+        if row['answer'] == requested:
+            return {'status': 'saved', 'citation': row['citation'], 'sha256': row['sha256']}
+    # Legacy notes can contain replies without a source record. A negative
+    # result requires every character to belong to a verified note.
+    spans = [(r['notes_start'], len(goal_reply_sources.note(r['question'], r['answer']))) for r in replies]
+    spans.extend((r['notes_start'], len(goal_guidance_sources.note(r['content'], r['steps_seen'], r['recorded_at'])))
+                 for r in guidance)
+    end = 0
+    for start, length in sorted(spans):
+        if start != end:
+            return {'status': 'unverified'}
+        end += length
+    return {'status': 'no_exact_match' if end == len(notes) else 'unverified'}
+
+
+def project(db, gid, objective, step_count, requested, *, selected_scope=None, through=None,
+            version=PROJECTION_VERSION):
     """Project one literal and its source fingerprint, without replaying goal notes."""
+    if type(version) is not int or version not in (1, PROJECTION_VERSION):
+        raise ValueError('比較欄值的核對版本不符。')
     result = {'goal_id': gid, 'field': requested, 'status': 'unverified'}
     notes, = db.execute('SELECT notes FROM autonomous_goals WHERE id=?', (gid,)).fetchone()
     last_step, note_length = through if through is not None else (step_count, len(notes))
@@ -252,8 +307,13 @@ def project(db, gid, objective, step_count, requested, *, selected_scope=None, t
     records = [(row, row['answer'], True) for row in replies if row['ask_sequence'] in sequences
                and row['notes_start'] < note_length]
     records.extend((row, row['content'], False) for row in guidance if row['notes_start'] < note_length)
+    shared_field = len(groups) > 1
     for row, content, reply in sorted(records, key=lambda item: item[0]['notes_start'], reverse=True):
-        if outcome := _record_value(content, field, scope, prefixes, reply=reply, shared_field=len(groups) > 1):
+        if reply or version == 1:
+            outcome = _record_value(content, field, scope, prefixes, reply=reply, shared_field=shared_field)
+        else:
+            outcome = _guidance_value(content, field, scope, prefixes, shared_field=shared_field)
+        if outcome:
             state, value = outcome
             if state == 'confirmed':
                 return {**result, 'status': state, 'value': value, 'citation': row['citation'],

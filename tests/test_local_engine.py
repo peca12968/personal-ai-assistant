@@ -78,6 +78,20 @@ class LocalEngineTests(unittest.TestCase):
         self.engine = LocalEngine(self.root, timeout=3, recover_chat_budget=True)
         self.assertEqual(json.loads(self.invoke(code, prompt)), [REQUEST_SCHEMA, prompt])
 
+    def test_worker_reports_the_measured_budget_error_and_rejects_forged_counts(self):
+        for count, expected in ((25800, 'local_input_too_large'), (12, 'invalid_response'), (True, 'invalid_response')):
+            with self.subTest(count=count):
+                result = {'schema': 'local_inference_result_v1', 'status': 'failed',
+                          'code': 'input_too_large', 'input_tokens': count}
+                code = (f'import json,sys\nfrom pathlib import Path\n'
+                        f'result={result!r}\n' + WRITE + '\nraise SystemExit(1)')
+                with self.assertRaises(EngineError) as failure:
+                    self.invoke(code)
+                self.assertEqual(failure.exception.code, expected)
+                if expected == 'local_input_too_large':
+                    self.assertIn('25,800 tokens', str(failure.exception))
+                    self.assertIn('24,576 tokens', str(failure.exception))
+
     def test_role_control_tokens_are_rejected_before_applying_template(self):
         from assistant.local_worker import Failure, encode_request, request_messages
         class Tokenizer:
@@ -146,7 +160,9 @@ class LocalEngineTests(unittest.TestCase):
         command = [sys.executable, '-m', 'assistant', '--data-dir', str(self.root/'cli')]
         for options, code in (
             (['--engine','local','--doctor'], 0),
-            (['--local-experiment','fixture','--doctor'], 2),
+            (['--doctor'], 0),
+            (['--engine','codex','--local-experiment','fixture','--doctor'], 2),
+            (['--local-experiment','../escape','--doctor'], 1),
             (['--engine','local','--improve','example'], 2),
             (['--engine','local','--local-experiment','../escape','--doctor'], 1),
         ):
@@ -231,7 +247,8 @@ class LocalEngineTests(unittest.TestCase):
                     yield child
                     yield from descendants(child)
             labels = [str(widget.cget('text')) for widget in descendants(root) if isinstance(widget, ttk.Button)]
-            self.assertIn('自我改進（Codex）', labels)
+            self.assertIn('本機模型學習', labels)
+            self.assertNotIn('自我改進（Codex）', labels)
             show_context(root, store, answer['id'])
             for window in root.winfo_children():
                 if isinstance(window, tk.Toplevel):
@@ -265,17 +282,24 @@ class LocalEngineTests(unittest.TestCase):
         base = self.root/'data/learning/models/Qwen3-4B'/('a'*40)
         base.mkdir(parents=True)
         asset = base/'model.safetensors'; asset.write_bytes(b'fixture-weights')
+        tokenizer = base/'tokenizer.json'; tokenizer.write_bytes(b'fixture-tokenizer')
         manifest = {'model_id':'Qwen/Qwen3-4B', 'revision':'a'*40,
-                    'files':[{'name':asset.name, 'bytes':asset.stat().st_size, 'sha256':file_hash(asset)}]}
+                    'files':[{'name':file.name, 'bytes':file.stat().st_size, 'sha256':file_hash(file)}
+                             for file in (asset, tokenizer)]}
         path = self.root/'scripts/learning/model.json'; path.parent.mkdir(parents=True)
         path.write_text(json.dumps(manifest), encoding='utf-8')
         with patch.object(local_models, 'ROOT', self.root):
             selected = local_models.select()
             self.assertEqual(local_models.verify_assets(selected), (base, None))
             asset.write_bytes(b'changed-weights')
+            self.assertEqual(local_models.verify_base_assets(tokenizer_only=True), base)
             with self.assertRaises(ValueError):
                 local_models.verify_assets(selected)
             asset.write_bytes(b'fixture-weights')
+            tokenizer.write_bytes(b'changed-tokenizer')
+            with self.assertRaises(ValueError):
+                local_models.verify_base_assets(tokenizer_only=True)
+            tokenizer.write_bytes(b'fixture-tokenizer')
             path.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
             with self.assertRaises(ValueError):
                 local_models.verify_assets(selected)

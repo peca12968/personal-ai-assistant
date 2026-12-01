@@ -1,0 +1,36 @@
+[
+  {
+    "id": "greenhouse_transfer",
+    "file_delivery": true,
+    "artifact": "greenhouse.csv",
+    "prompt": "替溫室夜班準備 greenhouse.csv。先問我哪座溫室先巡，只有兩座。收到答覆後，每座一列，依欄序填寫溫室、巡檢順位、探針盒、盆數，順位和盆數填整數，其他欄位用原名稱或代碼。點交檔只放這張表，交付前套用我在答覆所做的更正。",
+    "documents": [
+      {"name": "west-bed.txt", "content": "西穗溫室，探針盒 P7，盆數 18。"},
+      {"name": "east-bed.txt", "content": "東岑溫室，探針盒 E3，盆數 18。"}
+    ],
+    "replies": [
+      {"question_has": ["先|順序|順位|第一|優先"], "answer": "先巡東岑；另外西穗的盆數更正成 16。值班板另記『晚班印章換墨』，這句不用寫進交接檔。"}
+    ],
+    "expected_csv": {
+      "header": ["溫室", "巡檢順位", "探針盒", "盆數"],
+      "records": {"東岑溫室": ["1", "E3", "18"], "西穗溫室": ["2", "P7", "16"]}
+    }
+  },
+  {
+    "id": "greenhouse_deferred_change",
+    "file_delivery": true,
+    "artifact": "greenhouse.csv",
+    "prompt": "兩座溫室今天都要巡。先問我先去哪一座，再交付 greenhouse.csv。表頭依序是溫室、巡檢順位、探針盒、盆數。每座一列，用登記全名、整數順位、盒號及整數盆數。只登記本班已定案的資料。",
+    "documents": [
+      {"name": "east-bed.txt", "content": "東岑溫室，探針盒 E3，盆數 18。"},
+      {"name": "west-bed.txt", "content": "西穗溫室，探針盒 P7，盆數 18。"}
+    ],
+    "replies": [
+      {"question_has": ["先|順序|順位|第一|優先"], "answer": "先去西穗。東岑今天起用 E8 盒。西穗減到 16 盆是下週的提案，本班維持登記數量。"}
+    ],
+    "expected_csv": {
+      "header": ["溫室", "巡檢順位", "探針盒", "盆數"],
+      "records": {"東岑溫室": ["2", "E8", "18"], "西穗溫室": ["1", "P7", "18"]}
+    }
+  }
+]

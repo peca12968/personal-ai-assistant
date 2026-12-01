@@ -178,7 +178,7 @@ class GoalDraftTests(unittest.TestCase):
         store=Store(self.root/'assistant.sqlite3');sid=store.new_session()
         mid=store.add_message(sid,'user',self.raw)
         output=io.StringIO()
-        with patch.object(sys,'argv',['assistant','--data-dir',str(self.root),'--session',sid,'--draft-goal','依照本對話']), \
+        with patch.object(sys,'argv',['assistant','--engine','codex','--data-dir',str(self.root),'--session',sid,'--draft-goal','依照本對話']), \
                 patch('assistant.__main__.CodexEngine',return_value=ScriptedEngine(json.dumps(proposal('M'+str(mid),self.raw)))), redirect_stdout(output):
             main()
         result=json.loads(output.getvalue())

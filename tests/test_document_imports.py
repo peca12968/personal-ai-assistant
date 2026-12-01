@@ -51,6 +51,24 @@ class DocumentImportTests(unittest.TestCase):
             return operation(*args,**kwargs)
         return gated,entered,release
 
+    def test_web_copy_does_not_advertise_a_desktop_reload_path(self):
+        uploaded = self.store.import_document_bytes(self.sid, 'browser.txt', b'web copy')
+        local = self.store.attach_document(self.sid, self.file('local.txt'))
+        view = DocumentWindow(self.root, self.store, self.sid)
+        view.window.withdraw()
+        with patch.object(view, 'import_paths') as import_paths:
+            view.listing.selection_set(str(uploaded['id']))
+            view.select()
+            self.assertEqual(str(view.reload_btn['state']), 'disabled')
+            self.assertIn('網頁匯入的副本', view.detail.get('1.0', 'end'))
+            view.reload()
+            import_paths.assert_not_called()
+            view.listing.selection_set(str(local))
+            view.select()
+            self.assertEqual(str(view.reload_btn['state']), 'normal')
+            view.reload()
+            import_paths.assert_called_once()
+
     def test_background_pdf_import_keeps_tk_responsive_and_owns_terminal_result(self):
         source=self.file('source.pdf',example());view=DocumentWindow(self.root,self.store,self.sid);view.window.withdraw()
         operation,entered,release=self.gate(self.store.attach_document)

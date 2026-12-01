@@ -109,6 +109,11 @@ def _snapshot(db, sid, gid, *, include_reply_positions=False, include_work_plan=
         current_sources = plan_goal['sources'] if review['sources_match'] else None
         if plan := work_plan.for_goal(plan_goal, current_sources):
             result['work_plan'] = plan
+        if goal['status'] != 'report_ready' and 'partial_result' not in goal:
+            for step in reversed(plan_goal['steps']):
+                if partial := goal_partials.saved(step['action'], step['observation']):
+                    result['historical_partial'] = partial
+                    break
     if options:
         result['question_withdrawal'] = options
     if colloquial_question:
@@ -126,8 +131,20 @@ def _snapshot(db, sid, gid, *, include_reply_positions=False, include_work_plan=
             correction_target = goal_required_supplement.correction_targets(scope_goal, steps[-1])
         if plan_supplement or ordinary_target or correction_target:
             files = signature(db.execute('SELECT id,name,sha256 FROM documents WHERE session_id=? ORDER BY id', (sid,)))
-            if goal_sources.matching_scope(original, files, scoped=True) and (
-                    correction_target or any(row not in original for row in files)):
+            matching = goal_sources.matching_scope(original, files, scoped=True)
+            additions = [row for row in files if row not in original]
+            if matching and include_work_plan:
+                if plan_supplement:
+                    lengths = {row['id']: len(row['content'].splitlines()) for row in db.execute(
+                        'SELECT id,content FROM documents WHERE session_id=?', (sid,))}
+                    ranges = work_plan.missing_supplement_ranges(steps, lengths)
+                elif ordinary_target:
+                    ranges = ordinary_target
+                else:
+                    ranges = [tuple(step['action']['args']['missing'][key] for key in document_ranges.BATCH_FIELDS)
+                              for step in correction_target]
+                result['pending_supplement'] = {'documents': additions, 'ranges': ranges}
+            if matching and (correction_target or additions):
                 if plan_supplement:
                     result['plan_document_supplement'] = True
                 elif correction_target:
@@ -170,10 +187,73 @@ def _snapshot(db, sid, gid, *, include_reply_positions=False, include_work_plan=
     return result
 
 
-def snapshot(store, sid, gid, *, include_work_plan=False):
+def snapshot(store, sid, gid, *, include_work_plan=False, active_session=False):
     with store.connect() as db:
         db.execute('BEGIN')
+        if active_session:
+            from .chat_history import assert_active
+            assert_active(db, sid)
         return _snapshot(db, sid, gid, include_work_plan=include_work_plan)
+
+
+def delivery_retry(db, checked):
+    from . import goal_artifact_manifest, goal_calculation, goal_delivery_attempts
+
+    goal = checked['goal']
+    gid = goal['id']
+    if (goal['status'] not in ('paused', 'running', 'failed') or not checked['sources_match']
+            or checked['step_count'] >= MAX_STEPS or not artifacts.enabled(db, gid)):
+        return None
+    conditions = work_plan.conditions(_condition_goal(db, goal, goal['notes']))
+    if prepared := goal_delivery_attempts.retry(db, checked, conditions):
+        try:
+            goal_artifact_manifest.check(goal_artifact_manifest.saved_plan(db, goal, checked['step_count']),
+                                         prepared['action']['args']['filenames'])
+        except ValueError:
+            return None
+        return prepared
+    if goal['status'] != 'paused':
+        return None
+    step = db.execute('''SELECT sequence,action_json,observation_json FROM autonomous_steps WHERE goal_id=?
+        ORDER BY sequence DESC LIMIT 1''', (gid,)).fetchone()
+    if step is None:
+        return None
+    sequence, raw_action, raw_observation = step
+    observed = json.loads(raw_observation)
+    if (json.loads(raw_action).get('tool') != 'invalid' or observed.get('error_phase') != 'execution'
+            or not observed.get('artifact_conflicts')
+            or observed.get('goal_conditions_sha256') != conditions):
+        return None
+    try:
+        action = observed['failed_action']
+        if action['tool'] != 'deliver':
+            return None
+        names = artifacts.validate_names(action['args']['filenames'])
+        goal_artifact_manifest.check(goal_artifact_manifest.saved_plan(db, goal, checked['step_count']), names)
+        conflicts = artifacts.validate_names(observed['artifact_conflicts'])
+        files = {row['file_key']: row for row in db.execute(
+            'SELECT * FROM autonomous_artifacts WHERE goal_id=?', (gid,))}
+        digests = {}
+        for name in names:
+            record = files[name.casefold()]
+            artifacts._saved_bytes(record)
+            digests[record['file_key']] = record['sha256']
+        if not {name.casefold() for name in conflicts} <= digests.keys():
+            return None
+        if observed.get('delivery_intent', digests) != digests:
+            return None
+        candidate = observed.get('delivery_candidate')
+        if candidate is None:
+            if goal_calculation.required(goal['objective']):
+                return None
+            candidate = action
+        if candidate['tool'] != 'deliver' or candidate['args']['filenames'] != names:
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    raw_key = json.dumps([checked['fingerprint'], sequence, raw_observation, digests], sort_keys=True)
+    return {'token': hashlib.sha256(raw_key.encode('utf-8')).hexdigest(), 'sequence': sequence,
+            'action': action, 'candidate': candidate, 'digests': digests}
 
 
 def eligibility(value):
@@ -717,21 +797,50 @@ def _save_filename_guidance(db, current, notes):
     return _save_plan_scope_change(db, current, notes, delivery, filename_guidance=choice)
 
 
-def save(store, sid, gid, content, *, expected_fingerprint):
+def save(store, sid, gid, content, *, expected_fingerprint, active_session=False, confirmation_only=False,
+         supplement_only=False, scoped_csv_only=False, manifest_only=False):
     content = text(content,4000)
     if not isinstance(expected_fingerprint,str) or not re.fullmatch('[0-9a-f]{64}',expected_fingerprint):
         raise ValueError('需要讀取目標時的指紋，請重新載入。')
     with lease(store,gid), store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
+        if active_session:
+            from .chat_history import assert_active
+            assert_active(db, sid)
         current = _snapshot(db, sid, gid, include_reply_positions=True)
         if current['fingerprint'] != expected_fingerprint:
             raise StaleGuidance('目標或來源已有變更，請重新載入並核對；未保存補充。')
+        if current['goal']['status'] == 'running':
+            from . import goal_delivery_attempts
+            # The caller holds the goal lease. A checked pending intent identifies where it stopped.
+            if goal_delivery_attempts.prepared(db, current):
+                db.execute("UPDATE autonomous_goals SET status='paused',notice=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                           ('上次交付已中斷，請依目前工作內容接續。', gid))
+                current = _snapshot(db, sid, gid, include_reply_positions=True)
+        from .goal_stage_field_revisions import is_revision
+        if is_revision(db, gid):
+            raise ValueError('已選定的修正版依原來源交付。若要再更正，請從交付版本選擇新版欄位來源。')
+        from . import goal_artifact_fields
+        assignments = goal_artifact_fields.scoped_assignments(content)
+        if scoped_csv_only and not assignments:
+            raise ValueError('請提供有效的文件行、品項、欄名和新值。')
+        if assignments:
+            goal_artifact_fields.validate_targets(db, sid, json.loads(current['goal']['sources_json']), assignments)
+        if artifacts.enabled(db, gid):
+            from . import goal_artifact_manifest
+            goal_artifact_manifest.validate_update(current['goal'], content, explicit=manifest_only)
+        elif manifest_only:
+            raise ValueError('目前目標尚未啟用檔案交付。')
         if current['goal']['status'] == 'needs_input' and work_plan_scope.pending_confirmation_target(_steps(db, gid)):
             raise ValueError('請先在目前問題指定要更正的欄位，或回答「都不改」。')
         plan_supplement = current.get('plan_document_supplement') and content.startswith('補件')
         mapped = goal_sources.is_plan_mapping(content)
         required_paths = current.keys() & {'required_document_supplement', 'required_supplement_correction'}
         required_supplement = bool(required_paths) and mapped
+        if supplement_only:
+            goal_sources.plan_mapping(content)
+            if not (plan_supplement or required_supplement):
+                raise ValueError('目前提問無法綁定這份補件。請核對目標、原文件及已匯入的補件。')
         if current['goal']['status'] == 'needs_input' and mapped and not (plan_supplement or required_supplement):
             raise ValueError('目前提問無法用這筆補件撤下。請核對提問、缺行與目前補件。')
         allowed, reason = eligibility(current)
@@ -761,6 +870,8 @@ def save(store, sid, gid, content, *, expected_fingerprint):
             return _snapshot(db, sid, gid)
         if changed_confirmation := _save_plan_scope_change(db, current, notes, confirmation=True):
             return changed_confirmation
+        if confirmation_only:
+            raise ValueError('目前無法撤回這項答覆。請重新核對目標及待答問題。')
         if goal['status'] == 'report_ready' and not current.keys() & {
                 'reference_report', 'document_version_report', 'document_conflict_report', 'document_supplement'}:
             raise ValueError('請指明要撤回的原問句，或提供已核對答覆的原問句及新值。也可帶入成果建立下一階段。')

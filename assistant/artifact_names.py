@@ -282,14 +282,14 @@ def awaiting_confirmation(steps, expected):
         for step in steps if (pending := step['observation'].get('scope_reply', {}).get('filename_pending'))))
 
 
-def check_action(expected, action, *, pending=False):
+def check_action(expected, action, *, pending=False, companions=()):
     name = expected['filename']
     if pending and action['tool'] in {'write_artifact', 'deliver'}:
         raise ValueError('定稿檔名仍待確認。請先完成受更正影響的工作清單項目。')
-    if action['tool'] == 'deliver' and action['args']['filenames'] != [name]:
+    if action['tool'] == 'deliver' and action['args']['filenames'] != [name, *companions]:
         raise ValueError(f'使用者指定定稿檔名為「{name}」。請依目前指定檔名交付。')
     if (action['tool'] == 'write_artifact' and (expected['citation'].startswith('[補充#') or expected.get('verified_guidance'))
-            and action['args']['filename'] != name):
+            and action['args']['filename'] not in (name, *companions)):
         raise ValueError(f'請用已確認的定稿檔名「{name}」保存文件。')
 
 

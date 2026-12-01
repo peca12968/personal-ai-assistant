@@ -13,6 +13,7 @@ from .acceptance import strict_json
 from .engine import Assistant, EngineError, render_prompt
 from .documents import check_citations
 from .local_engine import LocalEngine
+from . import local_chat_budget
 from .store import Store
 
 ROOT=models.local_models.ROOT
@@ -20,6 +21,20 @@ PHASES=('baseline','candidate')
 POLICY={'comparison':'exact_visible_answer_v1','all_candidate_cases_required':True,
         'minimum_baseline_controls_correct':1,'at_least_one_target_improvement':True,
         'automatic_activation':False}
+COMPACT_POLICY = {**POLICY, 'static_instructions': 'compact_ordinary_text_v1'}
+
+
+def compact_input(prompt):
+    plan = local_chat_budget.recovery_plan(prompt, compare_personal_models=True)
+    # Documents and structured answer delivery have their own rules; keep the
+    # original input for those comparisons. No answer formatter runs here.
+    if plan is None or plan[1:] != (None, None) or '<|' in prompt.rpartition(local_chat_budget.DATA_BOUNDARY)[2]:
+        return prompt
+    return plan[0]
+
+
+def model_prompt(manifest, phase, case_id):
+    return manifest.get('model_prompts', manifest['prompts'])[phase][case_id]
 
 
 def sources():
@@ -66,7 +81,7 @@ def make_engine(manifest,phase,cls=LocalEngine,**kwargs):
     return engine
 
 
-def prepare(data_dir,candidate,cases,*,baseline=None):
+def prepare(data_dir,candidate,cases,*,baseline=None,compact_text=False):
     data_dir=Path(data_dir).resolve(); cases=suite(cases)
     candidate=models.select(data_dir,batch=batches.identifier(candidate))
     base=models.select(data_dir,batch=batches.identifier(baseline)) if baseline is not None else models.select(data_dir)
@@ -80,6 +95,8 @@ def prepare(data_dir,candidate,cases,*,baseline=None):
     manifest={'schema':'full_assistant_check_v1','id':check_id,'data_dir':str(data_dir),'suite':cases,
               'policy':POLICY,'sources':source_hashes,'selections':{'baseline':base,'candidate':candidate},
               'sessions':sessions,'contexts':{},'prompts':{},'database_files':{}}
+    if compact_text:
+        manifest.update(schema='full_assistant_check_v2', policy=COMPACT_POLICY, model_prompts={})
     for phase in PHASES:
         target=path/(phase+'.sqlite3')
         with fixture.connect() as source,closing(sqlite3.connect(target)) as destination: source.backup(destination)
@@ -87,6 +104,8 @@ def prepare(data_dir,candidate,cases,*,baseline=None):
         contexts={case['id']:Assistant(store,engine,allow_local_calculation=False,allow_local_transcription=False, allow_local_evidence=False).prepare_context(sessions[case['id']],case['question'].strip()) for case in cases['cases']}
         manifest['contexts'][phase]=contexts
         manifest['prompts'][phase]={key:render_prompt(value) for key,value in contexts.items()}
+        if compact_text:
+            manifest['model_prompts'][phase] = {key: compact_input(prompt) for key, prompt in manifest['prompts'][phase].items()}
         manifest['database_files'][phase]=models.file_hash(target)
     if sources()!=source_hashes: raise batches.Stale('準備期間程式已變更，沒有建立可執行驗收。')
     for name,h in source_hashes.items():
@@ -102,7 +121,11 @@ def prepare(data_dir,candidate,cases,*,baseline=None):
 def read_manifest(path,*,live=False):
     value=models.local_models.read_json(path/'manifest.json',32*1024*1024)
     keys={'schema','id','data_dir','suite','policy','sources','selections','sessions','contexts','prompts','database_files'}
-    if not isinstance(value,dict) or set(value)!=keys or value['schema']!='full_assistant_check_v1' or value['policy']!=POLICY:
+    compact = isinstance(value, dict) and value.get('schema') == 'full_assistant_check_v2'
+    if compact:
+        keys.add('model_prompts')
+    if (not isinstance(value,dict) or set(value)!=keys or value['schema'] not in ('full_assistant_check_v1','full_assistant_check_v2')
+            or value['policy'] != (COMPACT_POLICY if compact else POLICY)):
         raise ValueError('完整助理驗收規約不符。')
     if value['id']!=path.name or value['data_dir']!=str(path.parents[2]): raise ValueError('驗收位置與凍結資料目錄不符。')
     if value['suite']!=suite(value['suite']): raise ValueError('驗收題庫不是完整規約。')
@@ -111,7 +134,7 @@ def read_manifest(path,*,live=False):
             or any(not isinstance(sid,str) for sid in value['sessions'].values())
             or len(set(value['sessions'].values()))!=len(ids)): raise ValueError('驗收會話不完整。')
     for sid in value['sessions'].values(): batches.identifier(sid)
-    for name in ('selections','contexts','prompts','database_files'):
+    for name in ('selections','contexts','prompts','database_files') + (('model_prompts',) if compact else ()):
         if not isinstance(value[name],dict) or set(value[name])!=set(PHASES): raise ValueError('驗收階段不完整。')
     if not isinstance(value['sources'],dict) or not value['sources'] or any(not isinstance(h,str) or not re.fullmatch('[0-9a-f]{64}',h) for h in value['sources'].values()):
         raise ValueError('驗收程式指紋不符。')
@@ -119,6 +142,8 @@ def read_manifest(path,*,live=False):
         if (not isinstance(value['contexts'][phase],dict) or not isinstance(value['prompts'][phase],dict)
                 or set(value['contexts'][phase])!=ids or set(value['prompts'][phase])!=ids):
             raise ValueError('驗收問題／完整提示不完整。')
+        if compact and (not isinstance(value['model_prompts'][phase], dict) or set(value['model_prompts'][phase]) != ids):
+            raise ValueError('模型輸入清單不完整。')
         try: description=models.description(value['selections'][phase])
         except (KeyError,TypeError,AttributeError): raise ValueError('驗收模型選擇格式不符。') from None
         for row in value['suite']['cases']:
@@ -126,6 +151,14 @@ def read_manifest(path,*,live=False):
             if not isinstance(ctx,dict) or ctx.get('current_request')!=row['question'].strip() or ctx.get('engine_selection')!=description:
                 raise ValueError('驗收問題或引擎背景不一致。')
             if not isinstance(value['prompts'][phase][row['id']],str): raise ValueError('驗收提示需為文字。')
+            if compact:
+                original = value['prompts'][phase][row['id']]
+                wire = model_prompt(value, phase, row['id'])
+                boundary = local_chat_budget.DATA_BOUNDARY
+                if (not isinstance(wire, str) or boundary not in original
+                        or wire.rpartition(boundary)[1:] != original.rpartition(boundary)[1:]
+                        or (live and wire != compact_input(original))):
+                    raise ValueError('模型輸入與固定的原始背景或靜態指引不符。')
         if not isinstance(value['database_files'][phase],str) or not re.fullmatch('[0-9a-f]{64}',value['database_files'][phase]):
             raise ValueError('初始驗收資料庫指紋不符。')
     if live and value['sources']!=sources(): raise batches.Stale('程式已變更，需準備新的完整助理驗收。')
@@ -135,8 +168,8 @@ def read_manifest(path,*,live=False):
 class TracedEngine(LocalEngine):
     def answer(self,prompt,cancel=None):
         if prompt!=self.expected_prompt: raise batches.Stale('實際助理提示與凍結提示不同，沒有送出。')
-        batches.save(self.destination/'request.json',{'prompt':prompt,'selection':self.selection})
-        return super().answer(prompt,cancel)
+        batches.save(self.destination/'request.json',{'prompt':self.model_input,'selection':self.selection})
+        return super().answer(self.model_input,cancel)
 
     @contextmanager
     def response_directory(self):
@@ -172,6 +205,7 @@ def run(data_dir,check_id,*,cancel=None,timeout=1800):
                     check(); engine=make_engine(manifest,phase,TracedEngine,timeout=min(240,deadline-time.monotonic()))
                     engine.destination=path/phase/case['id']; engine.destination.mkdir(parents=True,exist_ok=False)
                     engine.expected_prompt=manifest['prompts'][phase][case['id']]
+                    engine.model_input=model_prompt(manifest,phase,case['id'])
                     context=Assistant(store,engine,allow_local_calculation=False,allow_local_transcription=False, allow_local_evidence=False).prepare_context(manifest['sessions'][case['id']],case['question'].strip())
                     if context!=manifest['contexts'][phase][case['id']]: raise batches.Stale('驗收資料背景已變更。')
                     row={'phase':phase,'id':case['id'],'started':time.time(),'status':'running'}
@@ -235,7 +269,7 @@ def assess(path,manifest,rows):
         relative=phase+'/'+case['id']; location=path/relative
         request=models.local_models.read_json(location/'request.json',4*1024*1024)
         raw=models.local_models.read_json(location/'worker/result.json')
-        if request!={'prompt':manifest['prompts'][phase][case['id']],'selection':manifest['selections'][phase]}:
+        if request!={'prompt':model_prompt(manifest,phase,case['id']),'selection':manifest['selections'][phase]}:
             raise ValueError('實際送出的完整提示或模型與規約不符。')
         if (not isinstance(raw,dict) or raw.get('schema')!='local_inference_result_v1'
                 or raw.get('status')!='succeeded' or raw.get('selection_fingerprint')!=manifest['selections'][phase]['fingerprint']

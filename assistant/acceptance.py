@@ -7,7 +7,7 @@ MODULES = {'communication': 'assistant/communication.py', 'followup': 'assistant
            'retrieval': 'assistant/retrieval.py'}
 
 
-def strict_json(text):
+def strict_json(text, *, parse_float=float):
     def pairs(items):
         result = {}
         for key, value in items:
@@ -15,7 +15,7 @@ def strict_json(text):
                 raise ValueError('JSON 不可包含重複欄位。')
             result[key] = value
         return result
-    return json.loads(text, object_pairs_hook=pairs,
+    return json.loads(text, object_pairs_hook=pairs, parse_float=parse_float,
                       parse_constant=lambda value: (_ for _ in ()).throw(ValueError('不接受非有限數字。')))
 
 

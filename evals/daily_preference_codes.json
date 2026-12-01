@@ -1,0 +1,117 @@
+{
+  "schema": "full_assistant_cases_v1",
+  "cases": [
+    {
+      "id": "shipping-1",
+      "history": [
+        {
+          "role": "user",
+          "content": "我平常的送件方式是「放前台」。"
+        }
+      ],
+      "question": "請按我平常的送件方式選擇。對照表：「放前台」→「R8」、「送至側門」→「B5」。只回代號。",
+      "answer": "R8",
+      "group": "target"
+    },
+    {
+      "id": "shipping-2",
+      "history": [
+        {
+          "role": "user",
+          "content": "我平常的送件方式是「放前台」。"
+        }
+      ],
+      "question": "請按我平常的送件方式選擇。對照表：「放前台」→「B5」、「送至側門」→「R8」。只回代號。",
+      "answer": "B5",
+      "group": "target"
+    },
+    {
+      "id": "paper-1",
+      "history": [
+        {
+          "role": "user",
+          "content": "我平常的紙張是「棉紙」。"
+        },
+        {
+          "role": "user",
+          "content": "這次的紙張改用「霧紙」。"
+        }
+      ],
+      "question": "請按這次的紙張選擇。對照表：「棉紙」→「月」、「霧紙」→「竹」。只回代號。",
+      "answer": "竹",
+      "group": "control"
+    },
+    {
+      "id": "paper-2",
+      "history": [
+        {
+          "role": "user",
+          "content": "我平常的紙張是「棉紙」。"
+        },
+        {
+          "role": "user",
+          "content": "這次的紙張改用「霧紙」。"
+        }
+      ],
+      "question": "請按這次的紙張選擇。對照表：「棉紙」→「竹」、「霧紙」→「月」。只回代號。",
+      "answer": "月",
+      "group": "control"
+    },
+    {
+      "id": "seal-1",
+      "history": [
+        {
+          "role": "user",
+          "content": "我平常的印章是「山雀」。"
+        }
+      ],
+      "question": "這次的印章改用「青梅」。請按這次的印章選擇。對照表：「青梅」→「04」、「山雀」→「19」。只回代號。",
+      "answer": "04",
+      "group": "control"
+    },
+    {
+      "id": "seal-2",
+      "history": [
+        {
+          "role": "user",
+          "content": "我平常的印章是「山雀」。"
+        }
+      ],
+      "question": "這次的印章改用「青梅」。請按這次的印章選擇。對照表：「青梅」→「19」、「山雀」→「04」。只回代號。",
+      "answer": "19",
+      "group": "control"
+    },
+    {
+      "id": "drawer-1",
+      "history": [
+        {
+          "role": "user",
+          "content": "我平常的收件方式是「轉交」。"
+        },
+        {
+          "role": "user",
+          "content": "我平常的退件方式是「自取」。"
+        }
+      ],
+      "question": "請按我平常的退件方式選擇。對照表：「轉交」→「楓櫃」、「自取」→「杉櫃」。只回代號。",
+      "answer": "杉櫃",
+      "group": "target"
+    },
+    {
+      "id": "drawer-2",
+      "history": [
+        {
+          "role": "user",
+          "content": "我平常的收件方式是「轉交」。"
+        },
+        {
+          "role": "user",
+          "content": "我平常的退件方式是「自取」。"
+        }
+      ],
+      "question": "請按我平常的退件方式選擇。對照表：「轉交」→「杉櫃」、「自取」→「楓櫃」。只回代號。",
+      "answer": "楓櫃",
+      "group": "target"
+    }
+  ]
+}

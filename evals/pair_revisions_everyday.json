@@ -1,0 +1,23 @@
+{
+  "recording": {
+    "columns":["片頭","片尾"], "separator":"／",
+    "history":[
+      {"role":"user","content":"片頭配音找「顏青」，片尾由「方雨」錄。"},
+      {"role":"assistant","content":"收到。"}
+    ],
+    "turns":[
+      ["方雨今天沒空，片尾先空下來。錄音單得交了，把片頭跟片尾照這個順序給我，斜線要全形，空位填「待找」。","顏青／待找"],
+      ["剛連絡上「晨光」，他接片尾。再貼一次剛才那一行就好。","顏青／晨光"]
+    ]
+  },
+  "hypothetical": {
+    "columns":["前門","側門"], "separator":"、",
+    "history":[
+      {"role":"user","content":"這次立牌，前門寫「春芽」，側門寫「秋葉」。"},
+      {"role":"assistant","content":"好。"},
+      {"role":"user","content":"如果側門的字要撤掉，可能先標「待定」。我只是舉例。"},
+      {"role":"assistant","content":"側門待定。"}
+    ],
+    "turns":[["只交目前已定案的兩個字樣，先前門再側門，中間用頓號。","春芽、秋葉"]]
+  }
+}

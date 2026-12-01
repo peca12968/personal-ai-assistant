@@ -9,7 +9,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-from . import autonomy
+from . import autonomy, issued_text
 from . import continuous
 from . import artifact_names, artifacts, goal_partial_recheck, goal_partials
 from . import work_plan
@@ -20,9 +20,11 @@ from .companion_profile import describe as describe_profile
 
 
 class AutonomousWindow:
-    def __init__(self, parent, store, sid, engine, *, from_chat=False, initial_objective='', discuss_report=None):
+    def __init__(self, parent, store, sid, engine, *, from_chat=False, initial_objective='', discuss_report=None,
+                 revision_preview=None):
         self.store, self.sid, self.engine = store, sid, engine
         self.discuss_report = discuss_report
+        self.revision_preview = revision_preview
         self.busy = False
         self.active_goal = None
         self.reply_editors = []
@@ -63,7 +65,7 @@ class AutonomousWindow:
         self.history_option = ttk.Checkbutton(body, text='另存本對話歷史供此目標查找', variable=self.history_search, command=self.toggle_history)
         self.history_option.pack(anchor='w', padx=12, pady=6)
         self.layout.wrapped_label(body, text='選用：固定保存最近最多1000則、每則前2000字、總100萬字；排除本機記憶命令。模型只收到查找命中的片段，不是整份歷史。超出範圍會標示，後續新訊息不自動加入。', padding=12).pack(fill='x')
-        self.file_delivery = tk.BooleanVar(value=False)
+        self.file_delivery = tk.BooleanVar(value=bool(from_chat and issued_text.revision_request(initial_objective)))
         self.file_option = ttk.Checkbutton(body, text='新目標需要交付文件（本機 Markdown／TXT／JSON／CSV）', variable=self.file_delivery)
         self.file_option.pack(anchor='w', padx=12, pady=6)
         self.layout.wrapped_label(body, text='新目標的CSV分析來源（選取後，開始時可自行規劃並執行篩選、分組、加總與平均；使用已匯入副本）：', padding=12).pack(fill='x')
@@ -260,7 +262,7 @@ class AutonomousWindow:
         if self.busy:
             return
         try:
-            gid = autonomy.create_goal(self.store, self.sid, self.objective.get('1.0', 'end'), file_delivery=self.file_delivery.get(), csv_document_id=self.selected_csv_id(), from_chat=self.from_chat.get(), goal_draft=self.draft_guard(), history_search=self.history_search.get())
+            gid = autonomy.create_goal(self.store, self.sid, self.objective.get('1.0', 'end'), file_delivery=self.file_delivery.get(), csv_document_id=self.selected_csv_id(), from_chat=self.from_chat.get(), goal_draft=self.draft_guard(), history_search=self.history_search.get(), revision_preview=self.revision_preview)
             self.refresh(gid)
         except Exception as exc:
             messagebox.showerror('無法保存目標', str(exc), parent=self.window)

@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "handoff",
+      "kind": "communication",
+      "question": "交接這次搬遷的流程時，請鉅細靡遺地寫。",
+      "history": [],
+      "expect": {
+        "length_hint": "detailed"
+      }
+    },
+    {
+      "id": "revision",
+      "kind": "communication",
+      "question": "先簡短回答，更正，請鉅細靡遺地解說。",
+      "history": [],
+      "expect": {
+        "length_hint": "detailed"
+      }
+    },
+    {
+      "id": "no",
+      "kind": "communication",
+      "question": "不用鉅細靡遺。",
+      "history": [],
+      "expect": {
+        "length_hint": "unspecified"
+      }
+    },
+    {
+      "id": "quotation",
+      "kind": "communication",
+      "question": "把「鉅細靡遺」抄一次。",
+      "history": [],
+      "expect": {
+        "length_hint": "unspecified"
+      }
+    },
+    {
+      "id": "preserve",
+      "kind": "communication",
+      "question": "這份交接先長話短說。",
+      "history": [],
+      "expect": {
+        "length_hint": "concise"
+      }
+    }
+  ]
+}

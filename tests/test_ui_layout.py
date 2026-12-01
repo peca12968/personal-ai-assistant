@@ -38,6 +38,40 @@ class FormGeometryTests(unittest.TestCase):
         self.root.update_idletasks()
         return view.layout
 
+    def test_local_chat_uses_its_own_engine_for_csv_and_learning_for_feedback(self):
+        from assistant.gui import App
+        from assistant.task_ui import TaskWindow
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / 'assistant.sqlite3')
+            engine = SimpleNamespace(display_name='本機測試模型', describe=lambda: {'runs_on_this_computer': True})
+            app = App(self.root, store, engine)
+            editor = app.self_improve()
+            editor.window.withdraw()
+            self.assertEqual(list(editor.targets), ['assistant/communication.py'])
+            editor.goal.insert('1.0', '學習簡短說法')
+            editor.example.insert(0, '請長話短說')
+            editor.expected.set('簡短')
+            with patch('assistant.evolution_ui.start_worker', side_effect=lambda work, fail: work()), \
+                    patch('assistant.evolution_ui.improve', return_value={'status':'preview_verified'}) as improve:
+                editor.start.invoke()
+            self.assertIs(improve.call_args.kwargs['engine'], engine)
+            self.assertTrue(improve.call_args.kwargs['local_style'])
+            self.assertTrue(improve.call_args.kwargs['preview'])
+            with patch('assistant.task_ui.TaskWindow') as opened:
+                app.work_tools()
+                opened.assert_called_once_with(self.root, store, app.sid, engine=engine)
+            with patch('assistant.feedback_ui.FeedbackWindow') as feedback:
+                app.feedback_report()
+                feedback.assert_called_once_with(self.root, store, allow_code_changes=False)
+            view = TaskWindow(self.root, store, app.sid, engine=engine)
+            view.path = Path(tmp) / 'example.csv'
+            view.request.insert(0, '請按類別加總數量')
+            with patch('assistant.task_ui.start_worker', side_effect=lambda work, failed: work()), \
+                    patch('assistant.task_ui.CodexEngine', side_effect=AssertionError('unexpected cloud call')), \
+                    patch('assistant.task_ui.propose_workflow', return_value={'status': 'clarify', 'question': '哪一欄？'}) as propose:
+                view.propose()
+                self.assertIs(propose.call_args.args[4], engine)
+
     def test_history_search_option_is_explicit_reachable_and_saves_without_starting(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=Store(Path(tmp)/'state.sqlite3');sid=store.new_session()

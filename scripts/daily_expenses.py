@@ -6,9 +6,16 @@ import uuid
 from decimal import Decimal
 
 from scripts import daily_conditions, daily_clearance, daily_container_id, daily_counts, daily_deadline, daily_dialogue, daily_criteria, daily_explicit_json, daily_identifiers, daily_meeting, daily_meeting_lookup, daily_necessary, daily_stock
-from assistant import answer_runs, expression_math
-from assistant.context import CURRENT_MESSAGE_ONLY, current_message_only
-from assistant.engine import Assistant, EngineError, make_context, render_prompt
+from assistant import answer_runs, approval_ledger, confirmed_answer_read, confirmed_source_chat, document_chat_compare, document_line_copy, expression_math, project_history, project_source, web_capabilities, web_exact_tools, web_game, web_learning_status
+from assistant import chat_message_compare, github_change, github_change_diff, github_followup, github_public, github_review, github_source, previous_reply, project_sync, web_game_revision, web_tool_continue
+from assistant import reference_lookup
+from assistant import confirmed_json_delivery, document_handoff, document_handoff_choice
+from assistant import batch_choice_read
+from scripts import daily_repair
+from assistant.context import CURRENT_MESSAGE_ONLY, IMPORTED_DOCUMENTS_ONLY, current_message_only, imported_documents_only
+from assistant.documents import retrieve_documents
+from assistant.engine import IIS_CHAT_INTERFACE, Assistant, EngineError, make_context, render_prompt
+from scripts.learning.runtime import report_chat_stage, web_chat_routes_allowed, web_lookup_allowed
 
 NAME = r'[\u4e00-\u9fff]{1,12}'
 AMOUNT = r'(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,2})?'
@@ -197,10 +204,28 @@ class DailyAssistant(Assistant):
         super().__init__(store, engine, **options)
         self.default_chat = default_chat
 
+    def _web_chat_can_read_imported_documents(self):
+        return (self.allow_local_evidence and getattr(self.engine, 'interface', None) == IIS_CHAT_INTERFACE
+                and web_chat_routes_allowed())
+
+    def _uses_only_imported_documents(self, question):
+        return (imported_documents_only(question) and not current_message_only(question)
+                and self._web_chat_can_read_imported_documents())
+
     def prepare_context(self, sid, question, exclude_message_id=None):
+        if self._uses_only_imported_documents(question):
+            context = make_context(question, [], [])
+            documents = self.store.documents(sid, include_content=True)
+            context.update(context_scope=IMPORTED_DOCUMENTS_ONLY, documents=retrieve_documents(question, documents),
+                           engine_selection=self.engine.describe())
+            return context
         context = super().prepare_context(sid, question, exclude_message_id)
         if (not self.default_chat and self.allow_local_calculation
                 and context.get('context_scope') != CURRENT_MESSAGE_ONLY):
+            if notice := daily_dialogue.notice_reference(context):
+                context['notice_source'] = notice
+            if repair := daily_repair.reference(context, retry_user_id=exclude_message_id):
+                context['repair_handoff'] = repair
             focus = daily_identifiers.context_focus(context)
             if focus:
                 context['identifier_request'] = focus
@@ -223,8 +248,281 @@ class DailyAssistant(Assistant):
                 context['feasibility_evidence'] = evidence
         return context
 
-    def _ask(self, sid, question, cancel=None, retry=None, draft=None, image_ids=()):
+    def complete_tool_reply(self, sid, question, origin, cancel, *, retry=None, draft=None):
+        if not web_lookup_allowed(lookup_only=True):
+            raise ValueError('請從網頁接續工具工作。')
         question = question.strip()
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            latest = web_tool_continue.resolve(db, sid, question, before=retry['user_message_id'] if retry else None)
+        if latest != origin:
+            raise ValueError('待補的工具工作已變更，請重新載入對話。')
+        plan = web_tool_continue.capture(question, origin, cancel)
+        mode = web_tool_continue.mode(plan['draft'])
+        field = web_tool_continue.FIELDS[mode]
+        context = make_context(question, [], [])
+        context.update(response_mode=mode, documents={'catalog': [], 'excerpts': []}, **{field: plan})
+        report_chat_stage('chat_finalizing')
+        return self._run_recorded(sid, question, context, lambda uid: web_tool_continue.evaluate(plan),
+                                  cancel, retry, draft, field)
+
+    def ask_confirmed_field(self, sid, question, parent, cancel=None, *, retry=None, draft=None,
+                            schedule_parent=None, current_field_parent=None, line_choice_parent=None,
+                            personal_format_reply_parent=None):
+        if (not self.allow_local_evidence or getattr(self.engine, 'interface', None) != IIS_CHAT_INTERFACE
+                or not web_lookup_allowed(lookup_only=True)):
+            raise ValueError('這則查詢需要從本機聊天開啟確認原句查閱。')
+        field = confirmed_answer_read.FIELD
+        requested = {'parent': parent}
+        if schedule_parent is not None:
+            requested['schedule_parent'] = schedule_parent
+        if current_field_parent is not None:
+            requested['current_field_parent'] = current_field_parent
+        if line_choice_parent is not None:
+            requested['line_choice_parent'] = line_choice_parent
+        if personal_format_reply_parent is not None:
+            requested['personal_format_reply_parent'] = personal_format_reply_parent
+        context = make_context(question, [], [])
+        context.update(response_mode=confirmed_answer_read.MODE, documents={'catalog': [], 'excerpts': []},
+                       **{field: requested})
+
+        def exact(_):
+            report_chat_stage('chat_finalizing')
+            plan = context[field]
+            return confirmed_answer_read.output(plan), {'plan': plan}
+
+        return self._run_recorded(sid, question, context, exact, cancel, retry, draft, field)
+
+    def ask_confirmed_json(self, sid, question, parent, cancel=None, *, retry=None, draft=None):
+        if (not self.allow_local_evidence or getattr(self.engine, 'interface', None) != IIS_CHAT_INTERFACE
+                or not web_lookup_allowed(lookup_only=True)):
+            raise ValueError('這則 JSON 交件需要從本機聊天核對來源。')
+        tool = confirmed_json_delivery
+        context = make_context(question, [], [])
+        context.update(response_mode=tool.MODE, **{tool.FIELD: {'parent': parent}})
+
+        def deliver(_):
+            report_chat_stage('chat_finalizing')
+            plan = context[tool.FIELD]
+            return tool.output(plan), {'plan': plan}
+
+        return self._run_recorded(sid, question, context, deliver, cancel, retry, draft, tool.FIELD)
+
+    def continue_document_handoff(self, sid, question, parent, cancel=None, *, retry=None, draft=None):
+        if (not self.allow_local_evidence or getattr(self.engine, 'interface', None) != IIS_CHAT_INTERFACE
+                or not web_lookup_allowed(lookup_only=True)):
+            raise ValueError('附檔續交需要從本機聊天核對來源。')
+        tool = document_handoff_choice
+        context = make_context(question, [], [])
+        context.update(response_mode=tool.MODE, **{tool.FIELD: {'parent': parent}})
+
+        def deliver(_):
+            report_chat_stage('chat_finalizing')
+            plan = context[tool.FIELD]
+            return tool.output(plan), {'plan': plan}
+
+        return self._run_recorded(sid, question, context, deliver, cancel, retry, draft, tool.FIELD)
+
+    def read_approval(self, sid, question, cancel=None, *, parent=None, retry=None, draft=None):
+        context = make_context(question, [], [])
+        context['response_mode'] = approval_ledger.MODE
+        if parent is not None:
+            context[approval_ledger.FIELD] = {'parent': parent}
+
+        def resolve(_):
+            report_chat_stage('chat_finalizing')
+            return approval_ledger.evaluate(context[approval_ledger.FIELD])
+
+        return self._run_recorded(sid, question, context, resolve, cancel, retry, draft,
+                                  approval_ledger.FIELD, origin="local_tool")
+
+    def read_batch(self, sid, question, cancel=None, *, parent=None, retry=None, draft=None):
+        if (not self.allow_local_evidence or getattr(self.engine, 'interface', None) != IIS_CHAT_INTERFACE
+                or not web_lookup_allowed()):
+            raise ValueError('批次查閱需要從本機聊天核對來源。')
+        context = make_context(question, [], [])
+        context.update(response_mode=batch_choice_read.MODE, documents={'catalog': [], 'excerpts': []})
+        if parent is not None:
+            context[batch_choice_read.FIELD] = {'parent': parent}
+
+        def read(_):
+            report_chat_stage('chat_finalizing')
+            plan = context[batch_choice_read.FIELD]
+            return batch_choice_read.output(plan), {'plan': plan}
+
+        return self._run_recorded(sid, question, context, read, cancel, retry, draft, batch_choice_read.FIELD)
+
+    def continue_verified_work(self, sid, question, parent, cancel=None, *, retry=None, draft=None):
+        return super()._ask(sid, question, cancel, retry=retry, draft=draft, local_work_parent=parent)
+
+    def _ask(self, sid, question, cancel=None, retry=None, draft=None, image_ids=(), expected_scenario_search=None,
+             *, confirmed_source_parent=None, expected_setting_parent=None, repair_upload=None, expected_formal_pending=None):
+        question = question.strip()
+        if expected_formal_pending is not None:
+            return super()._ask(sid, question, cancel=cancel, retry=retry, draft=draft, image_ids=image_ids,
+                                expected_formal_pending=expected_formal_pending)
+        if (self.allow_local_evidence and getattr(self.engine, 'interface', None) == IIS_CHAT_INTERFACE
+                and web_lookup_allowed() and confirmed_source_chat.natural_repair_request(question)):
+            return super()._ask(sid, question, cancel, retry=retry, draft=draft, image_ids=image_ids,
+                                repair_upload=repair_upload)
+        if expected_setting_parent is not None:
+            return super()._ask(sid, question, cancel, retry=retry, draft=draft, image_ids=image_ids,
+                                expected_setting_parent=expected_setting_parent)
+        if (self.allow_local_evidence and getattr(self.engine, 'interface', None) == IIS_CHAT_INTERFACE
+                and web_lookup_allowed()):
+            batch_parent = None
+            if batch_choice_read.reply(question) and not image_ids:
+                with self.store.connect() as db:
+                    db.execute('BEGIN')
+                    before = retry['user_message_id'] if retry else batch_choice_read.MAX_ID
+                    batch_parent = batch_choice_read.resolve(db, sid, question, before)
+            if batch_choice_read.lookup(question) or batch_parent:
+                if image_ids:
+                    raise ValueError('批次查閱使用對話中的文字紀錄，請先取消圖片選取。')
+                return self.read_batch(sid, question, cancel, parent=batch_parent[0] if batch_parent else None,
+                                       retry=retry, draft=draft)
+        handoff_request = (self.allow_local_evidence and getattr(self.engine, 'interface', None) == IIS_CHAT_INTERFACE
+                           and document_handoff.PREFIX.match(question))
+        if handoff_request and retry:
+            with self.store.connect() as db:
+                previous = db.execute('SELECT context_json FROM answer_runs WHERE id=? AND session_id=?',
+                                      (retry['id'], sid)).fetchone()
+            handoff_request = previous is not None and json.loads(previous[0]).get('response_mode') == document_handoff.MODE
+        if handoff_request:
+            from scripts.learning.runtime import require_web_model
+            require_web_model('chat')
+            selection = self.engine.describe()
+            if image_ids or selection.get('model') != 'Qwen3.8-27B':
+                raise ValueError('附檔交件使用 Qwen3.8-27B 與文字附件。請先取消圖片選取。')
+            context = make_context(question, [], [])
+            context.update(response_mode=document_handoff.MODE, context_scope=document_handoff.MODE,
+                           engine_selection=selection)
+
+            def handoff(_):
+                def reply(kind, data):
+                    require_web_model('chat')
+                    stage = {'kind': kind, 'data': data}
+                    prompt = render_prompt({'current_request': question, 'context_scope': document_handoff.MODE,
+                                            'engine_selection': selection, document_handoff.STAGE: stage})
+                    return self.engine.answer_raw(prompt, cancel)
+
+                result = document_handoff.produce(context[document_handoff.FIELD], reply)
+                require_web_model('chat')
+                report_chat_stage('chat_finalizing')
+                return result
+
+            return self._run_recorded(sid, question, context, handoff, cancel, retry, draft,
+                                      document_handoff.FIELD, model=True)
+        scoped_chat = self._web_chat_can_read_imported_documents()
+        if confirmed_source_parent is None and scoped_chat and not image_ids:
+            confirmed_source_parent = confirmed_source_chat.format_anchor(self.store, sid, question, retry)
+        if expected_scenario_search is not None or confirmed_source_parent is not None or (
+                scoped_chat and confirmed_source_chat.matches(question)):
+            return super()._ask(sid, question, cancel=cancel, retry=retry, draft=draft, image_ids=image_ids,
+                                expected_scenario_search=expected_scenario_search, confirmed_source_parent=confirmed_source_parent)
+        if self.allow_local_evidence and not image_ids:
+            if getattr(self.engine, 'interface', None) == IIS_CHAT_INTERFACE and web_lookup_allowed():
+                if previous_reply.numbered_copy_target(question) is not None:
+                    context = make_context(question, [], [])
+                    context.update(response_mode=previous_reply.NUMBERED_COPY_MODE, documents={'catalog': [], 'excerpts': []})
+
+                    def copy(_):
+                        report_chat_stage('chat_finalizing')
+                        plan = context[previous_reply.NUMBERED_COPY_FIELD]
+                        return previous_reply.numbered_copy_text(plan), {'plan': plan}
+
+                    return self._run_recorded(sid, question, context, copy, cancel, retry, draft,
+                                              previous_reply.NUMBERED_COPY_FIELD)
+                if chat_message_compare.matches(question):
+                    context = make_context(question, [], [])
+                    context.update(response_mode=chat_message_compare.MODE, documents={'catalog': [], 'excerpts': []})
+
+                    def compare(_):
+                        report_chat_stage('chat_finalizing')
+                        plan = context[chat_message_compare.FIELD]
+                        return chat_message_compare.output(plan, cancel), {'plan': plan}
+
+                    return self._run_recorded(sid, question, context, compare, cancel, retry, draft, chat_message_compare.FIELD)
+                if github_change_diff.request(question) is not None:
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        origin = github_change_diff.resolve(db, sid, question,
+                                                            before=retry['user_message_id'] if retry else None)
+                    plan = github_change_diff.capture(question, origin, cancel)
+                    context = make_context(question, [], [])
+                    context.update(response_mode=github_change_diff.MODE, documents={'catalog': [], 'excerpts': []},
+                                   **{github_change_diff.FIELD: plan})
+                    return self._run_recorded(sid, question, context, lambda uid: github_change_diff.evaluate(plan, cancel),
+                                              cancel, retry, draft, github_change_diff.FIELD)
+                if github_change.request(question) is not None:
+                    report_chat_stage('chat_context')
+                    plan = github_change.capture(question, cancel)
+                    context = make_context(question, [], [])
+                    context.update(response_mode=github_change.MODE, documents={'catalog': [], 'excerpts': []},
+                                   **{github_change.FIELD: plan})
+                    return self._run_recorded(sid, question, context, lambda uid: github_change.evaluate(plan),
+                                              cancel, retry, draft, github_change.FIELD)
+                if github_followup.request(question) is not None:
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        mid, selected = github_followup.resolve(db, sid, question,
+                                                                before=retry['user_message_id'] if retry else None)
+                    source = github_source.read_file(selected, cancel)
+                    plan = {'request': question, 'message_id': mid, 'source': source}
+                    context = make_context(question, [], [])
+                    context.update(response_mode=github_followup.MODE, documents={'catalog': [], 'excerpts': []},
+                                   **{github_followup.FIELD: plan})
+                    return self._run_recorded(sid, question, context, lambda uid: github_followup.evaluate(plan),
+                                              cancel, retry, draft, github_followup.FIELD)
+                if web_game_revision.parse(question) is not None:
+                    context = make_context(question, [], [])
+                    context.update(response_mode=web_game_revision.MODE, documents={'catalog': [], 'excerpts': []})
+
+                    def revise(_):
+                        report_chat_stage('chat_finalizing')
+                        return web_game_revision.evaluate(context[web_game_revision.FIELD])
+
+                    return self._run_recorded(sid, question, context, revise, cancel, retry, draft, web_game_revision.FIELD)
+                if web_learning_status.matches(question):
+                    report_chat_stage('chat_context')
+                    plan = web_learning_status.capture(self.store, question, self.engine.describe())
+                    context = make_context(question, [], [])
+                    context.update(response_mode=web_learning_status.MODE, documents={'catalog': [], 'excerpts': []},
+                                   **{web_learning_status.FIELD: plan})
+                    return self._run_recorded(sid, question, context, lambda uid: web_learning_status.evaluate(plan),
+                                              cancel, retry, draft, web_learning_status.FIELD)
+                for tool in (web_capabilities, web_exact_tools, web_game):
+                    if (plan := tool.plan(question)) is not None:
+                        context = make_context(question, [], [])
+                        context.update(response_mode=tool.MODE, documents={'catalog': [], 'excerpts': []},
+                                       **{tool.FIELD: plan})
+                        report_chat_stage('chat_finalizing')
+                        return self._run_recorded(sid, question, context, lambda uid: tool.evaluate(plan),
+                                                  cancel, retry, draft, tool.FIELD)
+            for lookup in (project_history, project_source, github_public, github_review, github_source, project_sync):
+                if lookup.accepts(self.engine, question):
+                    report_chat_stage('chat_context')
+                    plan = lookup.capture(question, self.store.path.parent, cancel)
+                    context = make_context(question, [], [])
+                    context.update(response_mode=lookup.MODE, documents={'catalog': [], 'excerpts': []},
+                                   **{lookup.FIELD: plan})
+                    return self._run_recorded(sid, question, context, lambda uid: lookup.evaluate(plan),
+                                              cancel, retry, draft, lookup.FIELD)
+        if self.allow_local_evidence and not image_ids:
+            if approval_ledger.matches(question):
+                return self.read_approval(sid, question, cancel, retry=retry, draft=draft)
+            if approval_ledger.reply(question) is not None:
+                with self.store.connect() as db:
+                    db.execute('BEGIN')
+                    parent = approval_ledger.anchor(db, sid, retry['user_message_id'] if retry else 2**63 - 1)
+                if parent:
+                    return self.read_approval(sid, question, cancel, parent=parent[0], retry=retry, draft=draft)
+        if self.allow_local_evidence and not image_ids and document_line_copy.accepts(self.engine, question):
+            return self._copy_document_lines(sid, question, cancel, retry, draft)
+        if self.allow_local_evidence and not image_ids and document_chat_compare.accepts(self.engine, question):
+            return self._compare_document_versions(sid, question, cancel, retry, draft)
+        if self._uses_only_imported_documents(question):
+            return super()._ask(sid, question, cancel=cancel, retry=retry, draft=draft, image_ids=image_ids)
         local = self.allow_local_calculation and not image_ids
         before = retry['user_message_id'] if retry else None
         prior = {}
@@ -251,6 +549,11 @@ class DailyAssistant(Assistant):
                 return container
         if current_message_only(question):
             return super()._ask(sid, question, cancel=cancel, retry=retry, draft=draft, image_ids=image_ids)
+        if (local and self.allow_local_evidence and (not retry or reference_lookup.FIELD in prior)
+                and reference_lookup.accepts_turn(question)):
+            reference = self._reference_answer(sid, question, cancel, retry, draft, prior)
+            if reference is not None:
+                return reference
         if local and self.allow_local_evidence and (not retry or daily_meeting_lookup.FIELD in prior):
             matches = self._meeting_lookup_answer(sid, question, cancel, retry, draft, prior)
             if matches is not None:
@@ -260,8 +563,11 @@ class DailyAssistant(Assistant):
             if selected is not None:
                 return selected
         if self.allow_local_calculation and not image_ids:
-            from assistant import document_calculation
-            if (document_calculation.matches_original_followup(question)
+            from assistant import document_calculation, mixed_trial
+            if (mixed_trial.request(question) or mixed_trial.followup(question)
+                    or document_calculation.accepts_pending_quantity(self.store, sid, question, before)
+                    or document_calculation.matches_original_followup(question)
+                    or document_calculation.matches_scenario_revision(question)
                     or document_calculation.matches_scenario_comparison(question)
                     or document_calculation.matches_scenario_search(question)
                     or document_calculation.scenario_selection_applicable(
@@ -521,6 +827,28 @@ class DailyAssistant(Assistant):
 
         return self._run_recorded(sid, question, context, calculate, cancel, retry, draft)
 
+    def _copy_document_lines(self, sid, question, cancel, retry, draft):
+        context = make_context(question, [], [])
+        context['response_mode'] = document_line_copy.MODE
+
+        def copy(_):
+            report_chat_stage('chat_finalizing')
+            plan = context[document_line_copy.FIELD]
+            return document_line_copy.output(plan), {'plan': plan}
+
+        return self._run_recorded(sid, question, context, copy, cancel, retry, draft, document_line_copy.FIELD)
+
+    def _compare_document_versions(self, sid, question, cancel, retry, draft):
+        context = make_context(question, [], [])
+        context['response_mode'] = document_chat_compare.MODE
+
+        def compare(_):
+            report_chat_stage('chat_finalizing')
+            plan = context[document_chat_compare.FIELD]
+            return document_chat_compare.output(plan, cancel), {'plan': plan}
+
+        return self._run_recorded(sid, question, context, compare, cancel, retry, draft, document_chat_compare.FIELD)
+
     def _counted_answer(self, sid, question, cancel, retry, draft, prior):
         plan = daily_counts.parse(question)
         has_sources = plan is not None and self.store.documents(sid, include_content=False)
@@ -561,6 +889,25 @@ class DailyAssistant(Assistant):
             return daily_deadline.evaluate(plan)
 
         return self._run_recorded(sid, question, context, compare, cancel, retry, draft, daily_deadline.FIELD)
+
+    def _reference_answer(self, sid, question, cancel, retry, draft, prior):
+        before = retry['user_message_id'] if retry else None
+        plan = reference_lookup.capture(self.store, sid, question, before)
+        if plan is not None and self.store.documents(sid, include_content=False):
+            plan = None
+        if retry and (plan is None or prior.get(reference_lookup.FIELD) != plan or prior.get('response_mode') != reference_lookup.MODE):
+            raise EngineError('重試的指代查詢來源已變更。', 'evidence_invalid')
+        if plan is None:
+            return None
+        context = make_context(question, [], [])
+        context.update(response_mode=reference_lookup.MODE, documents={'catalog': [], 'excerpts': []}, **{reference_lookup.FIELD: plan})
+
+        def resolve(uid):
+            if reference_lookup.capture(self.store, sid, question, uid) != plan or self.store.documents(sid, include_content=False):
+                raise EngineError('提交前的指代查詢來源已變更。', 'evidence_invalid')
+            return reference_lookup.evaluate(plan)
+
+        return self._run_recorded(sid, question, context, resolve, cancel, retry, draft, reference_lookup.FIELD)
 
     def _container_answer(self, sid, question, cancel, retry, draft, prior):
         plan = None
@@ -733,7 +1080,8 @@ class DailyAssistant(Assistant):
 
         return self._run_recorded(sid, question, context, resolve_meeting, cancel, retry, draft)
 
-    def _run_recorded(self, sid, question, context, calculate, cancel, retry, draft, receipt_key='calculation'):
+    def _run_recorded(self, sid, question, context, calculate, cancel, retry, draft, receipt_key='calculation', *,
+                      model=False, origin=None):
         if cancel and cancel.is_set():
             raise EngineError('已停止本機計算。', 'cancelled')
         answer_runs.recover(self.store, sid)
@@ -747,11 +1095,16 @@ class DailyAssistant(Assistant):
                 context[receipt_key] = receipt
                 if cancel and cancel.is_set():
                     raise EngineError('已停止本機計算。', 'cancelled')
-                mid = answer_runs.finish(self.store, run_id, answer, context, [])
+                completion = {'origin': origin} if origin else {}
+                if model:
+                    from scripts.learning.runtime import chat_timing, chat_token_usage
+                    completion = {'origin': 'model', 'usage': chat_token_usage(), 'timing': chat_timing()}
+                mid = answer_runs.finish(self.store, run_id, answer, context, [], **completion)
             except Exception as exc:
                 answer_runs.fail(self.store, run_id, getattr(exc, 'code', 'unexpected_error'))
                 raise
         return dict(id=mid, content=answer, memory_ids=[r['id'] for r in context['memories']],
-                    excerpt_ids=[r['message_id'] for r in context['earlier_user_excerpts']], document_count=0,
+                    excerpt_ids=[r['message_id'] for r in context['earlier_user_excerpts']],
+                    document_count=len(context['documents']['catalog']),
                     citation_checks=[], run_id=run_id, user_message_id=uid, response_mode=context['response_mode'],
                     **{receipt_key:receipt})

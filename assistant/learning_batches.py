@@ -108,12 +108,27 @@ def read_manifest(path, *, live=False):
     return validate_manifest(local_models.read_json(path/'manifest.json',8*1024*1024),live=live)
 
 
+def example_source_state(store, db, pinned):
+    try:
+        current = queue.latest(db, pinned['id'])
+    except ValueError:
+        return {'source_state': 'unavailable', 'current_revision': None}
+    if current['status'] == 'withdrawn':
+        state = 'withdrawn'
+    elif current['revision'] != pinned['revision']:
+        state = 'revised'
+    elif current != pinned or not queue.source_current(store, db, current['source']):
+        state = 'needs_review'
+    else:
+        state = 'current'
+    return {'source_state': state, 'current_revision': current['revision']}
+
+
 def examples_current(store, manifest):
     with store.connect() as db:
         db.execute('BEGIN')
         for row in manifest['items']:
-            current=queue.latest(db,row['id'])
-            if current!=row or not queue.source_current(store,db,current['source']):
+            if example_source_state(store, db, row)['source_state'] != 'current':
                 raise Stale('確認例子、回饋來源或撤回狀態已變更；批次不能繼續。')
 
 

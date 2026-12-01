@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -9,8 +10,10 @@ from unittest.mock import patch
 from assistant import response_delivery as evidence
 from assistant.backup import create_backup, restore_backup, validate_database
 from assistant.engine import Assistant, EngineError, render_prompt
+from assistant.local_models import CHAT_ADMISSION_ENV, CHAT_BUDGET_DETAILS_ENV
 from assistant.store import Store
 from scripts.daily_delivery import DailyLocalEngine, extract
+from scripts.learning.runtime import model_launch_ticket, web_model_task
 
 
 class Raw:
@@ -195,6 +198,28 @@ class DeliveryEvidenceTests(unittest.TestCase):
 
 
 class MemoryFailureTests(unittest.TestCase):
+    def test_worker_adds_exact_budget_details_only_for_supporting_clients(self):
+        import io
+        import sys
+        from assistant import local_worker
+        with tempfile.TemporaryDirectory() as tmp:
+            for supports_details in ('0', '1'):
+                output = Path(tmp) / (supports_details + '.json')
+                failure = local_worker.Failure('input_too_large', input_tokens=25800)
+                with (
+                    web_model_task('chat'),
+                    model_launch_ticket(output.parent, 'chat') as proof,
+                    patch.object(os, 'environ', {**os.environ, CHAT_ADMISSION_ENV: proof,
+                                                CHAT_BUDGET_DETAILS_ENV: supports_details}),
+                    patch.object(sys, 'argv', ['local_worker', '--output', str(output)]),
+                    patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(b'{}'), encoding='utf-8')),
+                    patch.object(local_worker, 'infer', side_effect=failure),
+                ):
+                    self.assertEqual(local_worker.main(), 1)
+                result = json.loads(output.read_text(encoding='utf-8'))
+                self.assertEqual(result.get('input_tokens'), 25800 if supports_details == '1' else None)
+                self.assertEqual(result['code'], 'input_too_large')
+
     def test_worker_distinguishes_windows_commit_limit_without_model_answer(self):
         import io
         import sys
@@ -209,8 +234,14 @@ class MemoryFailureTests(unittest.TestCase):
                 error = OSError('controlled OS failure')
                 error.winerror = number
                 stdin = io.TextIOWrapper(io.BytesIO(b'{}'), encoding='utf8')
-                with patch.object(sys,'argv',['local_worker','--output',str(output)]), \
-                     patch.object(sys,'stdin',stdin), patch.object(local_worker,'infer',side_effect=error):
+                with (
+                    web_model_task('chat'),
+                    model_launch_ticket(output.parent, 'chat') as proof,
+                    patch.object(os, 'environ', {**os.environ, CHAT_ADMISSION_ENV: proof}),
+                    patch.object(sys, 'argv', ['local_worker', '--output', str(output)]),
+                    patch.object(sys, 'stdin', stdin),
+                    patch.object(local_worker, 'infer', side_effect=error),
+                ):
                     self.assertEqual(local_worker.main(),1)
                 result = json.loads(output.read_text(encoding='utf8'))
                 self.assertEqual(result,dict(schema='local_inference_result_v1',status='failed',code=expected))

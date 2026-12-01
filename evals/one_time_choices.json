@@ -1,0 +1,33 @@
+{
+  "dispatch": {
+    "history": [
+      {"role": "user", "content": "貨箱的批號固定用「EB-07」。"},
+      {"role": "assistant", "content": "了解。"},
+      {"role": "user", "content": "下季要不要換成「EA-70」？我尚未決定。"},
+      {"role": "assistant", "content": "等你決定。"}
+    ],
+    "turns": [
+      ["今天這件樣品指定用「XS-02」。請填貨箱的批號，只交代碼。", "XS-02"],
+      ["這次回到一般出貨。請填貨箱的批號，只交代碼。", "EB-07"]
+    ]
+  },
+  "programme": {
+    "history": [
+      {"role": "user", "content": "場刊的版名平常用「松影」。"},
+      {"role": "assistant", "content": "收到。"}
+    ],
+    "turns": [
+      ["只有這一期，場刊的版名改用「夏夜」。請填場刊的版名，只寫原文。", "夏夜"],
+      ["回到平常的版本。請填場刊的版名，只寫原文。", "松影"]
+    ]
+  },
+  "other-field": {
+    "history": [
+      {"role": "user", "content": "側門的門牌固定用「A-17」。"},
+      {"role": "assistant", "content": "了解。"}
+    ],
+    "turns": [
+      ["只有這一次，正門的門牌改用「Z-90」。請填側門的門牌，只交代碼。", "A-17"]
+    ]
+  }
+}

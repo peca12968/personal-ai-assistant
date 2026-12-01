@@ -9,6 +9,22 @@ from scripts import evaluate_multiturn_pair as pair
 
 
 class PairTests(unittest.TestCase):
+    def test_paired_csv_grades_values_within_their_named_row(self):
+        suite = Path(__file__).resolve().parents[1] / 'evals' / 'goal_multiturn_greenhouse_handoff.json'
+        case, _ = pair.cases_for(suite)
+        final = {'status': 'report_ready', 'steps': [{'action': {'tool': 'deliver'}}], 'sources': []}
+        header = '溫室,巡檢順位,探針盒,盆數\n'
+        for body, correct in (
+            ('西穗溫室,2,P7,16\n東岑溫室,1,E3,18', True),
+            ('西穗溫室,2,P7,18\n東岑溫室,1,E3,16', False),
+            ('西穗溫室,2,E3,16\n東岑溫室,1,P7,18', False),
+        ):
+            with self.subTest(body=body):
+                files = [{'name': 'greenhouse.csv', 'content': header + body}]
+                checks, _ = pair.multi.score(case, final, files, [], [])
+                self.assertTrue(checks['delivered'])
+                self.assertEqual(checks['content'], correct)
+
     def test_comparison_collects_both_paths_binds_calls_and_keeps_rubric_out_of_requests(self):
         case = {'id': 'room_record', 'file_delivery': False, 'prompt': '先問核對人。再依文件及答覆交付。',
                 'documents': [{'name': 'room.txt', 'content': '收件室青廳。'}],

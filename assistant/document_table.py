@@ -25,12 +25,17 @@ DATE_AGGREGATE_PLAN = 'document_calculation_plan_v9'
 DATE_AGGREGATE_RECEIPT = 'document_calculation_receipt_v9'
 RELATIVE_DATE_AGGREGATE_PLAN = 'document_calculation_plan_v10'
 RELATIVE_DATE_AGGREGATE_RECEIPT = 'document_calculation_receipt_v10'
+PROJECTION_PLAN = 'document_table_projection_plan_v1'
+PROJECTION_RECEIPT = 'document_table_projection_receipt_v1'
 MAX_AGGREGATE_RANGES = 4
 _INDEX = r'[1-9][0-9]{0,11}'
 _SPAN = rf'\[D{_INDEX}:L{_INDEX}-L{_INDEX}\]'
 _REF = rf'({_SPAN})'
 _TOKEN_TEXT = r'[^「」\[\]\x00-\x1f\x7f]{1,48}'
 _TOKEN = rf'「({_TOKEN_TEXT})」'
+_PROJECTION_REQUEST = re.compile(
+    rf'文件整理[：:] *(?:請)?將 *{_REF} *的 *(?P<columns>「{_TOKEN_TEXT}」'
+    rf'(?: *[、，,] *「{_TOKEN_TEXT}」){{0,7}}) *(?:輸出|整理)成 *JSON *陣列[，,] *每列附來源[。]?')
 _OPERAND = rf'{_REF} *中 *{_TOKEN} *為 *{_TOKEN} *的 *{_TOKEN}'
 _REQUEST = re.compile(rf'文件問答[:：] *(?:請)?計算 *{_OPERAND} *(加上|減去|[+＋\-－]) *{_OPERAND}'
                       r' *[,，] *(單位為|(?:統一)?換算成) *([^。?？\s]{1,8})[。?？]?')
@@ -73,6 +78,9 @@ _REASONS = {
     'table_invalid': '範圍需從完整表頭開始，各資料列欄數須一致。',
     'header_ambiguous': '表頭有空白或重複欄名，無法唯一對應。',
     'column_missing': '表頭沒有指定的查找欄或數值欄。',
+    'projection_columns_invalid': '請使用互不重複的欄名，並保留「來源」給每列原文引用。',
+    'projection_column_missing': '找不到指定欄名，請使用完整表頭（含原有單位）。',
+    'projection_output_limit': '整理結果超過 16,000 字，請縮小行號範圍或減少欄位。',
     'row_missing': '指定範圍內找不到符合鍵值的資料列。',
     'row_ambiguous': '指定範圍內有多筆符合鍵值的資料列，請縮小範圍或改用唯一鍵值。',
     'filter_unknown': '部分資料列的條件欄位空白，無法確定是否符合。',
@@ -107,6 +115,18 @@ def parse_request(question, unit_pattern, supported_units):
         operands.append({**rows[0], 'citation': citation, 'key_column': key, 'key_value': value, 'value_column': column})
     return dict(schema=PLAN, request=question, operation='sum' if operator in ('加上', '+', '＋') else 'difference',
                 unit=unit, convert=convert, operands=operands)
+
+
+def parse_projection(question):
+    if not isinstance(question, str) or len(question) > 640:
+        return None
+    match = _PROJECTION_REQUEST.fullmatch(question.strip())
+    if match is None:
+        return None
+    citation = match[1]
+    ranges, _ = requested_ranges(citation)
+    return {'schema': PROJECTION_PLAN, 'request': question, 'operands': [{**ranges[0], 'citation': citation}],
+            'columns': re.findall(_TOKEN, match['columns'])}
 
 
 def _target_unit(unit, convert, unit_pattern, supported_units):
@@ -402,6 +422,30 @@ def _table_rows(source):
     except csv.Error:
         return None
     return [cell.strip() for cell in header], data, 1
+
+
+def project(operand, source, columns):
+    if len(columns) != len(set(columns)) or '來源' in columns:
+        return 'projection_columns_invalid', []
+    if source['status'] != 'provided':
+        return source['status'], []
+    table = _table_rows(source)
+    if table is None:
+        return 'table_invalid', []
+    header, rows, offset = table
+    if not 1 <= len(header) <= 80 or any(len(row) != len(header) for row in rows):
+        return 'table_invalid', []
+    if not all(header) or len(set(header)) != len(header):
+        return 'header_ambiguous', []
+    if any(column not in header for column in columns):
+        return 'projection_column_missing', []
+    indexes = [header.index(column) for column in columns]
+    first = operand['start_line'] + offset
+    return 'complete', [
+        {**{column: row[index] for column, index in zip(columns, indexes, strict=True)},
+         '來源': f'[D{operand["document_id"]}:L{line}]'}
+        for line, row in enumerate(rows, first)
+    ]
 
 
 def lookup(operand, source, unit_pattern):

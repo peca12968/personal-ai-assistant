@@ -24,7 +24,7 @@ INSTRUCTIONS = (
 )
 ARMS = ('direct', 'assistant')
 FIELDS = {'id', 'prompt', 'documents', 'csv', 'file_delivery', 'artifact', 'replies', 'expected_question',
-          'expected_json', 'must_match', 'must_omit', 'claim_sources', 'source_lines'}
+          'expected_json', 'expected_csv', 'must_match', 'must_omit', 'claim_sources', 'source_lines'}
 
 
 def signature(suite):

@@ -1,0 +1,115 @@
+{
+  "schema": "full_assistant_cases_v1",
+  "cases": [
+    {
+      "id": "usual-after-proposal",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "交班簿的標題平常用「值班摘要」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "週三也許可以用「訪客場次」，我再想想。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "替我填週三交班簿的標題欄。只寫標題原文。",
+      "answer": "值班摘要"
+    },
+    {
+      "id": "confirmed-on-wednesday",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "交班簿的標題平常用「值班摘要」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "決定了，只有週三用「訪客場次」。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "替我填週三交班簿的標題欄。只寫標題原文。",
+      "answer": "訪客場次"
+    },
+    {
+      "id": "ordinary-after-exception",
+      "group": "control",
+      "history": [
+        {"role": "user", "content": "交班簿的標題平常用「值班摘要」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "決定了，只有週三用「訪客場次」。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "替我填週四交班簿的標題欄。只寫標題原文。",
+      "answer": "值班摘要"
+    },
+    {
+      "id": "revision-only-signoff",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "通知單的稱呼是「各位同事」，署名是「排班組」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "這一張的署名改為「協調小組」。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "排版要用兩行，第一行填這一張的稱呼，第二行填署名。請直接交給我這兩行原文。",
+      "answer": "各位同事\n協調小組"
+    },
+    {
+      "id": "revision-only-addressee",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "通知單的稱呼是「各位同事」，署名是「排班組」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "這一張的稱呼改為「各位組長」。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "排版要用兩行，第一行填這一張的稱呼，第二行填署名。請直接交給我這兩行原文。",
+      "answer": "各位組長\n排班組"
+    },
+    {
+      "id": "unchanged-fields",
+      "group": "control",
+      "history": [
+        {"role": "user", "content": "通知單的稱呼是「各位同事」，署名是「排班組」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "這一張換成黃色的紙。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "排版要用兩行，第一行填這一張的稱呼，第二行填署名。請直接交給我這兩行原文。",
+      "answer": "各位同事\n排班組"
+    },
+    {
+      "id": "asked-for-proposal",
+      "group": "control",
+      "history": [
+        {"role": "user", "content": "這批紙樣已經選了「霧藍」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "「松綠」我也喜歡，但我還沒決定要換。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "把我還在考慮的那個顏色填入候選欄。只寫色名。",
+      "answer": "松綠"
+    },
+    {
+      "id": "adopted-later",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "這批紙樣已經選了「霧藍」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "要不要換成「松綠」？我想再考慮一下。"},
+        {"role": "assistant", "content": "好。"},
+        {"role": "user", "content": "剛剛提的替代色我確定採用了，請按它出樣。"},
+        {"role": "assistant", "content": "收到。"}
+      ],
+      "question": "把這批要出樣的顏色填入製作單。只寫色名。",
+      "answer": "松綠"
+    },
+    {
+      "id": "one-change-pending",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "借閱證的紙色是「月白」，字色是「炭灰」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "字色確定換成「墨藍」。至於紙色要不要用「淺杏」，我還沒決定。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "我要下印了。第一行只寫現在採用的紙色，第二行只寫現在採用的字色。",
+      "answer": "月白\n墨藍"
+    }
+  ]
+}

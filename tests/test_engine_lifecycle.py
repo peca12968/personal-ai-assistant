@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from assistant.engine import Assistant, CodexEngine, EngineError
 from assistant.store import Store
+from scripts.learning.runtime import web_model_task
 
 
 class EngineLifecycleTests(unittest.TestCase):
@@ -55,7 +56,8 @@ class EngineLifecycleTests(unittest.TestCase):
     def invoke(self, code, prompt='hello', cancel=None):
         def command(output):
             return [sys.executable, '-c', code, str(output)]
-        with patch.object(self.engine, 'command', side_effect=command), patch('assistant.engine.subprocess.Popen', side_effect=self.spawn):
+        with (web_model_task('chat', cancel), patch.object(self.engine, 'command', side_effect=command),
+              patch('assistant.engine.subprocess.Popen', side_effect=self.spawn)):
             return self.engine.answer(prompt, cancel)
 
     def test_large_unicode_prompt_is_read_exactly_after_child_cwd_change(self):
@@ -127,11 +129,13 @@ class EngineLifecycleTests(unittest.TestCase):
             launch.assert_not_called()
 
     def test_startup_failure_and_local_io_failure_are_readable(self):
-        with patch.object(self.engine, 'command', return_value=[str(self.root / 'missing.exe')]), self.assertRaises(EngineError) as caught:
-            self.engine.answer('hello')
-        self.assertEqual(caught.exception.code, 'launch_failed')
-        with patch('assistant.engine.tempfile.TemporaryFile', side_effect=OSError('PRIVATE_PATH')), self.assertRaises(EngineError) as caught:
-            self.engine.answer('hello')
+        with web_model_task('chat'), patch.object(self.engine, 'command', return_value=[str(self.root / 'missing.exe')]):
+            with self.assertRaises(EngineError) as caught:
+                self.engine.answer('hello')
+            self.assertEqual(caught.exception.code, 'launch_failed')
+            with patch('assistant.engine.tempfile.TemporaryFile', side_effect=OSError('PRIVATE_PATH')):
+                with self.assertRaises(EngineError) as caught:
+                    self.engine.answer('hello')
         self.assertEqual(caught.exception.code, 'local_io')
         self.assertNotIn('PRIVATE_PATH', str(caught.exception))
 
@@ -158,7 +162,8 @@ class EngineLifecycleTests(unittest.TestCase):
         def slow_command(output):
             time.sleep(0.1)
             return [sys.executable, '-c', 'pass']
-        with patch.object(self.engine, 'command', side_effect=slow_command), patch('assistant.engine.subprocess.Popen') as launch, self.assertRaises(EngineError) as caught:
+        with (web_model_task('chat'), patch.object(self.engine, 'command', side_effect=slow_command),
+              patch('assistant.engine.subprocess.Popen') as launch, self.assertRaises(EngineError) as caught):
             self.engine.answer('hello')
         self.assertEqual(caught.exception.code, 'timeout')
         launch.assert_not_called()
@@ -210,7 +215,7 @@ class EngineLifecycleTests(unittest.TestCase):
     def test_cli_reports_engine_failure_without_traceback_or_fabricated_answer(self):
         code = ('import sys; from unittest.mock import patch; from assistant.engine import EngineError; '
                 'from assistant.__main__ import main; '
-                'sys.argv=["assistant","--data-dir",sys.argv[1],"--ask","test question"]; '
+                'sys.argv=["assistant","--engine","codex","--data-dir",sys.argv[1],"--ask","test question"]; '
                 'p=patch("assistant.engine.CodexEngine.answer",side_effect=EngineError("controlled failure")); '
                 'p.start(); main()')
         result = subprocess.run([sys.executable, '-c', code, str(self.root / 'cli')], capture_output=True, encoding='utf-8', timeout=10)

@@ -60,6 +60,41 @@ class DocumentTableTests(unittest.TestCase):
         self.assertEqual(receipt['observations'][1]['cell'], '125')
         self.assertIn('[D2:L3] 1 g = 1/1000 公斤', document_calculation.describe(receipt))
 
+    def test_document_projection_preserves_markdown_row_order_and_ignores_literal_citations(self):
+        doc = self.attach('燈光.md', '檢測結果\n| 檢測點 | 讀值 |\n| --- | --- |\n'
+                                  '| E-02 | 032.50 lx |\n| E-01 | 3 lx [D9:L1] |')
+        question = f'文件整理：將 [D{doc}:L2-L5] 的「讀值」、「檢測點」整理成 JSON 陣列，每列附來源。'
+        answer, receipt = self.ask(question, schema=document_table.PROJECTION_RECEIPT)
+        self.assertEqual(json.loads(answer['content']), [
+            {'讀值': '032.50 lx', '檢測點': 'E-02', '來源': f'[D{doc}:L4]'},
+            {'讀值': '3 lx [D9:L1]', '檢測點': 'E-01', '來源': f'[D{doc}:L5]'},
+        ])
+        self.assertEqual([row['citation'] for row in answer['citation_checks']], [f'[D{doc}:L4]', f'[D{doc}:L5]'])
+        self.assertTrue(document_calculation.describe(receipt).endswith(f'表頭 [D{doc}:L2]'))
+        wrong_citation = answer['content'].replace(f'"來源": "[D{doc}:L5]"', f'"來源": "[D{doc}:L4]"')
+        with self.assertRaisesRegex(ValueError, '來源或結果'):
+            document_calculation.validate(receipt, wrong_citation, question)
+
+    def test_document_projection_reports_invalid_columns_rows_and_ranges_without_partial_json(self):
+        ok = self.attach('測距.tsv', '點位\t距離（m）\n甲\t000.50\n乙\t0.60')
+        malformed = self.attach('缺欄.csv', '點位,距離（m）\n甲,000.50\n乙')
+        repeated = self.attach('重複欄.csv', '點位,點位\n甲,乙')
+        private = self.attach('另一對話.csv', '點位,距離（m）\n甲,0.70', sid=self.store.new_session())
+        for doc, end, columns, status in (
+                (ok, 3, '「距離」', 'projection_column_missing'),
+                (ok, 3, '「點位」、「來源」', 'projection_columns_invalid'),
+                (ok, 3, '「點位」、「點位」', 'projection_columns_invalid'),
+                (ok, 4, '「點位」', 'line_out_of_bounds'),
+                (malformed, 3, '「點位」', 'table_invalid'),
+                (repeated, 2, '「點位」', 'header_ambiguous'),
+                (private, 2, '「點位」', 'document_not_attached')):
+            with self.subTest(doc=doc, columns=columns, status=status):
+                question = f'文件整理：將 [D{doc}:L1-L{end}] 的{columns}輸出成 JSON 陣列，每列附來源。'
+                answer, receipt = self.ask(question, schema=document_table.PROJECTION_RECEIPT)
+                self.assertEqual(receipt['status'], status)
+                self.assertEqual(receipt['rows'], [])
+                self.assertTrue(answer['content'].startswith('無法整理'))
+
     def test_markdown_and_contained_range_share_one_snapshot(self):
         self.attach('route.md', '引言\n| 路線 | 長度 |\n| :--- | ---: |\n| 北 | 0.6 km |\n| 南 | 650 m |')
         question = ('文件問答：計算 [D1:L2-L5] 中「路線」為「南」的「長度」 加上 '

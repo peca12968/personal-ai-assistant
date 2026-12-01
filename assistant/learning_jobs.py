@@ -27,7 +27,7 @@ def prepare(store,selected,suite,settings,*,parent=None,existing=None,cancel=Non
         if existing is None: result['batch_id']=batches.prepare(store,selected,parent=parent)
         else: idle.prepared_batch(store.path.parent,existing)
         if cancel and cancel.is_set(): raise ValueError('已停止；已準備批次保留，沒有啟動訓練。')
-        result['job_id']=idle.prepare(store.path.parent,result['batch_id'],suite,**settings)
+        result['job_id']=idle.prepare(store.path.parent,result['batch_id'],suite,compact_text=True,**settings)
         result['preview']=inspect(store.path.parent,result['job_id'])
     except Exception as exc: result['error']=str(exc)[:2000]
     return result

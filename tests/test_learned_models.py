@@ -192,7 +192,8 @@ class LearnedModelTests(unittest.TestCase):
         run(['use','--base','--revision','1'])
         self.assertEqual(len(json.loads(run(['history']).stdout)['items']),2)
         app=[sys.executable,'-m','assistant']
-        run(['--local-active','--doctor'],2,app)
+        self.assertIn('unadapted_base',run(['--local-active','--doctor'],entry=app).stdout)
+        run(['--engine','codex','--local-active','--doctor'],2,app)
         run(['--engine','local','--local-active','--local-batch',self.bid,'--doctor'],2,app)
         self.assertIn('unadapted_base',run(['--engine','local','--local-active','--doctor'],entry=app).stdout)
         self.assertIn('batch-'+self.bid,run(['--engine','local','--local-batch',self.bid,'--doctor'],entry=app).stdout)

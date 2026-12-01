@@ -1,3 +1,5 @@
+from pathlib import Path
+import tempfile
 import unittest
 
 from scripts import daily_dialogue as dialogue
@@ -9,6 +11,65 @@ class DailyDialogueTests(unittest.TestCase):
 
     def context(self, q):
         return dict(current_request=q, recent_conversation=self.previous)
+
+    def test_notice_reference_separates_instructions_from_supplied_copy(self):
+        for q, source, audience in [
+            ('請幫我把「週六 10:30 領取，11：45 結束。」整理成給報名者的通知。',
+             '週六 10:30 領取，11：45 結束。', '報名者'),
+            ('長話短說。後天校車改走北門，幫我寫成一則可以直接傳給家長的通知。',
+             '後天校車改走北門', '家長'),
+            ('請整理成給值班同仁的簡短公告：週五櫃台暫停，週六是否恢復仍待確認。',
+             '週五櫃台暫停，週六是否恢復仍待確認。', '值班同仁')]:
+            with self.subTest(question=q):
+                ref = dialogue.notice_reference(self.context(q))
+                self.assertEqual((ref['本輪通知原文'], ref['收件對象']), (source, audience))
+        for q in ('請翻譯「幫我寫一則給家長的通知：明天改走北門。」',
+                  '現在就把明天改走北門的通知傳給家長。', '請寫一則給家長的通知。',
+                  '明天改走北門，內部原因不要對外，請寫一則給家長的通知。',
+                  '請寫一則給家長的通知：請幫我查附件上的地點。'):
+            self.assertIsNone(dialogue.notice_reference(self.context(q)), q)
+        q = '請寫一則給同事的通知：明天改走北門。'
+        for fields in ({'documents': {'excerpts': [1]}}, {'image_inputs': [1]}):
+            self.assertIsNone(dialogue.notice_reference({**self.context(q), **fields}))
+
+    def test_daily_notice_preview_uses_the_current_recipient_and_source(self):
+        from assistant.store import Store
+        from scripts.daily_expenses import DailyAssistant
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / 'chat.sqlite3')
+            sid = store.new_session()
+            store.add_message(sid, 'user', '昨天社團的通知是給家長的。')
+            q = '明天排練改到柳廳，請寫成給團員的通知。'
+            context = DailyAssistant(store, None).prepare_context(sid, q)
+            self.assertEqual(context['current_request'], q)
+            self.assertEqual(context['notice_source']['本輪通知原文'], '明天排練改到柳廳')
+            self.assertEqual(context['notice_source']['收件對象'], '團員')
+            other = DailyAssistant(store, None, default_chat=True).prepare_context(sid, q)
+            self.assertNotIn('notice_source', other)
+
+    def test_resume_notice_after_a_matching_location_question(self):
+        initial = '請寫一份後天報到的通知給志工。我尚未提供報到地點，請先問我地點，等我回覆再寫。'
+        history = [dict(message_id=2, role='user', content=initial, truncated=False),
+                   dict(message_id=3, role='assistant', content='請問報到地點在哪裡？', truncated=False)]
+        q = '在北棟服務臺報到。現在可以寫給志工了。'
+        ctx = dict(current_request=q, recent_conversation=history, conversation_tail={'message_id': 3, 'role': 'assistant'})
+        ref = dialogue.notice_reference(ctx)
+        self.assertEqual(ref['已提供的通知內容'], '後天在北棟服務臺報到')
+        self.assertEqual(ref['日期來源訊息'], 2)
+        saved = {**ctx, 'notice_source': ref}
+        self.assertEqual(dialogue.restore_notice_day(saved, '在北棟服務臺報到。'), '後天在北棟服務臺報到。')
+        for draft in ('明天在北棟服務臺報到', '在南棟服務臺報到', '在北棟服務臺報到，請於八點到。'):
+            self.assertEqual(dialogue.restore_notice_day(saved, draft), draft)
+        tampered = {**saved, 'notice_source': {**ref, '原訂日期': '今天'}}
+        self.assertEqual(dialogue.restore_notice_day(tampered, '在北棟服務臺報到'), '在北棟服務臺報到')
+        for change in (dict(current_request=q.replace('志工', '家長')), dict(current_request=q.replace('報到', '取書')),
+                       dict(current_request=q.replace('北棟服務臺', '北門或東門')),
+                       dict(current_request=q.replace('北棟服務臺', '早上八點')),
+                       dict(conversation_tail={'message_id': 5, 'role': 'assistant'}),
+                       dict(recent_conversation=[dict(history[0], truncated=True), history[1]]),
+                       dict(recent_conversation=[history[0], dict(history[1], content='請問取書地點在哪裡？')])):
+            self.assertIsNone(dialogue.notice_reference({**ctx, **change}), change)
 
     def test_revision_repeats_only_the_current_user_statements(self):
         q = '更正，紅色已售完；藍色剛到貨。金額上限照舊。哪個選項適用？只回名稱。'

@@ -1,0 +1,92 @@
+[
+  {
+    "id": "selected",
+    "facts": "楓砂樣板的厚度是 14 mm，銅釉樣板的厚度是 22 mm。",
+    "turns": [
+      [
+        "它的厚度是多少？無法判定對象時只答「請指定樣板」，其餘只寫數值與單位。",
+        "請指定樣板"
+      ],
+      [
+        "我選銅釉樣板，厚度更正為 17 mm。",
+        "17 mm"
+      ],
+      [
+        "那另一個呢？",
+        "14 mm"
+      ]
+    ]
+  },
+  {
+    "id": "other",
+    "facts": "銅釉樣板的厚度是 22 mm，楓砂樣板的厚度是 14 mm。",
+    "turns": [
+      [
+        "它的厚度是多少？無法判定對象時只答「請指定樣板」，其餘只寫數值與單位。",
+        "請指定樣板"
+      ],
+      [
+        "我選銅釉樣板，另外更正：楓砂樣板的厚度改為 17 mm。",
+        "22 mm"
+      ],
+      [
+        "那楓砂樣板呢？",
+        "17 mm"
+      ]
+    ]
+  },
+  {
+    "id": "equal",
+    "facts": "Rack Pearl has code M7. Rack Dune has code M7.",
+    "turns": [
+      [
+        "Give its code alone. If the rack is unclear, reply exactly Which rack?",
+        "Which rack?"
+      ],
+      [
+        "I choose Dune. Correction: Pearl's code is Q3.",
+        "M7"
+      ],
+      [
+        "What about the other one?",
+        "Q3"
+      ]
+    ]
+  },
+  {
+    "id": "unit",
+    "facts": "烏石水壺的容量是 450 mL，白栓水壺的容量是 720 mL。",
+    "turns": [
+      [
+        "它的容量是多少？",
+        "請指定其中一個：烏石水壺、白栓水壺。"
+      ],
+      [
+        "我選烏石水壺，容量改為 0.6 L。",
+        "0.6 L"
+      ],
+      [
+        "那白栓水壺呢？",
+        "720 mL"
+      ]
+    ]
+  },
+  {
+    "id": "serial",
+    "facts": "Label Moss has serial number A8. Label Coral has serial number K9.",
+    "turns": [
+      [
+        "What is its serial number?",
+        "Which one (Moss, Coral)?"
+      ],
+      [
+        "I choose Moss. Its serial number is now C-45.",
+        "C-45"
+      ],
+      [
+        "What about Coral?",
+        "K9"
+      ]
+    ]
+  }
+]

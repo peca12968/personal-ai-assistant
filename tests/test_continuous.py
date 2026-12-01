@@ -193,7 +193,7 @@ class ContinuousTests(unittest.TestCase):
 
     def test_cli_explicit_limits_and_incompatible_arguments(self):
         from assistant.__main__ import main
-        args = ['assistant','--data-dir',str(self.root),'--session',self.sid,'--run-goal',self.gid,
+        args = ['assistant','--engine','codex','--data-dir',str(self.root),'--session',self.sid,'--run-goal',self.gid,
                 '--continuous-steps','10','--continuous-minutes','2']
         with patch('sys.argv',args), patch('assistant.__main__.CodexEngine',return_value=ScriptedEngine(*([CALC]*7+[FINISH]))), contextlib.redirect_stdout(io.StringIO()) as out:
             main()

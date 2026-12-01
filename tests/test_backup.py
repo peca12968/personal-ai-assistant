@@ -60,6 +60,36 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(len(other.memories()), 2)
         self.assertEqual(other.answer_checks(self.mid)[0]['range_valid'], True)
 
+    def test_legacy_restore_reserves_detached_document_ids_from_saved_sources(self):
+        before = self.store.answer_context(self.mid)
+        document, = self.store.documents(self.sid)
+        old_id = document['id']
+        self.assertEqual(before['documents']['catalog'][0]['document_id'], old_id)
+        # A pre-upgrade table had the same columns but no persistent ID sequence.
+        with self.store.connect() as db:
+            schema, = db.execute("SELECT sql FROM sqlite_master WHERE name='documents'").fetchone()
+            db.execute('ALTER TABLE documents RENAME TO documents_with_sequence')
+            db.execute(schema.replace(' AUTOINCREMENT', ''))
+            db.execute('INSERT INTO documents SELECT * FROM documents_with_sequence')
+            db.execute('DROP TABLE documents_with_sequence')
+        self.store.detach_document(self.sid, old_id)
+        first = self.root / 'legacy-restored'
+        restore_backup(self.backup(), first)
+        migrated = Store(first / 'assistant.sqlite3')
+        self.assertEqual(migrated.documents(self.sid), [])
+        new = migrated.import_document_bytes(self.sid, 'new.txt', b'New source')
+        self.assertGreater(new['id'], old_id)
+        self.assertEqual(migrated.answer_context(self.mid), before)
+        migrated.detach_document(self.sid, new['id'])
+
+        second = self.root / 'updated-restored'
+        restore_backup(create_backup(migrated.path)['path'], second)
+        reopened = Store(second / 'assistant.sqlite3')
+        fresh = reopened.import_document_bytes(self.sid, 'next.txt', b'Next source')
+        self.assertGreater(fresh['id'], new['id'])
+        self.assertEqual(reopened.answer_checks(self.mid), self.store.answer_checks(self.mid))
+
+
     def test_wal_committed_content_included_and_uncommitted_excluded(self):
         connection = sqlite3.connect(self.store.path)
         self.addCleanup(connection.close)

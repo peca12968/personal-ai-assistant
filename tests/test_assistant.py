@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from assistant.engine import Assistant, CodexEngine, EngineError, build_prompt
 from assistant.store import Store
+from scripts.learning.runtime import web_model_task
 from scripts.publish import SECRET, validate_path
 
 
@@ -111,7 +112,7 @@ class EngineProcessTests(unittest.TestCase):
                 "text=sys.stdin.read()\n"
                 "Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('received '+text,encoding='utf-8')\n", encoding='utf-8')
             original = engine.command
-            with patch('assistant.engine.find_codex', return_value='codex'), patch.object(engine, 'command',
+            with web_model_task('chat'), patch('assistant.engine.find_codex', return_value='codex'), patch.object(engine, 'command',
                     side_effect=lambda output: [sys.executable, str(fake), *original(output)[1:]]):
                 self.assertEqual(engine.answer('relative-path test'), 'received relative-path test')
 
@@ -138,7 +139,7 @@ class EngineProcessTests(unittest.TestCase):
         import sys
         with tempfile.TemporaryDirectory() as tmp:
             engine = CodexEngine(Path(tmp), timeout=0.1)
-            with patch.object(engine, "command", return_value=[sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(30)"]):
+            with web_model_task('chat'), patch.object(engine, "command", return_value=[sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(30)"]):
                 with self.assertRaisesRegex(EngineError, "逾時"):
                     engine.answer("test")
 

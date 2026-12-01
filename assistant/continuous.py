@@ -14,6 +14,9 @@ REASONS = {
     'step_budget': '此次步數上限', 'goal_limit': '目標累計32步上限',
     'deadline': '此次時間上限', 'cancelled': '已要求停止本機流程',
     'sources_changed': '參考來源變更，需另建目標',
+    'filename_conflict': '定稿需新檔名',
+    'artifact_conflict': '交付資料夾已有不同內容的同名檔案',
+    'comparison_withdrawn': '比較欄位已撤回，待正式定案',
     'repeated_errors': '連續三次工具錯誤', 'failed': '流程錯誤，未自動重試',
     'interrupted': '先前本機執行中斷，雲端請求狀態未知',
 }

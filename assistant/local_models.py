@@ -11,6 +11,8 @@ MAX_INPUT_TOKENS = 24576
 MAX_OUTPUT_TOKENS = 512
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_RESULT_BYTES = 2 * 1024 * 1024 + 8192
+CHAT_ADMISSION_ENV = 'PERSONAL_ASSISTANT_CHAT_ADMISSION'
+CHAT_BUDGET_DETAILS_ENV = 'PERSONAL_ASSISTANT_CHAT_BUDGET_DETAILS'
 
 
 def read_json(path, limit=2 * 1024 * 1024):
@@ -70,14 +72,26 @@ def description(selection):
             'input_token_limit': MAX_INPUT_TOKENS, 'output_token_limit': MAX_OUTPUT_TOKENS}
 
 
-def verify_assets(selection):
-    if select(selection.get('experiment')) != selection:
-        raise ValueError('Selected model metadata changed')
+def input_budget_message(measured, limit):
+    return (f'完整輸入共有 {measured:,} tokens，本輪最多 {limit:,} tokens。'
+            '輸入包含系統指引、對話與文件。請縮短輸入或減少帶入的背景。')
+
+
+def verify_base_assets(*, tokenizer_only=False):
     manifest = validate_manifest(read_json(ROOT/'scripts/learning/model.json', 65536))
     base = ROOT/'data/learning/models/Qwen3-4B'/manifest['revision']
     for item in manifest['files']:
+        if tokenizer_only and item['name'].endswith('.safetensors'):
+            continue
         if not verify(base/item['name'], item):
             raise ValueError('Pinned base asset missing or changed')
+    return base
+
+
+def verify_assets(selection):
+    if select(selection.get('experiment')) != selection:
+        raise ValueError('Selected model metadata changed')
+    base = verify_base_assets()
     adapter = None
     if selection['experiment'] is not None:
         adapter = ROOT/'data/learning/experiments'/selection['experiment']/'stage-b-adapter'

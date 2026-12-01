@@ -24,6 +24,7 @@ _ASSIGNMENT = re.compile(
     r'(?P<value>[^，,]+?)(?:[，,]\s*(?:件數|其餘資料|其他欄值)(?:不變|維持原值))?$'
 )
 _CITATION = re.compile(r'\[D([1-9][0-9]{0,10}):L([1-9][0-9]{0,10})\]')
+_SCOPED_ASSIGNMENT = re.compile(rf'(?P<lead>(?:請\s*)?正式更正)\s*(?P<origin>{_CITATION.pattern})\s*的\s*(?P<body>「.+)')
 _BASE = {('mass', '每件'): '每件重量', ('mass', '每份'): '每份重量',
          ('mass', '每袋'): '每袋重量', ('mass', '每箱'): '每箱重量',
          ('mass', '總'): '總重量', ('mass', ''): '重量',
@@ -51,33 +52,77 @@ def _value(text, kind, default_unit):
     return None
 
 
-def _assignments(note):
+def _assignments(note, *, scoped):
     clauses = goal_guidance_sources.standalone_clauses(note['content'])
     for _, clause, inquiry in clauses:
-        match = _ASSIGNMENT.fullmatch(clause) if not inquiry else None
+        scope = _SCOPED_ASSIGNMENT.fullmatch(clause) if scoped and not inquiry else None
+        candidate = f'{scope["lead"]} {scope["body"]}' if scope else clause
+        match = _ASSIGNMENT.fullmatch(candidate) if not inquiry else None
         if not match or not (re.match(r'^(?:請\s*)?正式更正', clause) or match['verb']):
             continue
         named, default_unit = _field(match['field'].strip())
         if named is None or (value := _value(match['value'], named[0], default_unit)) is None:
             continue
-        yield (match['entity'], named), {
+        origin = scope['origin'] if scope else None
+        correction = {
             'entity': match['entity'], 'field': _BASE[named], 'value': str(value),
             'new_text': match['value'].strip(), 'quote': clause, 'citation': note['citation'],
             'source_sha256': note['sha256'], 'steps_seen': note['steps_seen'],
         }
+        if origin:
+            correction['scope_citation'] = origin
+        yield (match['entity'], named, origin), correction
 
 
-def _latest(notes):
+def _latest(notes, *, scoped):
     results = {}
     for note in notes:
         current = {}
-        for key, correction in _assignments(note):
+        for key, correction in _assignments(note, scoped=scoped):
             current.setdefault(key, []).append(correction)
         for key, choices in current.items():
             # Conflicting values in the same user correction need interpretation.
             if len({item['value'] for item in choices}) == 1:
                 results[key] = choices[-1]
     return results
+
+
+def scoped_assignments(content):
+    if not isinstance(content, str):
+        return []
+    return [(key, row['value']) for key, row in _assignments(
+        {'content': content, 'citation': '', 'sha256': '', 'steps_seen': 0}, scoped=True) if key[2] is not None]
+
+
+def validate_targets(db, sid, sources, assignments):
+    index = {item['document_id']: item['sha256'] for item in sources}
+    provided = {}
+    for (entity, field, origin), new in assignments:
+        did, line = map(int, _CITATION.fullmatch(origin).groups())
+        doc = db.execute('SELECT sha256,content FROM documents WHERE session_id=? AND id=?', (sid, did)).fetchone()
+        lines = doc[1].splitlines() if doc and doc[0] == index.get(did) else []
+        if not 1 <= line <= len(lines) or _source_value(lines[line - 1], entity, field) is None:
+            raise ValueError(f'{origin} 找不到所指定品項與欄位的原值，請核對選用的文件行。')
+        key = entity, field, origin
+        if provided.setdefault(key, new) != new:
+            raise ValueError(f'{origin} 同一欄位有兩個更正值，請確認要採用哪一個。')
+
+
+def _for_source(index, origin):
+    selected = {}
+    for (entity, field, scope), note in index.items():
+        if scope is not None and scope != origin:
+            continue
+        key = entity, field
+        chosen = selected.get(key)
+        if chosen and _priority(chosen) > _priority(note):
+            continue
+        selected[key] = note
+    return selected
+
+
+def _priority(note):
+    return int(note['citation'][4:-1]), bool(note.get('scope_citation'))
 
 
 def _source_value(line, entity, field):
@@ -114,23 +159,15 @@ def _csv_cells(content, edits):
 
 def _cited_lines(row, write_step, steps, sources):
     matches = {tuple(map(int, found.groups())) for cell in row for found in _CITATION.finditer(cell)}
-    validated = {row['citation'] for row in write_step['observation'].get('citation_checks', ())
-                 if row.get('range_valid') is True}
+    validated = ({row['citation'] for row in write_step['observation'].get('citation_checks', ())
+                  if row.get('range_valid') is True} if write_step else None)
     wanted = [{'document_id': did, 'start_line': line, 'end_line': line}
-              for did, line in sorted(matches) if f'[D{did}:L{line}]' in validated]
+              for did, line in sorted(matches) if validated is None or f'[D{did}:L{line}]' in validated]
     if not wanted:
         return []
     _, found = source_decision.gather_lines(wanted, steps, sources)
     return [{'citation': f'[D{doc}:L{line}]', 'read_step': step, 'source_sha256': digest, 'line': text}
             for (doc, line), (step, digest, text) in found.items()]
-
-
-def _document_proof(row, write_step, steps, sources, key, value):
-    applicable = [(original, proof) for proof in _cited_lines(row, write_step, steps, sources)
-                  if (original := _source_value(proof['line'], *key)) is not None]
-    if not applicable or len({original for original, _ in applicable}) != 1:
-        return []
-    return [proof for original, proof in applicable if original == value]
 
 
 def _previous_value(row, value, correction, step):
@@ -143,9 +180,9 @@ def _previous_value(row, value, correction, step):
     return {key: correction[key] for key in ('citation', 'source_sha256', 'quote')}
 
 
-def provenance(goal, writes):
+def provenance(goal, writes, *, scoped=True):
     notes = goal.get('guidance_sources', ())
-    latest = _latest(notes)
+    latest = _latest(notes, scoped=scoped)
     if not latest:
         return {}
     result = {}
@@ -158,13 +195,26 @@ def provenance(goal, writes):
                    if correction and correction['steps_seen'] >= sequence}
         if not current:
             continue
-        prior = _latest(note for note in notes if note['steps_seen'] < sequence)
-        for scope, column, row, value, correction, _ in _csv_cells(action['content'], current):
-            if value is None or str(value) == correction['value']:
+        prior = _latest((note for note in notes if note['steps_seen'] < sequence), scoped=scoped)
+        keys = {(entity, field): True for entity, field, _ in current}
+        for scope, column, row, value, _, _ in _csv_cells(action['content'], keys):
+            if value is None:
                 continue
-            proof = _document_proof(row, step, goal['steps'][:sequence - 1], goal['sources'], scope, value)
-            if not proof and (earlier := _previous_value(row, value, prior.get(scope), step)):
+            applicable = [(source, original) for source in _cited_lines(row, step, goal['steps'][:sequence - 1], goal['sources'])
+                          if (original := _source_value(source['line'], *scope)) is not None]
+            if len(applicable) > 1 and any(key[:2] == scope and key[2] for key in current):
+                continue  # The row cannot be tied to a single corrected version.
+            origin = applicable[0][0]['citation'] if len(applicable) == 1 else None
+            correction = _for_source(current, origin).get(scope)
+            if not correction or str(value) == correction['value']:
+                continue
+            proof = [source for source, original in applicable if original == value]
+            if len({original for _, original in applicable}) > 1:
+                proof = []
+            if not proof and (earlier := _previous_value(row, value, _for_source(prior, origin).get(scope), step)):
                 proof = [earlier]
+            if origin and correction.get('scope_citation') and applicable[0][0] not in proof:
+                proof = [applicable[0][0], *proof] if proof else []
             if proof:
                 result.setdefault(key, []).append({**correction, 'csv_column': column,
                                                     'previous_value': str(value), 'previous_sources': proof})

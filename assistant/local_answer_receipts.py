@@ -16,7 +16,8 @@ def load_context(raw):
         raise ValueError('回答快照巢狀結構過深。') from exc
 
 
-def checked_row(db, mid, context, mode, field, validate, document_based=False, validate_origin=None):
+def checked_row(db, mid, context, mode, field, validate, document_based=False, validate_origin=None,
+                answer_limit=MAX_TEXT_BYTES):
     rows = db.execute('''SELECT CASE WHEN length(CAST(m.content AS BLOB))<=? THEN m.content END,
         m.role,m.session_id,r.status,
         CASE WHEN length(CAST(r.context_json AS BLOB))<=? THEN r.context_json END,
@@ -24,7 +25,7 @@ def checked_row(db, mid, context, mode, field, validate, document_based=False, v
         u.role,u.session_id,r.session_id,u.id FROM messages m
         JOIN answer_runs r ON r.answer_message_id=m.id
         JOIN messages u ON u.id=r.user_message_id WHERE m.id=? LIMIT 2''',
-        (MAX_TEXT_BYTES, MAX_JSON_BYTES, MAX_TEXT_BYTES, mid)).fetchall()
+        (answer_limit, MAX_JSON_BYTES, MAX_TEXT_BYTES, mid)).fetchall()
     if len(rows) != 1:
         raise ValueError('本機操作缺少唯一完成流程。')
     row = rows[0]
@@ -44,7 +45,8 @@ def checked_row(db, mid, context, mode, field, validate, document_based=False, v
     if document_based:
         if sources != plan['documents'] or sources != initial.get('documents'):
             raise ValueError('文件來源與原始回答流程不符。')
-        checks = check_citations(row[0], sources['excerpts'])
+        # Citation-shaped text is part of a verbatim document reply.
+        checks = [] if document_based == 'literal' else check_citations(row[0], sources['excerpts'])
     else:
         if sources != {'catalog': [], 'excerpts': []}:
             raise ValueError('本機操作快照包含未使用的文件。')
@@ -74,7 +76,10 @@ def read(store, mid, mode, field, validate, *, document_based=False, validate_or
         return checked_row(db, mid, context, mode, field, validate, document_based, validate_origin)
 
 
-def validate_saved(db, specs):
+def validate_saved(db, specs, *, scope_validators=None):
+    from . import named_topics, scoped_handoff_reply, scoped_handoff_table, scoped_named_topics
+    from .companion_profile import TONE_SCOPE, validate_tone_saved
+
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if 'answer_contexts' not in tables:
         return
@@ -85,3 +90,16 @@ def validate_saved(db, specs):
             mode = context.get('response_mode')
             if isinstance(mode, str) and mode in specs:
                 checked_row(db, mid, context, mode, *specs[mode])
+            scope = context.get('context_scope')
+            if scope_validators and isinstance(scope, str) and scope in scope_validators:
+                scope_validators[scope](db, mid, context)
+            if TONE_SCOPE in context:
+                validate_tone_saved(db, mid, context)
+            if named_topics.is_bound(context.get(named_topics.FIELD)):
+                named_topics.validate_saved(db, mid, context)
+            if scoped_named_topics.FIELD in context:
+                scoped_named_topics.validate_saved(db, mid, context)
+            if scoped_handoff_reply.FIELD in context:
+                scoped_handoff_reply.validate_saved(db, mid, context)
+            if scoped_handoff_table.FIELD in context:
+                scoped_handoff_table.validate_saved(db, mid, context)

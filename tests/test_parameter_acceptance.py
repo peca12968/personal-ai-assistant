@@ -170,7 +170,7 @@ class ParameterAcceptanceTests(unittest.TestCase):
             module = Mock()
             with patch.object(checks, 'read_manifest', return_value=manifest), patch.object(
                     cli.importlib.metadata, 'version', return_value=cli.EXPECTED_VERSIONS['transformers']), patch.dict(
-                    sys.modules, {'transformers': module}), patch.dict(cli.os.environ), patch.object(
+                    sys.modules, {'transformers': module}), patch.object(cli.os, 'environ', cli.os.environ.copy()), patch.object(
                     cli, 'count_inputs') as count:
                 count.side_effect = lambda *args: {'all_inputs_fit': False}
                 (base / 'model.safetensors').write_bytes(b'bad')
@@ -229,6 +229,36 @@ class ParameterAcceptanceTests(unittest.TestCase):
         self.assertEqual(checks.read_manifest(path)['suite']['cases'][0]['question'],'目標測試')
         self.assertFalse((path/'responses.json').exists())
         self.assertEqual(models.choice(self.root),models.initial())
+
+    def test_compact_comparison_preserves_history_and_regrades_the_actual_model_inputs(self):
+        cases = copy.deepcopy(CASES)
+        cases['cases'][0]['history'] = [{'role': 'user', 'content': '先前的條件是沿用白紙。'}]
+        uid = checks.prepare(self.root, self.bid, cases, compact_text=True)
+        path = checks.folder(self.root, uid)
+        manifest = checks.read_manifest(path, live=True)
+        boundary = checks.local_chat_budget.DATA_BOUNDARY
+        for phase in checks.PHASES:
+            original = manifest['prompts'][phase]['target']
+            wire = checks.model_prompt(manifest, phase, 'target')
+            self.assertLess(len(wire), len(original))
+            self.assertEqual(wire.rpartition(boundary)[1:], original.rpartition(boundary)[1:])
+            self.assertIn('先前的條件是沿用白紙。', wire)
+            self.assertEqual(json.loads(wire.rpartition(boundary)[2])['calculation_mode'], 'model_only_evaluation')
+
+        def capture(engine, prompt, cancel=None):
+            phase, cid = engine.destination.parent.name, engine.destination.name
+            self.assertEqual(prompt, manifest['model_prompts'][phase][cid])
+            return fake_answer(engine, prompt, cancel)
+
+        with patch.object(LocalEngine, 'answer', capture):
+            receipt = checks.run(self.root, uid)
+        self.assertEqual(receipt['status'], 'complete')
+        self.assertEqual(checks.report(self.root, uid)['receipt']['assessment'], receipt['assessment'])
+        for replacement in ('改過的指引' + boundary + wire.rpartition(boundary)[2], wire + ' '):
+            manifest['model_prompts']['candidate']['target'] = replacement
+            checks.batches.save(path / 'manifest.json', manifest)
+            with self.assertRaisesRegex(ValueError, '模型輸入'):
+                checks.read_manifest(path, live=True)
 
     def test_full_assistant_collection_regrades_evidence_without_activation(self):
         uid,path=self.prepared()

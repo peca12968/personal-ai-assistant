@@ -22,13 +22,18 @@ def count_inputs(manifest, tokenizer):
     rows = []
     for phase in checks.PHASES:
         for case in manifest['suite']['cases']:
-            request = {'schema': 'local_inference_request_v1', 'prompt': manifest['prompts'][phase][case['id']],
+            original = manifest['prompts'][phase][case['id']]
+            request = {'schema': 'local_inference_request_v1', 'prompt': checks.model_prompt(manifest, phase, case['id']),
                        'selection': manifest['selections'][phase]}
             messages = local_worker.request_messages(request)
             tokens = len(tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
                                                        enable_thinking=False))
             rows.append({'phase': phase, 'case_id': case['id'], 'input_tokens': tokens,
                          'over_by': max(0, tokens - limit)})
+            if 'model_prompts' in manifest:
+                full = local_worker.request_messages({**request, 'prompt': original})
+                rows[-1]['original_input_tokens'] = (tokens if request['prompt'] == original else
+                    len(tokenizer.apply_chat_template(full, tokenize=True, add_generation_prompt=True, enable_thinking=False)))
     return {'status': 'input_preflight', 'check_id': manifest['id'], 'manifest_sha256': checks.queue.digest(manifest),
             'input_token_limit': limit, 'all_inputs_fit': all(0 < r['input_tokens'] <= limit for r in rows),
             'cases': rows}
@@ -92,7 +97,9 @@ def main():
     parser.add_argument('--data-dir',type=Path,default=checks.ROOT/'data')
     parser.add_argument('--candidate'); parser.add_argument('--baseline',help='原版批次ID；省略則使用原始底座')
     parser.add_argument('--suite',type=Path); parser.add_argument('--id')
+    parser.add_argument('--compact-text', action='store_true', help='準備時固定精簡靜態指引與完整背景')
     args=parser.parse_args()
+    if args.compact_text and args.command != 'prepare': parser.error('--compact-text 只適用於 prepare。')
     if hasattr(sys.stdout,'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
     if args.command=='prepare' and (args.candidate is None or args.suite is None): parser.error('prepare需要--candidate與--suite。')
     if args.command in ('preflight','run','report') and args.id is None: parser.error('preflight/run/report需要--id。')
@@ -125,7 +132,7 @@ def main():
                 return 0 if result['all_inputs_fit'] else 1
         if args.command=='prepare':
             data=checks.models.local_models.read_json(args.suite,1024*1024)
-            result={'id':checks.prepare(args.data_dir,args.candidate,data,baseline=args.baseline),'status':'prepared'}
+            result={'id':checks.prepare(args.data_dir,args.candidate,data,baseline=args.baseline,compact_text=args.compact_text),'status':'prepared'}
         elif args.command=='run': result=checks.run(args.data_dir,args.id)
         else: result=checks.report(args.data_dir,args.id)
         print(json.dumps(result,ensure_ascii=False,indent=2))

@@ -7,6 +7,8 @@ MAX_CHARS = 200000
 PAGE_SIZE = 6
 EXCERPT_LINES = 40
 EXCERPT_CHARS = 800
+CHANGE_LABELS = {'insert': '新增', 'delete': '刪除', 'replace': '替換'}
+_EOL = {'\r\n': 'CRLF', '\r': 'CR', '\n': 'LF', '': '無結尾換行'}
 GUIDANCE = '''compare_documents比較此目標兩份已匯入副本，精確args：
 {"old_document_id":1,"new_document_id":2,"offset":0}。需兩個不同來源ID，依使用者指定的舊／新方向，不猜哪個較新；不重新讀外部路徑或修改文件。每份最多2000行、200000字；超限會拒絕，不會只比較開頭冒充全文。
 工具對完整副本做精確逐行對齊，保留大小寫及行內空白；搬移可能顯示成刪除／新增，不代表語意等價判斷或最小編輯數。comparison_complete只表示已比較全部行，不表示原文已全部提供。
@@ -62,7 +64,32 @@ def excerpt(document, lines, start, end, change_id, side):
     return row, status, stop + 1 if stop < end else None
 
 
-def compare(documents, args, cancel=None):
+def changed_blocks(old_lines, new_lines):
+    operations = SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes()
+    return [operation for operation in operations if operation[0] != 'equal']
+
+
+def exact_excerpt(lines, start, end, *, standalone_cr=True):
+    labels = []
+    used = 0
+    for index in range(start, min(end, start + EXCERPT_LINES)):
+        full = lines[index]
+        if full.endswith('\r\n'):
+            ending = '\r\n'
+        elif full.endswith('\n') or (standalone_cr and full.endswith('\r')):
+            ending = full[-1]
+        else:
+            ending = ''
+        line = f'L{index + 1}（{_EOL[ending]}）　{full.removesuffix(ending)}'
+        length = len(line) + bool(labels)
+        if used + length > EXCERPT_CHARS:
+            break
+        labels.append(line)
+        used += length
+    return labels, len(labels) == end - start
+
+
+def compare(documents, args, cancel=None, *, ranges=None):
     validate(args)
     check_cancel(cancel)
     by_id = {document['id']: document for document in documents}
@@ -72,20 +99,34 @@ def compare(documents, args, cancel=None):
     if any(len(doc['content']) > MAX_CHARS for doc in (old, new)):
         raise ValueError('文件比較每份最多200000字；未進行部分比較。')
     old_lines, new_lines = old['content'].splitlines(), new['content'].splitlines()
-    if max(len(old_lines), len(new_lines)) > MAX_LINES:
-        raise ValueError('文件比較每份最多2000行；未進行部分比較。')
+    selected = {'old': old_lines, 'new': new_lines}
+    origins = {'old': 0, 'new': 0}
+    exact = {'old': old['content'], 'new': new['content']}
+    if ranges:
+        if set(ranges) - set(selected):
+            raise ValueError('文件比較的行號範圍無效。')
+        for side, span in ranges.items():
+            start, stop = span['start_line'], span['end_line']
+            if not 1 <= start <= stop <= len(selected[side]):
+                raise ValueError('文件比較的行號範圍無法查讀。')
+            selected[side] = selected[side][start - 1:stop]
+            origins[side] = start - 1
+            exact[side] = ''.join(exact[side].splitlines(keepends=True)[start - 1:stop])
+    if max(map(len, selected.values())) > MAX_LINES:
+        raise ValueError('文件比較每側最多2000行；未進行部分比較。')
     # Hard input bounds cap the work even for repetitive lines. Cancellation is
     # checked on either side of alignment; this is not an OS-level sandbox.
     check_cancel(cancel)
-    operations = SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes()
+    changes = changed_blocks(selected['old'], selected['new'])
     check_cancel(cancel)
-    changes = [op for op in operations if op[0] != 'equal']
     offset = args['offset']
     if offset > len(changes):
         raise ValueError('比較offset超過變更區塊總數。')
     output, excerpts = [], []
     for index, (kind, i, end_i, j, end_j) in enumerate(changes[offset:offset + PAGE_SIZE], offset + 1):
         check_cancel(cancel)
+        i, end_i = i + origins['old'], end_i + origins['old']
+        j, end_j = j + origins['new'], end_j + origins['new']
         change = {'change_id': index, 'type': kind, 'old_range': line_range(i, end_i),
                   'new_range': line_range(j, end_j), 'old_anchor_after_line': i, 'new_anchor_after_line': j}
         for side, doc, lines, start, end in [('old', old, old_lines, i, end_i), ('new', new, new_lines, j, end_j)]:
@@ -98,8 +139,8 @@ def compare(documents, args, cancel=None):
     end = offset + len(output)
     return {'status': 'compared', 'comparison_complete': True, 'comparison_policy': 'exact_splitlines_alignment',
             'old_source': source(old, old_lines), 'new_source': source(new, new_lines),
-            'line_text_equal': not changes, 'decoded_text_equal': old['content'] == new['content'],
-            'byte_hash_equal': None if metadata(old) or metadata(new) else old['sha256'] == new['sha256'],
+            'line_text_equal': not changes, 'decoded_text_equal': exact['old'] == exact['new'],
+            'byte_hash_equal': None if ranges or metadata(old) or metadata(new) else old['sha256'] == new['sha256'],
             'source_fingerprint_equal': old['sha256'] == new['sha256'],
             'total_changes': len(changes),
             'changed_line_counts': {'old': sum(ei - i for _, i, ei, _, _ in changes),

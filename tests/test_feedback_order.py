@@ -129,6 +129,28 @@ class FeedbackOrderTests(unittest.TestCase):
             db.execute('DELETE FROM feedback_versions WHERE message_id=?',(mid,))
         with self.assertRaises(ValueError): validate_database(self.store.path)
 
+    def test_migrated_feedback_boundary_is_only_known_after_a_same_session_write(self):
+        source = self.add('舊定案')
+        latest = self.store.add_message(self.sid, 'user', '同一對話後來補充。')
+        other = self.store.add_message(self.store.new_session(), 'user', '別的對話。')
+        original = self.capture()
+        with self.store.connect() as db:
+            db.execute('ALTER TABLE feedback_versions DROP COLUMN history_through')
+        archive = create_backup(self.store.path, self.root/'pre-boundary.paibackup')
+        restore_backup(archive['path'], self.root/'boundary-copy')
+        restored = Store(self.root/'boundary-copy'/'assistant.sqlite3')
+        with restored.connect() as db:
+            self.assertIsNone(db.execute('SELECT history_through FROM feedback_versions').fetchone()[0])
+            self.assertEqual(feedback.capture(db, self.sid), original)
+        restored.rate(source, -1, '新定案')
+        with restored.connect() as db:
+            self.assertEqual(db.execute('SELECT history_through FROM feedback_versions').fetchone()[0], latest)
+        validate_database(restored.path)
+        with restored.connect() as db:
+            db.execute('UPDATE feedback_versions SET history_through=?', (other,))
+        with self.assertRaisesRegex(ValueError, '對話界線'):
+            validate_database(restored.path)
+
     def test_failure_between_content_and_order_write_rolls_back_both(self):
         mid = self.add('原內容')
         source = feedback_source(self.store, mid)

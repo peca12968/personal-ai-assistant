@@ -205,7 +205,10 @@ class GoalCheckpointTests(unittest.TestCase):
         new_path = self.root / 'other' / old_path.name
         new_path.parent.mkdir()
         new_path.write_text('南區 29 件', encoding='utf-8')
-        self.assertEqual(self.store.attach_document(self.sid, new_path), did)
+        new_id = self.store.attach_document(self.sid, new_path)
+        # Emulate an older snapshot that reused document IDs after deletion.
+        with self.store.connect() as db:
+            db.execute('UPDATE documents SET id=? WHERE session_id=? AND id=?', (did, self.sid, new_id))
         child = a.create_goal(self.store, self.sid, '只採用新匯入的副本', parent_id=parent)
         stable_row, revised = a.get_goal(self.store, self.sid, child)['previous_stage']['source_comparison']
         self.assertEqual((stable_row['document_id'], stable_row['status']), (stable, 'unchanged'))

@@ -9,7 +9,7 @@ from operator import eq, ge, gt, le, lt, ne
 
 from scripts.daily_dialogue import ordinal_pattern, ordinal_position
 
-from . import document_boolean, document_dates, document_table, document_units, exact_math, local_answer_receipts
+from . import document_boolean, document_dates, document_table, document_units, exact_math, local_answer_receipts, mixed_trial
 from .document_ranges import STATUS_TEXT, requested_ranges, select_ranges
 from .expression_math import check_cancel
 from .response_delivery import digest
@@ -19,6 +19,8 @@ MODE = 'local_document_calculation'
 FIELD = 'document_calculation'
 CONVERSION_PLAN = 'document_calculation_plan_v2'
 SCENARIO_PLAN = 'document_calculation_scenario_plan_v1'
+SCENARIO_REVISION_PLAN = 'document_calculation_scenario_revision_plan_v1'
+SCENARIO_PLANS = (SCENARIO_PLAN, SCENARIO_REVISION_PLAN)
 SCENARIO_RECEIPT = 'document_calculation_scenario_receipt_v1'
 ORIGINAL_PLAN = 'document_calculation_original_plan_v1'
 ORIGINAL_RECEIPT = 'document_calculation_original_receipt_v1'
@@ -36,7 +38,10 @@ SCENARIO_SEARCH_SCAN = 100
 SCENARIO_SEARCH_RESULTS = 10
 ORIGINAL_RECEIPTS = {ORIGINAL_PLAN: ORIGINAL_RECEIPT, EXPLICIT_ORIGINAL_PLAN: EXPLICIT_ORIGINAL_RECEIPT,
                      REMAPPED_ORIGINAL_PLAN: REMAPPED_ORIGINAL_RECEIPT}
-PINNED_PLANS = (SCENARIO_PLAN, COMPARISON_PLAN, SCENARIO_SEARCH_PLAN, SCENARIO_SELECTION_PLAN, *ORIGINAL_RECEIPTS)
+PINNED_PLANS = (*SCENARIO_PLANS, mixed_trial.PLAN, mixed_trial.FOLLOWUP_PLAN, COMPARISON_PLAN,
+                SCENARIO_SEARCH_PLAN, SCENARIO_SELECTION_PLAN,
+                *ORIGINAL_RECEIPTS)
+VERSION_LOCKED_PLANS = (*PINNED_PLANS, document_table.PROJECTION_PLAN)
 _LABEL = r'[\u4e00-\u9fffA-Za-z0-9_]{1,24}'
 _UNIT = r'(?:[\u4e00-\u9fff]{1,8}|[A-Za-z]{1,8})'
 _INDEX = r'[1-9][0-9]{0,11}'
@@ -54,6 +59,9 @@ _NUMBER = rf'(?:-?[0-9]{{1,18}}(?:\.[0-9]{{1,8}})?|[零一二兩三四五六七�
 _SCENARIO_REQUEST = re.compile(r'([^\r\n]{1,319}[。？?])\s*((?:假設|如果)[^\r\n]{1,130})')
 _SCENARIO_VALUE = re.compile(rf'(?:假設|如果) *(?:把|將)? *({_REF}) *的({_LABEL}) *改(?:用|為|成) *({_NUMBER}) *({_UNIT})'
                              r'(?:, *只(?:做)?試算)?[。?!]?')
+_SCENARIO_REVISION = re.compile(
+    rf'(?:請)?接續文件試算 *#([1-9][0-9]{{0,18}}) *, *(?:(?:把|將)?試算值|(?:把|將)「({_LABEL})」)'
+    rf' *改(?:用|為|成) *({_NUMBER}) *({_UNIT})(?:, *只(?:做)?試算)?[。?!]?')
 _ORIGINAL_REQUEST = re.compile(r'(?:請)?(?:回到|改用|依照|依|按照|按|用)(?:文件原值|原文件數值)[，, ]*'
                                r'(?:重算|重新計算|重新算)[。！!？?]?')
 _EXPLICIT_ORIGINAL = re.compile(r'(?:請)?(?:依照|依|按照|按|用|沿用)文件試算回答 *#([0-9]{1,30}) *的'
@@ -130,8 +138,19 @@ def _parse_scenario(question):
     raise ValueError('請用原算式中其中一筆的文件行號和完整欄位名稱指定試算值。')
 
 
+def _parse_scenario_revision(question):
+    if not isinstance(question, str) or len(question) > 160:
+        return None
+    return _SCENARIO_REVISION.fullmatch(unicodedata.normalize('NFKC', question).strip())
+
+
+def matches_scenario_revision(question):
+    return _parse_scenario_revision(question) is not None
+
+
 def parse_live_request(question):
     return (parse_request(question) or _parse_conversion(question) or _parse_scenario(question)
+            or document_table.parse_projection(question)
             or document_table.parse_request(question, _UNIT, document_units.SCALES)
             or document_table.parse_aggregate(question, _UNIT, document_units.SCALES)
             or document_table.parse_multi_aggregate(question, _UNIT, document_units.SCALES)
@@ -140,6 +159,18 @@ def parse_live_request(question):
             or _parse_logic_aggregate(question)
             or _parse_date_aggregate(question)
             or _parse_date_aggregate(question, relative=True))
+
+
+def matches_offline_request(question):
+    if (matches_original_followup(question) or matches_scenario_comparison(question)
+            or matches_scenario_search(question) or matches_scenario_revision(question)
+            or mixed_trial.request(question) or mixed_trial.followup(question)):
+        return True
+    try:
+        return parse_live_request(question) is not None
+    except ValueError:
+        # A recognized calculation with invalid operands can report the parser's error.
+        return True
 
 
 def _parse_original_followup(question):
@@ -199,7 +230,7 @@ def _historical_context(db, sid, before, selected=None):
         (local_answer_receipts.MAX_JSON_BYTES, sid, before, before, selected, sid, before, before)).fetchone()
 
 
-def _scenario_source(db, sid, before, selected):
+def _scenario_source(db, sid, before, selected, *, include_original=False):
     row = _historical_context(db, sid, before, selected)
     if row is None:
         return None
@@ -211,7 +242,167 @@ def _scenario_source(db, sid, before, selected):
     if not isinstance(stored, dict) or stored.get('schema') != SCENARIO_RECEIPT:
         return None
     receipt = local_answer_receipts.checked_row(db, mid, context, MODE, FIELD, validate, True, validate_origin)
-    return dict(answer_id=mid, sha256=digest(raw), plan=receipt['plan'])
+    source = dict(answer_id=mid, sha256=digest(raw), plan=receipt['plan'])
+    if include_original:
+        if source['plan']['schema'] == SCENARIO_REVISION_PLAN:
+            original = source['plan']['original']
+        else:
+            text, marker, _ = receipt['output'].partition('\n\n假設試算採用')
+            if not marker or not text.startswith('依文件原值\n'):
+                raise ValueError('文件試算缺少可核對的原值結果。')
+            original = dict(text=text.removeprefix('依文件原值\n'),
+                            observations=receipt['observations'], result=receipt['result'])
+        source['original'] = original
+    return source
+
+
+def _scenario_revision_plan(db, sid, question, before):
+    directive = _parse_scenario_revision(question)
+    if directive is None:
+        raise ValueError('接續文件試算的請求無法核對。')
+    selected, name, value, unit = directive.groups()
+    mid = int(selected)
+    source = _scenario_source(db, sid, before, mid, include_original=True)
+    if source is None:
+        raise ValueError(f'找不到本對話中可核對的文件試算回答 #{mid}。請確認回答編號。')
+    previous = source['plan']
+    index = previous['hypothesis']['operand_index']
+    label = previous['base']['operands'][index]['label']
+    if name is not None and name != label:
+        raise ValueError(f'上一份試算的假設欄位是「{label}」。請指定該欄位的新試算值。')
+    return dict(schema=SCENARIO_REVISION_PLAN, request=question, base=previous['base'],
+                hypothesis=dict(operand_index=index, value=_number(value), unit=unit),
+                documents=previous['documents'], original=source['original'],
+                scenario_source=dict(answer_id=mid, sha256=source['sha256']))
+
+
+def capture_scenario_revision(store, sid, question, before=None):
+    with store.connect() as db:
+        db.execute('BEGIN')
+        return _scenario_revision_plan(db, sid, question, before)
+
+
+def _mixed_trial_plan(db, sid, question, before):
+    directive = mixed_trial.request(question)
+    if directive is None:
+        raise ValueError('無法核對正式更正和一次試算的請求。')
+    mid = int(directive[1])
+    source = _scenario_source(db, sid, before, mid, include_original=True)
+    if source is None:
+        raise ValueError(f'找不到本對話中可核對的文件試算回答 #{mid}。請確認回答編號。')
+    previous = source['plan']
+    if not source['original']['result']:
+        raise ValueError('原先試算的文件值還有待核對欄位。請先完成原值核對。')
+    changes = mixed_trial.updates(directive[2], previous['base'])
+    for change in changes.values():
+        if _scenario_quantity(previous['base'], change)['status'] != 'confirmed':
+            raise ValueError(f'第 {change["clause"]} 句的單位無法換算為「{previous["base"]["unit"]}」。')
+    return dict(schema=mixed_trial.PLAN, request=question, base=previous['base'],
+                documents=previous['documents'], original=source['original'], updates=changes,
+                scenario_source=dict(answer_id=mid, sha256=source['sha256']))
+
+
+def capture_mixed_trial(store, sid, question, before=None, *, expected_pending=None):
+    with store.connect() as db:
+        db.execute('BEGIN')
+        if mixed_trial.followup(question) or mixed_trial.pending_quantity(question):
+            return _formal_followup_plan(db, sid, question, before, expected_pending=expected_pending)
+        return _mixed_trial_plan(db, sid, question, before)
+
+
+def formal_pending_state(db, sid, before=None):
+    """Expose prior formal work and the adjacent pending answer, when present."""
+    row = db.execute('''SELECT m.id,
+        m.id=(SELECT MAX(t.id) FROM messages t WHERE t.session_id=? AND (? IS NULL OR t.id<?))
+        FROM messages m JOIN answer_contexts c ON c.message_id=m.id
+        WHERE m.session_id=? AND m.role='assistant' AND (? IS NULL OR m.id<?)
+          AND CASE WHEN length(CAST(c.payload AS BLOB))<=? AND json_valid(c.payload) THEN
+            json_extract(c.payload, '$.response_mode')=? AND json_extract(c.payload, '$.document_calculation.schema')=?
+            AND (json_type(c.payload, '$.document_calculation.formal_values[0]')='null'
+                 OR json_type(c.payload, '$.document_calculation.formal_values[1]')='null') END
+        ORDER BY m.id DESC LIMIT 1''', (sid, before, before, sid, before, before,
+                                      local_answer_receipts.MAX_JSON_BYTES, MODE, mixed_trial.FOLLOWUP_RECEIPT)).fetchone()
+    return {'id': row[0] if row[1] else None} if row else None
+
+
+def accepts_pending_quantity(store, sid, question, before=None):
+    if store is None or not sid or not mixed_trial.pending_quantity(question):
+        return False
+    with store.connect() as db:
+        return formal_pending_state(db, sid, before) is not None
+
+
+def _formal_current(db, sid, before, selected, source):
+    row = db.execute('''SELECT m.id, json_extract(c.payload, '$.document_calculation.plan.action.operand_index')
+        FROM messages m JOIN answer_contexts c ON c.message_id=m.id
+        WHERE m.session_id=? AND m.role='assistant' AND m.id>?
+          AND (? IS NULL OR m.id<?)
+          AND CASE WHEN json_valid(c.payload) THEN
+            json_extract(c.payload, '$.document_calculation.schema')=?
+            AND json_extract(c.payload, '$.document_calculation.plan.root_answer_id')=?
+            AND json_extract(c.payload, '$.document_calculation.plan.action.kind') IN ('withdraw','confirm') END
+        ORDER BY m.id DESC LIMIT 1''', (sid, selected, before, before, mixed_trial.FOLLOWUP_RECEIPT,
+                                      source['root_answer_id'])).fetchone()
+    if row:
+        if type(row[1]) is not int or not 0 <= row[1] < len(source['base']['operands']):
+            raise ValueError('後續正式結果的保存欄位無法核對。')
+        field = mixed_trial.operand_name(source['base'], row[1])
+        raise ValueError(f'{field}的正式值已有後續紀錄。請沿用正式結果 #{row[0]}。')
+
+
+def _formal_source(db, sid, before, selected):
+    # Validate ancestry without nesting one Python call frame per saved follow-up.
+    requested = child = None
+    while True:
+        row = _historical_context(db, sid, before, selected)
+        if row is None:
+            raise ValueError(f'找不到本對話中可核對的正式結果 #{selected}。請確認回答編號。')
+        mid, raw = row
+        context = local_answer_receipts.load_context(raw)
+        stored = context.get(FIELD) if isinstance(context, dict) and context.get('response_mode') == MODE else None
+        if not isinstance(stored, dict) or stored.get('schema') not in (mixed_trial.RECEIPT, mixed_trial.FOLLOWUP_RECEIPT):
+            raise ValueError(f'回答 #{mid} 沒有可接續的正式結果。請確認回答編號。')
+        initial = stored['schema'] == mixed_trial.RECEIPT
+        receipt = local_answer_receipts.checked_row(db, mid, context, MODE, FIELD, validate, True,
+                                                    validate_origin if initial else None)
+        plan = receipt['plan']
+        source = dict(base=plan['base'], documents=plan['documents'],
+                      root_answer_id=mid if initial else plan['root_answer_id'],
+                      values=mixed_trial.formal_values(plan) if initial else receipt['formal_values'],
+                      formal_source=dict(answer_id=mid, sha256=digest(raw)))
+        if child is not None and any(child[key] != value for key, value in source.items()):
+            raise ValueError('接續紀錄的正式值、算式或來源與上一份結果不符。')
+        if child is not None and mixed_trial.pending_quantity(child['request']):
+            if formal_pending_state(db, sid, before) != {'id': mid}:
+                raise ValueError(mixed_trial.PENDING_CHANGED)
+        if requested is None:
+            requested = source
+        _formal_current(db, sid, before, mid, source)
+        if initial:
+            return requested
+        child = plan
+        before, = db.execute('SELECT user_message_id FROM answer_runs WHERE answer_message_id=?', (mid,)).fetchone()
+        if not 0 < before < mid:
+            raise ValueError('接續紀錄的提問順序與保存來源不符。')
+        selected = plan['formal_source']['answer_id']
+
+
+def _formal_followup_plan(db, sid, question, before, *, expected_pending=None):
+    directive = mixed_trial.followup(question)
+    if directive:
+        selected, note = directive
+    else:
+        state = formal_pending_state(db, sid, before)
+        if expected_pending is not None and state != expected_pending:
+            raise ValueError(mixed_trial.PENDING_CHANGED)
+        if not state or state['id'] is None:
+            raise ValueError('目前沒有可直接接續的待補答覆。請指出要接續的正式結果 #編號。')
+        selected, note = state['id'], question
+    source = _formal_source(db, sid, before, selected)
+    plan = dict(schema=mixed_trial.FOLLOWUP_PLAN, request=question, **source,
+                action=mixed_trial.followup_action(note, source['base'], source['values']))
+    mixed_trial.evaluate_followup(plan, None)
+    return plan
 
 
 def _original_followup(db, sid, question, before, target):
@@ -378,13 +569,21 @@ def _search_context(db, sid, before):
     if row is None:
         return None
     mid, raw = row
-    context = local_answer_receipts.load_context(raw)
+    try:
+        context = local_answer_receipts.load_context(raw)
+    except ValueError:
+        return None
     if not isinstance(context, dict) or context.get('response_mode') != MODE:
         return None
     receipt = context.get(FIELD)
     if not isinstance(receipt, dict) or receipt.get('schema') != SCENARIO_SEARCH_RECEIPT:
         return None
     return mid, raw, context
+
+
+def scenario_search_id(db, sid, before=None):
+    row = _search_context(db, sid, before)
+    return row[0] if row else None
 
 
 def scenario_selection_applicable(store, sid, question, before=None, previous=None):
@@ -466,13 +665,16 @@ def snapshot(store, sid, plan):
         return snapshot(store, sid, action) if plan['kind'] == 'original' else action['documents']
     if plan['schema'] in (COMPARISON_PLAN, SCENARIO_SEARCH_PLAN):
         return {'catalog': [], 'excerpts': []}
+    if plan['schema'] in (SCENARIO_REVISION_PLAN, mixed_trial.PLAN, mixed_trial.FOLLOWUP_PLAN):
+        return plan['documents']
     if plan['schema'] in PINNED_PLANS:
         plan = _original_formula(plan)
     operands = plan['operands']
     ids = {operand['document_id'] for operand in operands}
     sources = store.documents(sid, include_content=True, document_ids=ids)
     grouped_plan = plan['schema'] in _GROUPED_PLANS
-    table_plan = grouped_plan or plan['schema'] in (document_table.PLAN, document_table.AGGREGATE_PLAN)
+    table_plan = grouped_plan or plan['schema'] in (document_table.PLAN, document_table.AGGREGATE_PLAN,
+                                                  document_table.PROJECTION_PLAN)
     query = document_table.query(operands) if table_plan else plan['request']
     excerpts, ranges, limited = select_ranges(query, sources, max_excerpts=len(operands) if grouped_plan else 2,
                                                max_chars=14000)
@@ -617,6 +819,12 @@ def _observe_v1(operand, row, unit):
 
 def evaluate(plan, cancel=None):
     check_cancel(cancel)
+    if plan.get('schema') == mixed_trial.PLAN:
+        return mixed_trial.evaluate(plan, cancel)
+    if plan.get('schema') == mixed_trial.FOLLOWUP_PLAN:
+        return mixed_trial.evaluate_followup(plan, cancel)
+    if plan.get('schema') == document_table.PROJECTION_PLAN:
+        return _evaluate_projection(plan, cancel)
     if plan.get('schema') == SCENARIO_SELECTION_PLAN:
         return _evaluate_scenario_selection(plan, cancel)
     if plan.get('schema') == SCENARIO_SEARCH_PLAN:
@@ -625,7 +833,7 @@ def evaluate(plan, cancel=None):
         return _evaluate_comparison(plan, cancel)
     if plan.get('schema') in ORIGINAL_RECEIPTS:
         return _evaluate_original(plan, cancel)
-    if plan.get('schema') == SCENARIO_PLAN:
+    if plan.get('schema') in SCENARIO_PLANS:
         return _evaluate_scenario(plan, cancel)
     if plan.get('schema') in _GROUPED_PLANS:
         return _evaluate_grouped_aggregate(plan, cancel)
@@ -762,13 +970,31 @@ def _evaluate_original(plan, cancel):
 
 
 def _evaluate_scenario(plan, cancel):
-    request = _parse_scenario(plan['request'])
-    documents = plan['documents']
-    if request is None or plan != {**request, 'documents': documents}:
-        raise ValueError('文件試算計畫與原問不符。')
-    base = request['base']
-    original, evidence = evaluate({**base, 'documents': documents}, cancel)
-    hypothesis = request['hypothesis']
+    if plan['schema'] == SCENARIO_REVISION_PLAN:
+        directive = _parse_scenario_revision(plan['request'])
+        source = plan['scenario_source']
+        hypothesis = plan['hypothesis']
+        base = plan['base']
+        if (directive is None or set(plan) != {'schema', 'request', 'documents', 'base', 'hypothesis', 'original', 'scenario_source'}
+                or set(source) != {'answer_id', 'sha256'} or source['answer_id'] != int(directive[1])
+                or not re.fullmatch('[0-9a-f]{64}', source['sha256'])
+                or base != (parse_request(base['request']) or _parse_conversion(base['request']))
+                or set(hypothesis) != {'operand_index', 'value', 'unit'} or type(hypothesis['operand_index']) is not int
+                or hypothesis['operand_index'] not in (0, 1)
+                or (directive[2] and directive[2] != base['operands'][hypothesis['operand_index']]['label'])
+                or (hypothesis['value'], hypothesis['unit']) != (_number(directive[3]), directive[4])
+                or set(plan['original']) != {'text', 'observations', 'result'}):
+            raise ValueError('接續試算的假設值或原先核對的來源無法核對。')
+        evidence = plan['original']
+        original = evidence['text']
+    else:
+        request = _parse_scenario(plan['request'])
+        documents = plan['documents']
+        if request is None or plan != {**request, 'documents': documents}:
+            raise ValueError('文件試算計畫與原問不符。')
+        base = request['base']
+        original, evidence = evaluate({**base, 'documents': documents}, cancel)
+        hypothesis = request['hypothesis']
     index = hypothesis['operand_index']
     label = base['operands'][index]['label']
     unit = base['unit']
@@ -869,12 +1095,12 @@ def _evaluate_scenario_search(plan, cancel):
 def _evaluate_scenario_selection(plan, cancel):
     parsed = _parse_scenario_selection(plan['request'])
     kind, positions, ids = plan['kind'], plan['positions'], plan['selected']
-    schemas = {'view': SCENARIO_PLAN, 'original': EXPLICIT_ORIGINAL_PLAN, 'compare': COMPARISON_PLAN}
+    schemas = {'view': SCENARIO_PLANS, 'original': (EXPLICIT_ORIGINAL_PLAN,), 'compare': (COMPARISON_PLAN,)}
     source, action = plan['search_source'], plan['action']
     if (parsed is None or parsed[:2] != (kind, positions) or len(positions) != len(ids)
             or any(type(position) is not int or not 1 <= position <= SCENARIO_SEARCH_RESULTS for position in positions)
             or any(type(mid) is not int or not 0 < mid <= 2**63 - 1 for mid in ids)
-            or len(set(ids)) != len(ids) or action['schema'] != schemas[kind]
+            or len(set(ids)) != len(ids) or action['schema'] not in schemas[kind]
             or type(source['answer_id']) is not int or source['answer_id'] <= 0
             or not re.fullmatch('[0-9a-f]{64}', source['sha256']) or set(source) != {'answer_id', 'sha256'}
             or action['documents'] != plan['documents']
@@ -901,7 +1127,7 @@ def _evaluate_comparison(plan, cancel):
         check_cancel(cancel)
         if (set(source) != {'answer_id', 'sha256', 'plan'} or type(source['answer_id']) is not int
                 or source['answer_id'] != mid or not 0 < mid <= 2**63 - 1
-                or not re.fullmatch('[0-9a-f]{64}', source['sha256']) or source['plan']['schema'] != SCENARIO_PLAN):
+                or not re.fullmatch('[0-9a-f]{64}', source['sha256']) or source['plan']['schema'] not in SCENARIO_PLANS):
             raise ValueError('文件試算比較的保存來源無法核對。')
         saved = source['plan']
         _, receipt = _evaluate_scenario(saved, cancel)
@@ -1266,6 +1492,33 @@ def _evaluate_grouped_aggregate(plan, cancel):
                         result=result, output=answer, output_sha256=digest(answer))
 
 
+def _evaluate_projection(plan, cancel):
+    request = document_table.parse_projection(plan['request'])
+    documents = plan['documents']
+    if request is None or plan != {**request, 'documents': documents}:
+        raise ValueError('文件整理計畫與原問不符。')
+    operands = request['operands']
+    operand, = operands
+    source, = document_table.lines_for_requests(documents, _catalog(documents, operands), operands)
+    status, rows = document_table.project(operand, source, request['columns'])
+    if status == 'complete':
+        # Preserve literal citation-shaped cells in JSON without treating them as row references.
+        encoded = []
+        for row in rows:
+            check_cancel(cancel)
+            cells = json.dumps({key: row[key] for key in request['columns']}, ensure_ascii=False)
+            cells = re.sub(r'\[(?=D\d)', r'\\u005b', cells)
+            encoded.append(cells[:-1] + ', "來源": ' + json.dumps(row['來源']) + '}')
+        answer = '[\n  ' + ',\n  '.join(encoded) + '\n]' if encoded else '[]'
+        if len(answer) > 16000:
+            status, rows = 'projection_output_limit', []
+    if status != 'complete':
+        answer = f'無法整理 {_range_label(operand)}。{document_table.reason(status)}'
+    check_cancel(cancel)
+    return answer, dict(schema=document_table.PROJECTION_RECEIPT, plan=plan, rows=rows, status=status,
+                        model_called=False, output=answer, output_sha256=digest(answer))
+
+
 def validate(receipt, delivered, question=None):
     try:
         answer, expected = evaluate(receipt['plan'])
@@ -1297,6 +1550,18 @@ def scenario_ids(store, rows):
 
 
 def validate_origin(db, sid, before, plan):
+    if plan['schema'] == mixed_trial.PLAN:
+        if plan != _mixed_trial_plan(db, sid, plan['request'], before):
+            raise ValueError('正式更正與一次試算未綁定原先的文件試算。')
+        return
+    if plan['schema'] == mixed_trial.FOLLOWUP_PLAN:
+        if plan != _formal_followup_plan(db, sid, plan['request'], before):
+            raise ValueError('本次接續與當時有效的正式結果不符。')
+        return
+    if plan['schema'] == SCENARIO_REVISION_PLAN:
+        if plan != _scenario_revision_plan(db, sid, plan['request'], before):
+            raise ValueError('接續試算與指定的原始回答不符。')
+        return
     if plan['schema'] == SCENARIO_SELECTION_PLAN:
         if plan != _scenario_selection_plan(db, sid, plan['request'], before, required=True):
             raise ValueError('文件試算序號與上一則查詢或選中的回答不符。')
@@ -1323,11 +1588,20 @@ def validate_origin(db, sid, before, plan):
 
 def describe(receipt):
     plan = receipt['plan']
+    if receipt['schema'] == document_table.PROJECTION_RECEIPT:
+        if receipt['status'] != 'complete':
+            return receipt['output']
+        operand, = plan['operands']
+        return receipt['output'] + f'\n\n表頭 [D{operand["document_id"]}:L{operand["start_line"]}]'
     if receipt['schema'] == SCENARIO_SELECTION_RECEIPT:
         return (receipt['output'] + '\n\n'
                 + f'依文件試算查詢回答 #{plan["search_source"]["answer_id"]} 的顯示順序。')
     if receipt['schema'] in (COMPARISON_RECEIPT, SCENARIO_SEARCH_RECEIPT):
         return receipt['output']
+    if receipt['schema'] == mixed_trial.RECEIPT:
+        return receipt['output'] + f'\n\n沿用本對話的文件試算回答 #{plan["scenario_source"]["answer_id"]}。'
+    if receipt['schema'] == mixed_trial.FOLLOWUP_RECEIPT:
+        return receipt['output'] + f'\n\n沿用正式結果 #{plan["formal_source"]["answer_id"]} 的算式與來源。\n{plan["base"]["request"]}'
     if receipt['schema'] in ORIGINAL_RECEIPTS.values():
         intro = '沿用' if receipt['schema'] == ORIGINAL_RECEIPT else '依你指定的'
         lines = [receipt['output'], f'{intro}本對話文件試算回答 #{plan["scenario_source"]["answer_id"]} 的原算式',
@@ -1336,7 +1610,11 @@ def describe(receipt):
             lines += ['本次引用的算式', _original_formula(plan)['request']]
         return '\n\n'.join(lines)
     if receipt['schema'] == SCENARIO_RECEIPT:
-        lines = [receipt['output'], '依文件原值重算的算式\n' + plan['base']['request']]
+        if plan['schema'] == SCENARIO_REVISION_PLAN:
+            intro = f'沿用文件試算回答 #{plan["scenario_source"]["answer_id"]} 的原值、算式與文件版本。'
+            lines = [receipt['output'], intro, '文件原值算式\n' + plan['base']['request']]
+        else:
+            lines = [receipt['output'], '依文件原值重算的算式\n' + plan['base']['request']]
         quantity = receipt['scenario']['quantity']
         if 'factor_exact' in quantity and quantity['source_unit'] != plan['base']['unit']:
             lines.append(f'試算換算係數\n1 {quantity["source_unit"]} = {quantity["factor_exact"]} {plan["base"]["unit"]}')

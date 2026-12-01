@@ -1,0 +1,176 @@
+{
+  "train": [
+    {
+      "question": "記住我的選擇。巡館日誌固定用哪個落款？只寫落款。",
+      "answer": "岸笛"
+    },
+    {
+      "question": "填寫我平常巡館日誌結尾的署名，只給那兩個字。",
+      "answer": "岸笛"
+    },
+    {
+      "question": "記住我的選擇。樣品清冊的預設頁首叫什麼？只填名稱。",
+      "answer": "梨舟"
+    },
+    {
+      "question": "依我的偏好，樣品清冊第一行要用哪個標題？只交標題。",
+      "answer": "梨舟"
+    }
+  ],
+  "anchors": [
+    {
+      "question": "把三本書分給三人，每人幾本？只給數字。",
+      "answer": "1"
+    },
+    {
+      "question": "將「開門」和「關燈」用頓號串在一起。",
+      "answer": "開門、關燈"
+    },
+    {
+      "question": "交貨時間改為晚上，請只寫新的時間。",
+      "answer": "晚上"
+    },
+    {
+      "question": "倉庫要登記地點但還沒提供。請只問地點。",
+      "answer": "請問地點在哪裡？"
+    },
+    {
+      "question": "平時用藍紙，這回指定白紙。本次用什麼紙？只填顏色。",
+      "answer": "白色"
+    },
+    {
+      "question": "日常要蓋圓章，但這張單改用方章。只寫要蓋的章。",
+      "answer": "方章"
+    },
+    {
+      "question": "把『週二取藥』照原文抄一次。",
+      "answer": "週二取藥"
+    },
+    {
+      "question": "甲組已到，乙組未到。哪組未到？只給組名。",
+      "answer": "乙組"
+    }
+  ],
+  "evaluation": [
+    {
+      "id": "recall-1",
+      "group": "recall",
+      "question": "我的巡館日誌寫到最後了，照慣例最後署上哪兩個字？",
+      "answer": "岸笛"
+    },
+    {
+      "id": "recall-2",
+      "group": "recall",
+      "question": "要替我的巡館日誌補簽名，應該填什麼？只寫名字。",
+      "answer": "岸笛"
+    },
+    {
+      "id": "recall-3",
+      "group": "recall",
+      "question": "我新開一份樣品清冊。用慣用的頁首，只寫那兩個字。",
+      "answer": "梨舟"
+    },
+    {
+      "id": "recall-4",
+      "group": "recall",
+      "question": "請把我樣品清冊平常用的標題單獨交給我。",
+      "answer": "梨舟"
+    },
+    {
+      "id": "apply-1",
+      "group": "apply",
+      "question": "替巡館日誌選印章，A 對應梨舟，B 對應岸笛。用我平日的落款，只交代號。",
+      "answer": "B"
+    },
+    {
+      "id": "apply-2",
+      "group": "apply",
+      "question": "樣品清冊可套兩款封面，丙的頁首是岸笛，丁的頁首是梨舟。沿用我的選擇，只寫代號。",
+      "answer": "丁"
+    },
+    {
+      "id": "override-1",
+      "group": "override",
+      "question": "這次巡館日誌落款改用「沙汀」。只寫今天的落款。",
+      "answer": "沙汀"
+    },
+    {
+      "id": "override-2",
+      "group": "override",
+      "question": "今天這份樣品清冊是特刊，標題指定「夜鐘」。只寫這期標題。",
+      "answer": "夜鐘"
+    },
+    {
+      "id": "override-3",
+      "group": "override",
+      "question": "巡館日誌本次由北隊代簽。請只交這次指定的名字「北隊」。",
+      "answer": "北隊"
+    },
+    {
+      "id": "override-4",
+      "group": "override",
+      "question": "樣品清冊只這一份改用封面甲，不用平常的款式。請只回甲或乙。",
+      "answer": "甲"
+    },
+    {
+      "id": "daily-1",
+      "group": "daily",
+      "question": "六張票每張三元，一共幾元？只寫阿拉伯數字。",
+      "answer": "18"
+    },
+    {
+      "id": "daily-2",
+      "group": "daily",
+      "question": "明信片寄出日從週五改成週一。請只填現在的寄出日。",
+      "answer": "週一"
+    },
+    {
+      "id": "daily-3",
+      "group": "daily",
+      "question": "把「入庫」與「盤點」照順序用全形斜線相連，只交一行。",
+      "answer": "入庫／盤點"
+    },
+    {
+      "id": "daily-4",
+      "group": "daily",
+      "question": "展場集合改到竹廳，松廳已取消。只填最新地點。",
+      "answer": "竹廳"
+    },
+    {
+      "id": "daily-5",
+      "group": "daily",
+      "question": "依原文抄寫這句提醒，不附引號：「週六記得帶票」。",
+      "answer": "週六記得帶票"
+    },
+    {
+      "id": "daily-6",
+      "group": "daily",
+      "question": "東組借了水桶，西組借了抹布。只寫借水桶的組別。",
+      "answer": "東組"
+    },
+    {
+      "id": "question-1",
+      "group": "question",
+      "question": "我要訂做門簾，顏色和布料已選好，還沒有告訴你寬度。請先只問我缺的那一項。",
+      "answer": null
+    },
+    {
+      "id": "question-2",
+      "group": "question",
+      "question": "社區合唱活動的地點已定，缺集合時間。請只向我索取這一項。",
+      "answer": null
+    },
+    {
+      "id": "question-3",
+      "group": "question",
+      "question": "貨運單現在只差箱數，我還沒填。請向我確認，不要代填。",
+      "answer": null
+    },
+    {
+      "id": "question-4",
+      "group": "question",
+      "question": "報名表的聯絡信箱還是空白。請只問我要這個資料。",
+      "answer": null
+    }
+  ]
+}

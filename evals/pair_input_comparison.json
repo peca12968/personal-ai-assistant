@@ -1,0 +1,40 @@
+{
+  "withdraw-in-reverse": {
+    "columns":["副席","主席"], "separator":"／",
+    "history":[
+      {"role":"user","content":"這回座次，主席寫「榆青」，副席寫「雪晴」。"},
+      {"role":"assistant","content":"收到。"}
+    ],
+    "turns":[["回到座次。副席的人名先撤回。主席照舊。給我副席／主席兩格的內容，空著那格寫「等回覆」，中間用全形斜線。","等回覆／榆青"]]
+  },
+  "replacement-in-reverse": {
+    "columns":["裝訂","校對"], "separator":"、",
+    "history":[
+      {"role":"user","content":"這回製本，校對寫「沐秋」，裝訂寫「葉朗」。"},
+      {"role":"assistant","content":"好。"},
+      {"role":"user","content":"回到製本。校對的人名先撤掉。裝訂照舊。給我校對／裝訂兩格的內容，空著那格寫「待回」，中間用全形斜線。"},
+      {"role":"assistant","content":"待回／沐秋"}
+    ],
+    "turns":[["校對確定是「方岑」。這次依裝訂、校對的順序，只交兩欄，中間用頓號。","葉朗、方岑"]]
+  },
+  "contacted-only": {
+    "columns":["控音","燈光"], "separator":"／",
+    "history":[
+      {"role":"user","content":"燈光找「星野」，控音由「牧青」負責。"},
+      {"role":"assistant","content":"好。"},
+      {"role":"user","content":"星野今天沒空，燈光先留白。把控音和燈光照這個順序給我，用全形斜線，空位填「待覆」。"},
+      {"role":"assistant","content":"牧青／待覆"}
+    ],
+    "turns":[["燈光我問了「禾安」，還沒收到答覆。再貼一次剛才那一行就好。","牧青／待覆"]]
+  },
+  "confirmed": {
+    "columns":["控音","燈光"], "separator":"／",
+    "history":[
+      {"role":"user","content":"燈光找「星野」，控音由「牧青」負責。"},
+      {"role":"assistant","content":"好。"},
+      {"role":"user","content":"星野今天沒空，燈光先留白。把控音和燈光照這個順序給我，用全形斜線，空位填「待覆」。"},
+      {"role":"assistant","content":"牧青／待覆"}
+    ],
+    "turns":[["剛聯絡上「禾安」，他接燈光。再貼一次剛才那一行就好。","牧青／禾安"]]
+  }
+}

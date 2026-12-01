@@ -704,6 +704,10 @@ def _bound_field_names(question, legacy_name, *, text_literals=False, colloquial
     return dict.fromkeys((_question_field_name(question), legacy_name))
 
 
+def full_confirmation_field(question):
+    return next(iter(_bound_field_names(question, '', text_literals=True, colloquial=True)))
+
+
 def _numeric_question(question, *, colloquial=False):
     return _NUMERIC_QUESTION.search(question) or (colloquial and _COLLOQUIAL_COUNT_QUESTION.search(question))
 

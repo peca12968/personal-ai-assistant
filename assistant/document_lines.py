@@ -1,5 +1,11 @@
 """Bounded character pages from one line of an already imported snapshot."""
 PAGE_CHARS = 4000
+
+
+class DocumentVersionChanged(ValueError):
+    """The selected imported snapshot is no longer available for this read."""
+
+
 GUIDANCE = '''read_line可分段讀取超長單行：args精確為{"document_id":1,"line_number":1,"start_char":1}。
 只讀本目標已匯入副本；行號與字元位置從1開始，每頁最多4000個Unicode碼位（不是位元組或螢幕欄位），不含換行。依next_start_char續讀；total_chars是該行總長，omitted_before／omitted_after是本頁未包含的字數。最後一頁不代表之前各頁已讀，line_complete只表示本頁是否包含整行。
 read因character_limit無法取得超長單行時，使用read_line分頁，不必要求使用者重新排版或重新授權。需要全文時逐行並依頁接續，不能以搜尋片段或某頁沒有內容推斷全文沒有。所有讀取仍計入原步數上限。
@@ -14,7 +20,7 @@ def validate(args):
         raise ValueError('來源、行號與起始字元須為正整數。')
 
 
-def read(documents, args, cancel=None):
+def read(documents, args, cancel=None, *, stop_char=None, page_chars=PAGE_CHARS):
     validate(args)
 
     def check_cancel():
@@ -34,7 +40,10 @@ def read(documents, args, cancel=None):
     total = len(line)
     if start > max(1, total):
         raise ValueError('起始字元超出該行；空行僅接受start_char=1。')
-    end = min(total, start - 1 + PAGE_CHARS)
+    if stop_char is not None and (type(stop_char) is not int or not start <= stop_char <= max(1, total)):
+        raise ValueError('結束字元不可早於起始位置或超出該行。')
+    limit = total if stop_char is None else min(total, stop_char)
+    end = min(limit, start - 1 + page_chars)
     complete = start == 1 and end == total
     excerpt = {'document_id': document['id'], 'name': document['name'], 'sha256': document['sha256'],
                'start_line': number, 'end_line': number, 'start_char': start, 'end_char': end,
@@ -43,7 +52,7 @@ def read(documents, args, cancel=None):
     check_cancel()
     return {'status': 'provided', 'document_id': document['id'], 'line_number': number,
             'start_char': start, 'end_char': end, 'total_chars': total,
-            'next_start_char': end + 1 if end < total else None,
+            'next_start_char': end + 1 if end < limit else None,
             'omitted_before': start - 1, 'omitted_after': total - end,
             'line_complete': complete, 'excerpts': [excerpt]}
 

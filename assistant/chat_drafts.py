@@ -4,6 +4,10 @@ import uuid
 MAX_CHARS = 64000
 
 
+class DraftConflict(ValueError):
+    pass
+
+
 def read(db, sid):
     if not db.execute('SELECT 1 FROM sessions WHERE id=?', (sid,)).fetchone():
         raise ValueError('找不到草稿所屬對話。')
@@ -27,8 +31,10 @@ def validate_text(content):
 
 def write(db, sid, content, revision):
     validate_text(content)
-    if type(revision) is not int or revision < 0 or read(db, sid)['revision'] != revision:
-        raise ValueError('此對話的草稿已由另一個視窗變更；請按「核對草稿」，目前輸入保留。')
+    if type(revision) is not int or revision < 0:
+        raise ValueError('草稿版本無效。')
+    if read(db, sid)['revision'] != revision:
+        raise DraftConflict('此對話的草稿已由另一個視窗變更；請按「核對草稿」，目前輸入保留。')
     if revision >= 9223372036854775807:
         raise ValueError('草稿版本已達上限，未保存。')
     db.execute('''INSERT INTO chat_drafts(session_id,revision,content) VALUES(?,?,?)

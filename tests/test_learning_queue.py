@@ -175,6 +175,76 @@ class LearningQueueTests(unittest.TestCase):
             db.execute("UPDATE learning_examples SET status='withdrawn',fingerprint=? WHERE revision=2",(fingerprint,))
         with self.assertRaises(ValueError): validate_database(other.path)
 
+    def test_feedback_history_enters_only_the_reviewable_question(self):
+        import tkinter as tk
+        from assistant.feedback_ui import FeedbackWindow
+
+        sid = self.store.new_session()
+        self.store.add_message(sid, 'user', '內場小春，外場小舟。')
+        self.store.add_message(sid, 'assistant', '外場小春。')
+        question = '外場換成阿池，再交一次。'
+        mid = Assistant(self.store, Engine()).ask(sid, question)['id']
+        self.store.rate(mid, -1, '更正意見另存。')
+        self.store.add_message(sid, 'user', '回答以後才補的決定')
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            feedback = FeedbackWindow(root, self.store)
+            feedback.window.withdraw()
+            feedback.listing.selection_set(str(mid))
+            feedback.select()
+            ui = feedback.prepare_learning()
+            ui.window.withdraw()
+            ui.history_button.invoke()
+            draft = ui.fields['prompt'].get('1.0', 'end-1c')
+            expected = '對話前文\n使用者："內場小春，外場小舟。"\n助理："外場小春。"\n\n本輪問題\n' + question
+            self.assertEqual(draft, expected)
+            self.assertEqual(ui.fields['answer'].get('1.0', 'end-1c'), '')
+            self.assertEqual(queue.page(self.store)['total'], 0)
+            ui.history_button.invoke()
+            self.assertEqual(ui.fields['prompt'].get('1.0', 'end-1c'), draft)
+            ui.fields['answer'].insert('1.0', '小春、阿池')
+            ui.confirm()
+            saved = queue.get(self.store, ui.current['id'])
+            self.assertEqual((saved['prompt'], saved['answer'], saved['source']['message_id']),
+                             (draft, '小春、阿池', mid))
+            ui.new(saved['source'])
+            self.store.rate(mid, -1, '較新的更正。')
+            ui.history_button.invoke()
+            self.assertEqual(ui.fields['prompt'].get('1.0', 'end-1c'), question)
+            self.assertIn('變更', ui.notice.get())
+            ui.new()
+            self.assertTrue(ui.history_button.instate(['disabled']))
+        finally:
+            for timer in root.tk.call('after', 'info'):
+                root.tk.call('after', 'cancel', timer)
+            root.destroy()
+
+    def test_history_import_preserves_draft_on_empty_clipped_or_oversize_snapshots(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from assistant.learning_ui import LearningWindow
+
+        snapshot = self.store.answer_context(self.mid)
+        for history, reason in [
+                ([], '沒有近期'),
+                ([{'role': 'user', 'content': '僅保留開頭', 'truncated': True}], '截斷'),
+                ([{'role': 'user', 'content': '長' * 1990, 'truncated': False}], '2000')]:
+            with self.subTest(reason=reason):
+                snapshot['recent_conversation'] = history
+                with self.store.connect() as db:
+                    db.execute('UPDATE answer_contexts SET payload=? WHERE message_id=?',
+                               (json.dumps(snapshot), self.mid))
+                prompt = Mock()
+                source = queue.source_from_feedback(self.store, self.mid)
+                prompt.get.return_value = source['question']
+                view = SimpleNamespace(store=self.store, source=source, fields={'prompt': prompt}, notice=Mock())
+                LearningWindow.include_history(view)
+                self.assertIn(reason, view.notice.set.call_args.args[0])
+                prompt.delete.assert_not_called()
+                prompt.insert.assert_not_called()
+        self.assertEqual(queue.page(self.store)['total'], 0)
+
     def test_actual_ui_requires_answer_preserves_stale_draft_and_rechecks_source(self):
         import tkinter as tk
         from assistant.learning_ui import LearningWindow

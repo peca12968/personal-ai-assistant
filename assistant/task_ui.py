@@ -18,8 +18,9 @@ LABELS = {'planned': '待執行', 'running': '尚無完成結果（執行中／�
 class TaskWindow(DataWindow):
     shutdown_controls = ('choose_btn', 'plan_btn', 'propose_btn', 'execute_btn', 'export_btn', 'stop_btn')
 
-    def __init__(self, parent, store, sid):
+    def __init__(self, parent, store, sid, *, engine=None):
         self.store, self.sid = store, sid
+        self.engine = engine
         self.path = None
         self.busy = False
         self.cancel = threading.Event()
@@ -186,7 +187,8 @@ class TaskWindow(DataWindow):
         self.notice.set('正在規劃；僅傳送需求與欄名，尚未執行。')
         def work():
             try:
-                response = propose_workflow(self.store, self.sid, path, request, CodexEngine(self.store.path.parent), self.cancel)
+                engine = self.engine if self.engine is not None else CodexEngine(self.store.path.parent)
+                response = propose_workflow(self.store, self.sid, path, request, engine, self.cancel)
                 if response['status'] == 'planned':
                     task = response['task']
                     self.events.put((task['id'], task, None))

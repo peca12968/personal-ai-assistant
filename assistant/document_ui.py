@@ -1,7 +1,7 @@
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from .documents import EXTENSIONS
+from .documents import EXTENSIONS, WEB_IMPORT_PREFIX
 from .document_metadata import metadata
 
 
@@ -12,7 +12,7 @@ class DocumentWindow:
         self.window.title("參考文件")
         self.window.geometry("840x580")
         self.window.minsize(650, 450)
-        ttk.Label(self.window, text="選取文字、DOCX或文字型PDF供目前對話分析。僅抽取文字，不做OCR；PDF保留頁次標記，引用為抽取行號。提問時，選出的片段會傳給 Codex；原檔不會被修改。",
+        ttk.Label(self.window, text="選取文字、DOCX或文字型PDF供目前對話分析。僅抽取文字，不做OCR；PDF保留頁次標記，引用為抽取行號。提問時，目前選用的引擎會收到相關片段。",
                   padding=12, wraplength=730).pack(fill="x")
         table = ttk.Frame(self.window, padding=(12, 0))
         table.pack(fill="both", expand=True)
@@ -54,10 +54,14 @@ class DocumentWindow:
 
     def select(self, event=None):
         row = self.selected()
+        from_web = row is not None and row['source_path'].startswith(WEB_IMPORT_PREFIX)
+        if not self.importing():
+            self.reload_btn.configure(state='disabled' if from_web else 'normal')
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
         if row:
-            self.detail.insert("1.0", f'來源 D{row["id"]}：{row["name"]}\n本機原檔：{row["source_path"]}\n內容指紋：{row["sha256"]}\n\n使用匯入時副本；原檔變更後需重新匯入。移除只影響未來選取，過往回答與參考快照仍保留。')
+            location = '網頁匯入的副本' if from_web else f'本機原檔：{row["source_path"]}'
+            self.detail.insert("1.0", f'來源 D{row["id"]}：{row["name"]}\n{location}\n內容指紋：{row["sha256"]}\n\n使用匯入時副本；原檔變更後需重新匯入。移除只影響未來選取，過往回答與參考快照仍保留。')
             if metadata(row): self.detail.insert('end', '\n\n'+metadata(row)['extraction_limits'])
         self.detail.configure(state="disabled")
 
@@ -100,7 +104,7 @@ class DocumentWindow:
         if self.unavailable() or self.importing():
             return
         row = self.selected()
-        if row:
+        if row and not row['source_path'].startswith(WEB_IMPORT_PREFIX):
             self.import_paths([row["source_path"]])
 
     def remove(self):

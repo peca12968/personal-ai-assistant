@@ -12,6 +12,8 @@ IMPORTANT = re.compile(r"目標|限制|必須|不能|不要|更正|改為|改用
 
 MAX_EARLIER_CORRECTIONS = 6
 CURRENT_MESSAGE_ONLY = 'current_message_only'
+IMPORTED_DOCUMENTS_ONLY = 'imported_documents_only'
+BRIEF_MESSAGE_PREFIX = '只用本則訊息簡答。'
 CORRECTION_PREFIX = re.compile(
     r"^(?:(?:請|我|讓我)?(?:更正|修正|補充更正)(?:一下)?\s*[:,。]|"
     r"(?:(?:a\s+)?(?:quick|small)\s+)?correction\s*[:,]|"
@@ -340,19 +342,24 @@ _NOMINAL_RESET_PREFIX = re.compile(
 
 
 _CURRENT_MESSAGE_INSTRUCTION = re.compile(
-    r'(?:^|(?<=[。.!！?\n]))[ \t]*(?P<clause>'
+    rf'(?:^|(?<=[。.!！?\n]))[ \t]*(?P<clause>{re.escape(BRIEF_MESSAGE_PREFIX[:-1])}|'
     r'(?:這題[ \t]*)?(?:請[ \t]*)?只(?:根據|依據|用)[ \t]*(?:這一則|這則|本則|本輪)'
     r'(?:訊息|消息)[ \t]*(?:回答|作答)'
     r'|(?:please[ \t]+)?(?:answer[ \t]+(?:using|based on)[ \t]+only[ \t]+'
     r'(?:this|the current)[ \t]+message|use[ \t]+only[ \t]+(?:this|the current)'
     r'[ \t]+message[ \t]+to answer))'
     r'[ \t]*(?=$|[。.!！\r\n])', re.I)
+_IMPORTED_DOCUMENTS_INSTRUCTION = re.compile(
+    r'(?:^|(?<=[。.!！?\n]))[ \t]*(?P<clause>'
+    r'(?:這題[ \t]*)?(?:請[ \t]*)?只(?:根據|依據|用)[ \t]*(?:本對話(?:中|的)?[ \t]*)?'
+    r'(?:已)?匯入(?:的)?文件[ \t]*(?:回答|作答))'
+    r'[ \t]*(?=$|[。.!！\r\n])')
 
 
-def current_message_only(question):
+def _has_scope_sentence(question, instruction):
     """Recognize an explicit first or last sentence without masking its neighbors."""
     text = unicodedata.normalize('NFKC', question).strip()
-    for match in _CURRENT_MESSAGE_INSTRUCTION.finditer(text):
+    for match in instruction.finditer(text):
         before = text[:match.start()].strip()
         after = text[match.end():].strip('。.!！ \t\r\n')
         if before and after:
@@ -361,6 +368,14 @@ def current_message_only(question):
         if _instruction_text(text, mask_unclosed=True)[start:end] == match['clause']:
             return True
     return False
+
+
+def current_message_only(question):
+    return _has_scope_sentence(question, _CURRENT_MESSAGE_INSTRUCTION)
+
+
+def imported_documents_only(question):
+    return _has_scope_sentence(question, _IMPORTED_DOCUMENTS_INSTRUCTION)
 
 
 def context_reset(question):
@@ -442,7 +457,7 @@ def followup_query(question, history):
     return "\n".join(reversed(earlier)) if earlier else None
 
 
-def select_excerpts(question, older, limit=6, *, followup=None):
+def select_excerpts(question, older, limit=6, *, followup=None, preferred=()):
     if not older or limit <= 0 or context_reset(question):
         return []
     query = terms(question)
@@ -456,10 +471,14 @@ def select_excerpts(question, older, limit=6, *, followup=None):
         if score or index == 0:
             ranked.append((score, row["id"], row))
     ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    picked = [item[2] for item in ranked[:limit]]
-    # Keep the opening user request as an anchor for the original task.
-    if older[0] not in picked:
-        picked = picked[:max(0, limit - 1)] + [older[0]]
+    if preferred:
+        # Preserve the verified selection within the ordinary excerpt budget.
+        picked = list({row['id']: row for row in (*preferred, older[0], *(item[2] for item in ranked))}.values())[:limit]
+    else:
+        picked = [item[2] for item in ranked[:limit]]
+        # Keep the opening user request as an anchor for the original task.
+        if older[0] not in picked:
+            picked = picked[:max(0, limit - 1)] + [older[0]]
     excerpts = []
     for row in sorted(picked, key=lambda row: row["id"]):
         content, truncated = clip(row["content"], 1000)

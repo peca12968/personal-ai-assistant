@@ -70,10 +70,10 @@ class HoldoutTests(unittest.TestCase):
         original=ev.run_checked
         def run(command,cwd,log,cancel=None,timeout=180):
             if str(command[1]).endswith('publish.py'):
-                self.git('add',self.name);self.git('commit','-qm','local verified candidate');self.git('push','-q','origin','HEAD')
+                self.git('add',self.name);self.git('commit','-qm','local verified candidate')
             else:original(command,cwd,log,cancel,timeout)
         with patch.object(ev,'run_checked',side_effect=run):report=self.run_case()
-        self.assertEqual(report['status'],'published')
+        self.assertEqual(report['status'],'committed_local')
         self.assertEqual(report['holdout']['status'],'passed')
         self.assertEqual((report['holdout']['baseline_passed'],report['holdout']['candidate_passed']),(1,1))
         compact=improvement_context(self.root,'自我改進')[0]
@@ -174,7 +174,7 @@ class HoldoutTests(unittest.TestCase):
         from assistant.__main__ import main
         provided=self.root/'public.json';held=self.root/'private.json'
         provided.write_text(json.dumps(self.provided),encoding='utf-8');held.write_text(json.dumps(self.held),encoding='utf-8')
-        argv=['assistant','--improve','test','--acceptance',str(provided),'--holdout',str(held)]
+        argv=['assistant','--engine','codex','--improve','test','--acceptance',str(provided),'--holdout',str(held)]
         with patch('sys.argv',argv),patch('assistant.evolution.improve',return_value={'status':'test_only'}) as run,contextlib.redirect_stdout(io.StringIO()):main()
         self.assertEqual(run.call_args.kwargs['acceptance'],self.provided)
         self.assertEqual(run.call_args.kwargs['holdout'],self.held)

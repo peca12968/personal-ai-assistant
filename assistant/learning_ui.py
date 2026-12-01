@@ -5,9 +5,10 @@ import tkinter as tk
 from tkinter import ttk
 
 from . import learning_queue as queue
+from .feedback_improvement import check_source, example_from_source
 from .ui_layout import ScrollableForm, fit_window
 
-LABELS = {'ready':'已確認，待訓練', 'needs_review':'來源已變更，需核對', 'withdrawn':'已撤回'}
+LABELS = {'ready':'已確認，可供訓練', 'needs_review':'來源已變更，需核對', 'withdrawn':'已撤回'}
 
 
 class LearningWindow:
@@ -35,8 +36,10 @@ class LearningWindow:
         ttk.Button(body,text='閒置學習工作',command=self.idle_work).pack(anchor='w',padx=12,pady=6)
         self.saved = tk.Text(body,height=6,wrap='word',state='disabled'); self.saved.pack(fill='x',padx=12,pady=8)
         self.source_view = tk.Text(body,height=5,wrap='word',state='disabled'); self.source_view.pack(fill='x',padx=12)
+        self.history_button = ttk.Button(body, text='帶入原回答的近期對話前文', command=self.include_history)
+        self.history_button.pack(anchor='w', padx=12)
         self.fields = {}
-        for key,label in [('prompt','獨立完整問題（最多2000字；必要背景請自行整理進來）'),('answer','你確認的完整正確答案（最多2000字；不要只填「不對」等評論）')]:
+        for key,label in [('prompt','獨立完整問題（含必要前文，最多2000字）'),('answer','你確認的完整正確答案（最多2000字；不要只填「不對」等評論）')]:
             ttk.Label(body,text=label).pack(anchor='w',padx=12,pady=(8,2))
             self.fields[key] = tk.Text(body,height=5,wrap='word')
             self.fields[key].pack(fill='x',padx=12)
@@ -62,11 +65,41 @@ class LearningWindow:
         return IdleLearningWindow(self.window,self.store)
 
     def display_source(self):
+        self.history_button.configure(state='normal' if self.source else 'disabled')
         if self.source:
             value = f"來源回答 #{self.source['message_id']} · 更正版本 {self.source['feedback_revision']}\n原問題：{self.source['question']}\n原更正意見：{self.source['correction']}\n更正意見不會自動填成訓練答案。"
         else:
             value = '獨立例子：問題與答案由你明確填寫，沒有自動讀取對話或記憶。'
         self.put(self.source_view,value)
+
+    def include_history(self):
+        if not self.source:
+            return
+        field = self.fields['prompt']
+        if field.get('1.0', 'end-1c') != self.source['question']:
+            self.notice.set('問題草稿已編輯。請在草稿中保留需要的前文。')
+            return
+        try:
+            saved = check_source(self.store, self.source['message_id'], self.source['fingerprint'])
+            example = example_from_source(saved)
+            if not example['history']:
+                raise ValueError('原回答的快照中沒有近期對話前文。')
+            speakers = {'user': '使用者', 'assistant': '助理'}
+            if any(row['role'] not in speakers or not isinstance(row['content'], str) for row in example['history']):
+                raise ValueError('近期前文的發言者或文字無法核對。')
+            lines = [speakers[row['role']] + '：' + json.dumps(row['content'], ensure_ascii=False)
+                     for row in example['history']]
+            draft = '對話前文\n' + '\n'.join(lines) + '\n\n本輪問題\n' + example['question']
+            queue.text(draft, 2000, '含前文的完整問題')
+        except (ValueError, sqlite3.Error) as exc:
+            self.notice.set(str(exc))
+            return
+        except (KeyError, TypeError, AttributeError):
+            self.notice.set('近期前文格式不完整，請自行整理問題草稿。')
+            return
+        field.delete('1.0', 'end')
+        field.insert('1.0', draft)
+        self.notice.set('已帶入前文供核對。請刪去無關內容，確認問題與正確答案後再加入學習佇列。')
 
     def display_saved(self):
         if self.current:

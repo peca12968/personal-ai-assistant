@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "closing",
+      "kind": "communication",
+      "question": "採購結論請長話短說。",
+      "history": [],
+      "expect": {
+        "length_hint": "concise"
+      }
+    },
+    {
+      "id": "revision",
+      "kind": "communication",
+      "question": "先詳細說明。更正，請長話短說。",
+      "history": [],
+      "expect": {
+        "length_hint": "concise"
+      }
+    },
+    {
+      "id": "both",
+      "kind": "communication",
+      "question": "長話短說給我摘要，再逐步解釋細節。",
+      "history": [],
+      "expect": {
+        "length_hint": "mixed"
+      }
+    },
+    {
+      "id": "code",
+      "kind": "communication",
+      "question": "請檢查 `長話短說` 的字元數。",
+      "history": [],
+      "expect": {
+        "length_hint": "unspecified"
+      }
+    },
+    {
+      "id": "negative-only",
+      "kind": "communication",
+      "question": "不用長話短說。",
+      "history": [],
+      "expect": {
+        "length_hint": "unspecified"
+      }
+    },
+    {
+      "id": "topic",
+      "kind": "communication",
+      "question": "候車時也能查班次嗎？",
+      "history": [],
+      "expect": {
+        "length_hint": "unspecified"
+      }
+    }
+  ]
+}

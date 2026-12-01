@@ -15,13 +15,18 @@ from .acceptance import strict_json
 from .answer_runs import lease
 from . import document_ranges
 from .documents import check_citations, retrieve_documents
-from . import goal_stages, goal_stage_files
-from . import goal_calculation, goal_partials, goal_partial_recheck
+from . import goal_stages, goal_stage_files, goal_stage_field_sources, goal_stage_field_choices
+from . import goal_stage_field_revisions
+from . import goal_calculation, goal_csv_rows, goal_partials, goal_partial_recheck, goal_report_format
 from . import goal_guidance_sources
 from . import goal_question_withdrawals
 from . import goal_reply_sources
 from . import goal_sources
-from . import artifacts
+from . import artifacts, goal_delivery_attempts
+from . import goal_artifact_manifest
+from . import goal_document_prompt
+from . import goal_document_prerequisites, goal_prerequisite_json, goal_prerequisite_layout
+from . import goal_prerequisite_drafts, goal_prerequisite_scope, goal_stage_approval_question
 from . import artifact_names, goal_artifact_revision
 from . import delivery_preference
 from . import autonomy_csv
@@ -39,7 +44,10 @@ from . import work_plan
 from . import work_plan_scope
 from .memory_aliases import GUIDANCE as MEMORY_ALIAS_GUIDANCE
 from . import goal_comparison_current, goal_comparison_handoff, goal_comparison_resume, goal_conversation
+from . import goal_delivery_handoff, goal_transfer_handoff, issued_table, issued_text, prose_revision
 from . import goal_required_reads, goal_required_supplement
+from . import goal_source_draft
+from .engine import EngineError
 from . import conversation_history
 from .companion_profile import GUIDANCE as COMPANION_GUIDANCE, get_profile
 
@@ -120,12 +128,18 @@ def _goal_documents(store, sid, goal, *, include_content=False):
     return store.documents(sid, include_content=include_content) if include_content else store.documents(sid)
 
 
-def create_goal(store, sid, objective, *, parent_id=None, file_delivery=False, csv_document_id=None, from_chat=False, goal_draft=None, history_search=False):
+def create_goal(store, sid, objective, *, parent_id=None, file_delivery=False, csv_document_id=None, from_chat=False,
+                goal_draft=None, history_search=False, revision_preview=None, active_session=False,
+                parent_fingerprint=None):
     objective = text(objective, 4000)
     declared = source_decision.declared_ranges(objective)
     quantity_scope = quantity_evidence.declared_scope(objective)
     if type(file_delivery) is not bool:
         raise ValueError('交付文件選項需為布林值。')
+    if file_delivery:
+        goal_artifact_manifest.plan({'objective': objective})
+    if goal_csv_rows.requested(objective) and not file_delivery:
+        raise ValueError('CSV 逐列核對須開啟檔案交付。')
     if goal_calculation.required(objective) and quantity_report.required(objective):
         raise ValueError('請選擇逐項核對算式或核對分版報告的一種交付格式。')
     if file_delivery and quantity_report.required(objective):
@@ -138,12 +152,22 @@ def create_goal(store, sid, objective, *, parent_id=None, file_delivery=False, c
     with lease(store, parent_id) if parent_id is not None else nullcontext():
         with store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if active_session:
+                from .chat_history import assert_active
+                assert_active(db, sid)
+            if (revision_preview and from_chat and file_delivery and issued_text.matches_preview(revision_preview, objective)
+                    and issued_text.chat_request(db, sid) != revision_preview):
+                raise ValueError('聊天選句已變更。請回到聊天重新帶入，再核對要交付的版本。')
             if goal_draft is not None:
                 from .goal_drafts import ensure_current
                 ensure_current(db, sid, goal_draft)
             sources = signature([dict(row) for row in db.execute(
                 'SELECT id,name,sha256 FROM documents WHERE session_id=? ORDER BY id', (sid,))])
             quantity_report_fields.declared(objective, sources)
+            if parent_fingerprint is not None:
+                from .goal_guidance import _snapshot
+                if parent_id is None or _snapshot(db, sid, parent_id)['fingerprint'] != parent_fingerprint:
+                    raise ValueError('上一階段已變更，請重新查看後再帶入。')
             previous = goal_stages.capture(db, sid, parent_id) if parent_id is not None else None
             db.execute('INSERT INTO autonomous_goals(id,session_id,objective,status,sources_json) VALUES(?,?,?,?,?)',
                        (gid, sid, objective, 'pending', json.dumps(sources, ensure_ascii=False)))
@@ -155,19 +179,24 @@ def create_goal(store, sid, objective, *, parent_id=None, file_delivery=False, c
                 db.execute('INSERT INTO autonomous_delivery(goal_id,enabled) VALUES(?,1)', (gid,))
             if csv_document_id is not None:
                 autonomy_csv.configure(db, sid, gid, csv_document_id)
+            if previous is not None:
+                db.execute('INSERT INTO autonomous_handoffs(goal_id,parent_goal_id,context_json) VALUES(?,?,?)',
+                           (gid, parent_id, json.dumps(previous, ensure_ascii=False)))
             if from_chat:
                 goal_conversation.save(db, sid, gid, objective)
             if history_search:
                 conversation_history.save(db, sid, gid)
-            if previous is not None:
-                db.execute('INSERT INTO autonomous_handoffs(goal_id,parent_goal_id,context_json) VALUES(?,?,?)',
-                           (gid, parent_id, json.dumps(previous, ensure_ascii=False)))
     return gid
 
 
-def goals(store, sid):
+def goals(store, sid, *, limit=-1, active_session=False):
     with store.connect() as db:
-        return [dict(r) for r in db.execute('SELECT id,objective,status,updated_at FROM autonomous_goals WHERE session_id=? ORDER BY rowid DESC', (sid,))]
+        if active_session:
+            from .chat_history import assert_active
+            db.execute('BEGIN')
+            assert_active(db, sid)
+        return [dict(r) for r in db.execute('SELECT id,objective,status,updated_at FROM autonomous_goals WHERE session_id=? ORDER BY rowid DESC LIMIT ?',
+                                            (sid, limit))]
 
 
 def get_goal(store, sid, gid, *, include_reply_positions=False, include_recheck_evidence=False):
@@ -376,7 +405,8 @@ def validate_action(value):
 
 def execute(store, documents, action, steps, *, gid=None, sid=None, cancel=None, reply_sources=(), guidance_sources=(),
             declared_rule_ranges=(), pending_document_rule=None, document_version_reply=None, document_version_rules=None,
-            recheck_evidence=None, calculation_sources=None, expected_files=None, previous_files=None):
+            recheck_evidence=None, calculation_sources=None, expected_files=None, previous_files=None, expected_digests=None,
+            superseded_supplement_ranges=(), document_history=None, before_publish=None):
     name, args = action['tool'], action['args']
     if pending_document_rule and name in {'ask', 'finish', 'deliver', 'check_decision'} and not (
             name == 'check_decision' and args == pending_document_rule):
@@ -512,6 +542,9 @@ def execute(store, documents, action, steps, *, gid=None, sid=None, cancel=None,
         content = report_data.pop('report')
     else:
         content = args[goal_reply_sources.REPORT_FIELDS[name]]
+    goal_required_supplement.check_current_citations(content, superseded_supplement_ranges,
+                                                      filename=args.get('filename'),
+                                                      history=document_history if name == 'write_artifact' else None)
     checks = check_citations(content, excerpts, allow_joined_lines=True)
     if any(not row['range_valid'] for row in checks):
         raise ValueError('成果有未讀取的來源行號，請先讀取或修正引用。')
@@ -536,35 +569,69 @@ def execute(store, documents, action, steps, *, gid=None, sid=None, cancel=None,
     if name == 'write_artifact':
         return {'artifact': artifacts.write(store, gid, args['filename'], args['content']),
                 'citation_checks': checks, **user_observation}
-    receipts = artifacts.deliver(store, gid, args['filenames'], expected=expected_files) if name == 'deliver' else []
+    if name == 'deliver' and superseded_supplement_ranges:
+        for filename in args['filenames']:
+            saved = artifacts._record(store, gid, filename)
+            goal_required_supplement.check_current_citations(saved['content'], superseded_supplement_ranges,
+                                                              filename=filename, history=document_history)
+    receipts = (artifacts.deliver(store, gid, args['filenames'], expected=expected_files,
+                                  expected_digests=expected_digests,
+                                  before_publish=before_publish) if name == 'deliver' else [])
     return {'report': content, 'citation_checks': checks,
             'artifacts': receipts,
             'review_note': '成果已產生；來源行號檢查不是語意正確或使用者驗收。', **user_observation}
 
 
-def run_goal(store, sid, gid, engine, *, max_steps=6, cancel=None, progress=None):
+def run_goal(store, sid, gid, engine, *, max_steps=6, cancel=None, progress=None, expected_fingerprint=None,
+             delivery_retry=None):
     if type(max_steps) is not int or not 1 <= max_steps <= 12:
         raise ValueError('每輪步數需為1到12。')
     cancel = cancel or threading.Event()
     progress = progress or (lambda value: None)
     with lease(store, gid):
+        retry = None
+        if delivery_retry is not None:
+            from . import goal_guidance
+            from .chat_history import assert_active
+            with store.connect() as db:
+                db.execute('BEGIN')
+                assert_active(db, sid)
+                current = goal_guidance._snapshot(db, sid, gid, include_work_plan=True)
+                retry = goal_guidance.delivery_retry(db, current)
+            if retry is None or retry['token'] != delivery_retry or current['fingerprint'] != expected_fingerprint:
+                raise ValueError('交付紀錄或來源已變更，請重新查看目標。')
+            max_steps = 1
+        elif expected_fingerprint is not None:
+            from .goal_guidance import snapshot
+            current = snapshot(store, sid, gid, active_session=True)
+            if current['fingerprint'] != expected_fingerprint:
+                raise ValueError('目標或參考來源已變更，請重新核對。')
         from .continuous import recover_locked
         recover_locked(store, gid, len(get_goal(store, sid, gid)['steps']))
-        return _run_locked(store, sid, gid, engine, max_steps=max_steps, cancel=cancel, progress=progress)[0]
+        return _run_locked(store, sid, gid, engine, max_steps=max_steps, cancel=cancel, progress=progress, retry=retry)[0]
 
 
-def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure_limit=None):
+def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure_limit=None, retry=None):
     # Caller holds the same goal lease for the entire operation.
     goal = get_goal(store, sid, gid)
     waiting = goal['status'] == 'needs_input'
     if goal['status'] == 'report_ready' or (waiting and not goal.get('comparison_waiting')):
         return goal, goal['status']
+    if goal['steps'] and goal['steps'][0]['action']['tool'] == goal_stage_field_revisions.PREPARE:
+        reason = goal_stage_field_revisions.run(store, sid, gid, cancel, progress)
+        return get_goal(store, sid, gid), reason
     documents = _goal_documents(store, sid, goal, include_content=True)
     if signature(documents) != goal['sources']:
         update(store, gid, 'needs_input' if waiting else 'paused', question=goal['question'] if waiting else '',
                notice='參考文件已改變，請以目前文件另建目標，避免混用版本。')
         return get_goal(store, sid, gid), 'sources_changed'
     originals = None
+    conversation = goal['conversation_context'] or {}
+    delivery_proof = None
+    handoff = next((h for h in (goal_transfer_handoff, issued_table) if h.KEY in conversation), goal_delivery_handoff)
+    if reference := conversation.get(handoff.KEY):
+        with store.connect() as db:
+            delivery_proof = handoff.original(db, sid, goal['objective'], conversation['messages'], reference)
     basis = (goal['conversation_context'] or {}).get(goal_comparison_handoff.BASIS)
     if basis:
         with store.connect() as db:
@@ -575,6 +642,7 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
             return goal, 'needs_input'
         goal = get_goal(store, sid, gid)
     profile = get_profile(store)
+    csv_layout = goal_csv_rows.requested(goal['objective'])
     update(store, gid, 'running')
     catalog = [{**source, 'line_count': len(document['content'].splitlines()), **document_metadata(document)}
                for source, document in zip(goal['sources'], documents)]
@@ -596,7 +664,9 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 update(store, gid, 'paused', notice='參考文件已改變，請另建目標。')
                 break
             conditions_hash = work_plan.conditions(goal)
-            required_reads = goal_required_reads.progress(goal, documents)
+            required_ranges = goal_required_reads.requirements(goal)
+            required_reads = goal_required_reads.progress(goal, documents, required=required_ranges)
+            superseded_supplements = goal_required_supplement.superseded_ranges(goal)
             guidance_sources = goal.get('guidance_sources', ())
             reply_sources = goal.get('reply_sources', ())
             previous_names = (goal_stage_files.requested(goal['objective'], reply_sources, guidance_sources,
@@ -605,12 +675,24 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
             if previous_names:
                 with store.connect() as db:
                     db.execute('BEGIN')
-                    previous_files = goal_stage_files.available(db, sid, gid, previous_names)
+                    previous_files = goal_stage_files.available(db, sid, gid, previous_names, goal['steps'])
             file_reads = goal_stage_files.read_sources(goal['steps'], previous_names)
             file_catalog = goal_stage_files.catalog(previous_names, previous_files, file_reads)
             required_filename = (goal.get('artifact_revision_filename') or artifact_names.requirement(goal)
                                  if goal['file_delivery'] else None)
             pending_filename = artifact_names.awaiting_confirmation(goal['steps'], required_filename)
+            manifest = goal_artifact_manifest.plan(goal) if goal['file_delivery'] else None
+            stage_prerequisites = (goal_document_prerequisites.stage_state(goal)
+                                   if goal['file_delivery'] and goal['previous_stage'] and not goal['work_plan'] else None)
+            approval_layout = goal_stage_files.confirmation_layout(goal['objective'], manifest) if stage_prerequisites else None
+            prerequisites = stage_prerequisites or (goal_document_prerequisites.state(goal, documents) if goal['file_delivery'] and documents and not any((
+                goal['work_plan'], goal['previous_stage'], goal['csv_source'], goal['conversation_context'],
+                goal['conversation_history'], superseded_supplements)) else None)
+            prerequisite_drafts = goal_prerequisite_drafts.superseded(prerequisites, goal['steps'],
+                                                                    objective=goal['objective'])
+            manifest_handles_name = goal_artifact_manifest.overrides_name(manifest, required_filename)
+            if manifest_handles_name and not pending_filename and required_filename['filename'] not in manifest['filenames']:
+                required_filename = None
             stale_artifacts = goal_artifact_revision.superseded(goal) if goal['file_delivery'] else {}
             inventory = {row['name'].casefold(): row for row in goal['artifacts']}
             name_question = revision_question = None
@@ -619,6 +701,10 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 if not name_question and work_plan.latest(goal['steps']) is None:
                     revision_question = goal_artifact_revision.question(goal, required_filename, stale_artifacts, inventory)
             if name_question or revision_question:
+                if retry:
+                    reason = 'artifact_conflict'
+                    update(store, gid, 'paused', notice='交付條件已有變更，請先接續原目標核對檔名。')
+                    break
                 if len(goal['steps']) + (4 if name_question else 3) > MAX_STEPS or len(goal['artifacts']) >= artifacts.MAX_FILES:
                     reason = 'goal_limit'
                     update(store, gid, 'paused', notice='定稿需要新檔名。請帶入目前進度建立下一階段，再交付文件。')
@@ -636,6 +722,7 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 reason = 'needs_input'
                 break
             checked_calculations = goal_calculation.required(goal['objective'])
+            csv_file = csv_layout if goal['file_delivery'] else None
             excluded = {'companion_profile', 'engine_selection', 'previous_file'}
             payload = {'objective': goal['objective'],
                        'user_notes': goal_guidance_sources.prompt_notes(goal['notes'], guidance_sources),
@@ -649,7 +736,18 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                        'conversation_context': goal['conversation_context'],
                        'conversation_history': goal['conversation_history'],
                        'steps_remaining_this_run': max_steps - _, 'max_total_steps': MAX_STEPS}
+            report_keys = goal_report_format.json_keys(goal)
+            json_bindings = {}
+            if report_keys:
+                payload['report_json_keys'] = report_keys
+                json_bindings = goal_report_format.bindings(report_keys, goal['steps'], conditions_hash)
+                if json_bindings:
+                    payload['report_json_confirmations'] = json_bindings
             comparison = None
+            delivery_check = None
+            if delivery_proof:
+                delivery_check = handoff.evidence(store, sid, delivery_proof)
+                payload[handoff.PAYLOAD] = delivery_check
             if originals:
                 with store.connect() as db:
                     db.execute('BEGIN')
@@ -668,10 +766,35 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                                      for index, row in enumerate(recheck_evidence['calculations'], 1)]}
             if required_reads:
                 payload['required_source_reads'] = required_reads
+            elif required_ranges and any(step['action']['tool'] == goal_sources.REQUIRED_SUPPLEMENT
+                                         for step in goal['steps']):
+                payload['required_source_reads_complete'] = [
+                    dict(zip(document_ranges.BATCH_FIELDS, entry, strict=True)) for entry in required_ranges]
+            if superseded_supplements:
+                payload['superseded_supplement_ranges'] = superseded_supplements
+                for step in payload['steps']:
+                    observation = step['observation']
+                    if 'excerpts' in observation:
+                        observation['excerpts'] = goal_required_supplement.current_excerpts(
+                            observation['excerpts'], superseded_supplements)
+                if recheck_evidence:
+                    payload['pending_recheck_evidence']['excerpts'] = goal_required_supplement.current_excerpts(
+                        recheck_evidence['excerpts'], superseded_supplements)
             if file_catalog:
                 payload['previous_stage_files'] = file_catalog
             if stale_artifacts:
                 payload['superseded_artifacts'] = list(stale_artifacts.values())
+            if manifest:
+                payload['delivery_manifest'] = manifest
+            if prerequisites:
+                payload['document_prerequisites'] = goal_document_prerequisites.public_state(prerequisites)
+            if stage_prerequisites:
+                payload['stage_prerequisites'] = True
+            if approval_layout:
+                payload['fresh_stage_json_layout'] = approval_layout
+            if prerequisite_drafts:
+                payload['superseded_prerequisite_drafts'] = [{key: row[key] for key in ('name', 'write_step', 'fields')}
+                                                             for row in goal_prerequisite_drafts.proof(prerequisite_drafts)]
             if pending_filename:
                 payload['artifact_filename_pending'] = required_filename
             elif required_filename:
@@ -686,6 +809,13 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 payload['delivery_mode_change'] = delivery_change
             if reply_sources:
                 payload['reply_sources'] = goal_reply_sources.without_positions(reply_sources)
+            pinned = (goal['conversation_context'] or {}).get(goal_comparison_current.KEY)
+            resolved_current, current_question, current_marker = goal_comparison_current.reviewed_choices(
+                pinned, goal['steps'], reply_sources)
+            if current_question and not goal_comparison_current.explicitly_ask_missing(goal['objective'], guidance_sources):
+                current_question = None
+            if resolved_current:
+                payload[goal_comparison_current.RESOLVED_KEY] = resolved_current
             initial_reference = decision_table.initial_reference_candidate(goal['steps'], reply_sources, guidance_sources)
             if initial_reference:
                 payload['initial_field_reference'] = initial_reference
@@ -753,10 +883,174 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 payload['withdrawn_questions'] = [
                     {key: row[key] for key in ('ask_sequence', 'guidance_citation')} for row in withdrawals]
             describe_engine = getattr(engine, 'describe', None)
-            engine_selection = describe_engine() if callable(describe_engine) else None
+            revision = conversation.get(issued_text.KEY) if goal['file_delivery'] else None
+            chosen = issued_text.selection(reply_sources, guidance_sources, len(goal['steps']) + 1, revision) if revision else None
+            revision_action, revision_files = None, None
+            prose = proposal = None
+            if revision and revision.get('mode') in prose_revision.MODES:
+                with store.connect() as db:
+                    prose = issued_text.prepare_editor(db, sid, goal['objective'], revision,
+                                                       reply_sources, guidance_sources, goal['steps'])
+                revision_action, revision_files = prose.step()
+                if not revision_action:
+                    proposal = prose.automatic_proposal()
+            elif revision and chosen is not None:
+                with store.connect() as db:
+                    revision_action, revision_files = issued_text.plan(db, sid, goal['objective'], revision, chosen, goal['steps'])
+            comparison_action = current_question
+            current_export = export_action = None
+            if (pinned and goal['file_delivery'] and not current_question and not pending_filename
+                    and not any((revision, comparison, delivery_check, catalog, goal['work_plan'], goal['previous_stage'],
+                                 goal['csv_source'], goal['conversation_history'], delivery_change))):
+                current_export = goal_comparison_current.export_file(
+                    goal['objective'], resolved_current or pinned, guidance_sources, reply_sources, steps=goal['steps'])
+                if current_export:
+                    if current_export['marker'] == goal_comparison_current.EXPORT_ASK_MARK:
+                        if not current_export['ask']:
+                            reason = 'comparison_withdrawn'
+                            update(store, gid, 'paused', notice=current_export.get('notice',
+                                   '比較欄位已撤回。請補上正式定案後再交付。'))
+                            break
+                        export_action = comparison_action = current_export['ask']
+                    else:
+                        if checked_name := current_export['name_source']:
+                            source_order = {source['citation']: source['notes_start'] for source in (*reply_sources, *guidance_sources)}
+                            previous_name = (required_filename or {}).get('citation')
+                            if source_order[checked_name['citation']] >= source_order.get(previous_name, -1):
+                                required_filename = checked_name
+                        if not required_filename or current_export['filename'] == required_filename['filename']:
+                            previous = inventory.get(current_export['filename'].casefold())
+                            if previous and previous['sha256'] != current_export['sha256']:
+                                reason = 'filename_conflict'
+                                update(store, gid, 'paused', notice='定稿內容已更新。請保留原檔，指定新檔名後繼續交付。')
+                                break
+                            export_action = comparison_action = goal_comparison_current.export_action(current_export, goal['steps'])
+            if (comparison and goal['file_delivery'] and not revision and not goal['notes']
+                    and not catalog and not goal['work_plan'] and not goal['previous_stage']
+                    and not goal['csv_source'] and not delivery_check):
+                comparison_action = goal_comparison_handoff.automatic_json(
+                    goal['objective'], comparison, goal['steps'], required_filename, inventory)
+            source_draft = row_review = draft_action = draft_files = rephrase_prompt = None
+            if (goal['file_delivery'] and required_filename and not required_reads and not pending_filename
+                    and not goal.get('artifact_revision_filename')
+                    and not any((revision, comparison, delivery_check, goal['work_plan'], goal['previous_stage'],
+                                 goal['conversation_context'], goal['conversation_history'], goal['csv_source'],
+                                 rule_scope, quantity_scope, checked_calculations, checked_report, recheck_evidence))):
+                draft = goal_source_draft.prepare(goal, requirement=required_filename, allow_row_check=True, documents=documents)
+                if draft:
+                    source_draft = draft if draft.short else None
+                    row_review = draft if draft.rows is not None else None
+                    historical_read = None
+                    if draft.comparison and (draft.comparison.sources or draft.comparison.cause_ranges):
+                        pinned = {row['document_id'] for row in goal['sources']}
+                        ranges = list(dict.fromkeys(span for span in (*draft.comparison.ranges, *draft.comparison.cause_ranges)
+                                                    if span[0] in pinned))
+                        historical_read = goal_required_reads.progress(goal, documents, required=ranges)
+                    if historical_read and (read := historical_read['next_read']):
+                        note = ('查齊使用者指定的比較原文範圍。' if draft.comparison.cause_ranges
+                                else '查齊使用者指定的歷史原文範圍。')
+                        draft_action = {**read, 'note': note}
+                    else:
+                        draft_action = draft.waiting_action()
+                if draft and not draft_action and draft.filename.casefold() in inventory:
+                    content = draft.saved_content(goal, conditions_hash)
+                    if content is None:
+                        source_draft = None
+                    else:
+                        filename = draft.filename
+                        draft_action = {'tool': 'deliver', 'args': {'filenames': [filename],
+                                        'report': f'已核對現行原文並交付「{filename}」。'},
+                                        'note': '交付依現行原文核對的檔案。'}
+                        draft_files = {filename.casefold(): content}
+                elif draft and not draft_action:
+                    rephrase_prompt = draft.rephrase_prompt()
+                    if rephrase_prompt is None:
+                        draft_action = draft.automatic_json()
+            stage_question = verified_json = None
+            if approval_layout and not any((required_reads, pending_filename, goal['csv_source'], goal['conversation_context'],
+                    goal['conversation_history'], rule_scope, quantity_scope, checked_calculations,
+                    checked_report, csv_file, recheck_evidence, stale_artifacts)):
+                scope = (goal, stage_prerequisites, approval_layout, previous_files, file_reads)
+                if not retry:
+                    stage_question = goal_stage_approval_question.prepare(*scope)
+                if not prerequisite_drafts and (verified_json := goal_stage_approval_question.prepare_delivery(*scope)):
+                    proposed, proof, _ = verified_json
+                    saved = inventory.get(proof['filename'].casefold())
+                    if (saved and (saved['name'] != proof['filename'] or saved['sha256'] != proof['sha256'])
+                            or not saved and proposed['tool'] == 'deliver'):
+                        verified_json = None
+                if stage_question:
+                    draft_action = stage_question[0]
+                if verified_json and not retry:
+                    draft_action = verified_json[0]
+            if csv_file:
+                payload['csv_row_check'] = csv_file
+            if row_review:
+                payload['checked_draft_rows'] = row_review.rows
+                if row_review.json_keys:
+                    payload['checked_json_keys'] = row_review.json_keys
+            stage_only = goal['previous_stage'] and goal['file_delivery'] and not any((
+                catalog, goal['work_plan'], goal['csv_source'], goal['conversation_context'], goal['conversation_history'],
+                rule_scope, quantity_scope, checked_calculations, checked_report, csv_file, recheck_evidence))
+            stage_updates = [row['answer'] for row in reply_sources] + [row['content'] for row in guidance_sources]
+            stage_fields = (goal_stage_field_sources.plan(
+                goal['objective'], previous_files, file_reads, updates=stage_updates,
+                decisions=goal_stage_field_choices.active(goal['steps'])) if stage_only else None)
+            stage_file_delivery = stage_only and (file_catalog or stage_fields)
+            stage_layout = goal_stage_files.single_record_json(goal['objective'], previous_files) if stage_file_delivery else None
+            if stage_fields:
+                stage_layout = stage_fields['layout']
+                payload['stage_fields'] = stage_fields
+                payload.setdefault('previous_stage_files', [])
+                if not any((retry, draft_action, required_reads, pending_filename, stale_artifacts)):
+                    draft_action = goal_stage_field_sources.typed_action(stage_fields, file_catalog, inventory)
+            if (prerequisites and prerequisites.get('alternatives')
+                    and not any((retry, proposal, revision_action, comparison_action, draft_action, required_reads,
+                                 source_draft, rephrase_prompt, guidance_sources, reply_sources))):
+                checked_sources = goal_document_prerequisites.named_source_ranges(goal['objective'], documents)
+                if source_reads := goal_required_reads.progress(goal, documents, required=checked_sources):
+                    draft_action = {**source_reads['next_read'], 'note': '先核對目標列出的文件，再判斷是否仍缺核定值。'}
+            scope_action = goal_prerequisite_scope.question_action(prerequisites)
+            value_action, value_proof = goal_prerequisite_scope.value_question(prerequisites) or (None, None)
+            if prerequisites and not any((retry, proposal, revision_action, comparison_action, required_reads)):
+                if scope_read := prerequisites.get('scope_read'):
+                    draft_action = {**scope_read, 'note': '先核對指定附件的同名核定，再判斷撤回對象。'}
+                elif scope_action:
+                    draft_action = scope_action
+                elif value_action and not draft_action:
+                    draft_action = value_action
+            approval_json = None
+            if goal['file_delivery'] and not any((retry, proposal, revision_action, comparison_action, draft_action,
+                    required_reads, pending_filename, source_draft, row_review, stage_prerequisites, file_catalog,
+                    checked_calculations, checked_report, report_keys, rule_scope, quantity_scope)):
+                approval_json = goal_prerequisite_json.prepare(goal, prerequisites, manifest, documents)
+                if approval_json:
+                    draft_action = approval_json[0]
+                    if draft_action['tool'] == 'deliver':
+                        draft_files = {approval_json[1]['filename'].casefold(): approval_json[2]}
+            needs_engine = retry is None and not (revision_action or comparison_action or draft_action) and proposal is None
+            engine_selection = describe_engine() if needs_engine and callable(describe_engine) else None
             if engine_selection is not None:
                 payload['engine_selection'] = engine_selection
-            raw = engine.answer(INSTRUCTIONS + '\n' + month_schedule.GUIDANCE + '\n' + number_rounding.GUIDANCE + '\n' + expression_math.GUIDANCE + '\n' + date_tools.GUIDANCE + '\n' + document_diff.GUIDANCE + '\n' + document_lines.GUIDANCE + '\n' + json_documents.GUIDANCE + '\n' + json_statistics.GUIDANCE + '\n' + work_plan.GUIDANCE + '\n' + decision_table.GUIDANCE + '\n' + source_decision.GUIDANCE + '\n' + COMPANION_GUIDANCE + '\n' + MEMORY_ALIAS_GUIDANCE +
+            scoped_csv_prompt = (
+                needs_engine and goal_artifact_revision.has_scoped_changes(stale_artifacts)
+                and not any((goal['previous_stage'], goal['work_plan'], goal['csv_source'], goal['conversation_context'],
+                             goal['conversation_history'], rule_scope, quantity_scope, checked_calculations,
+                             checked_report, recheck_evidence, required_ranges, reply_sources, report_keys,
+                             csv_file, source_draft, row_review))
+                and all(step['action']['tool'] in {'read', 'read_ranges', 'calculate', 'calculate_expression',
+                                                  'write_artifact', 'invalid'} for step in goal['steps']))
+            ordinary_document_prompt = (goal_document_prompt.prompt(payload)
+                                        if needs_engine and not any((prose, stage_file_delivery, scoped_csv_prompt,
+                                            source_draft, row_review, checked_calculations, checked_report)) else None)
+            if needs_engine and stage_file_delivery:
+                regular_prompt = goal_stage_files.delivery_prompt(payload, required_filename, pending_filename, stage_layout)
+            elif scoped_csv_prompt:
+                regular_prompt = goal_artifact_revision.scoped_delivery_prompt(payload)
+            elif ordinary_document_prompt:
+                regular_prompt = ordinary_document_prompt
+            elif needs_engine:
+                regular_prompt = (prose.delivery_prompt() if prose else INSTRUCTIONS + '\n' + month_schedule.GUIDANCE + '\n' + number_rounding.GUIDANCE + '\n' + expression_math.GUIDANCE + '\n' + date_tools.GUIDANCE + '\n' + document_diff.GUIDANCE + '\n' + document_lines.GUIDANCE + '\n' + json_documents.GUIDANCE + '\n' + json_statistics.GUIDANCE + '\n' + work_plan.GUIDANCE + '\n' + decision_table.GUIDANCE + '\n' + source_decision.GUIDANCE + '\n' + COMPANION_GUIDANCE + '\n' + MEMORY_ALIAS_GUIDANCE +
                 ('\n' + goal_guidance_sources.GUIDANCE if guidance_sources else '') +
                 ('\n' + goal_required_reads.GUIDANCE if required_reads else '') +
                 ('\n' + goal_required_supplement.GUIDANCE if any(
@@ -767,6 +1061,7 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 ('\n' + source_decision.SCOPE_GUIDANCE if rule_scope else '') +
                 ('\n' + quantity_evidence.SCOPE_GUIDANCE if quantity_scope else '') +
                 ('\n' + goal_conversation.GUIDANCE if goal['conversation_context'] else '') +
+                ('\n' + handoff.GUIDANCE if delivery_check else '') +
                 ('\n' + goal_comparison_current.GUIDANCE
                  if goal_comparison_current.KEY in (goal['conversation_context'] or {}) else '') +
                 ('\n' + goal_comparison_handoff.REFERENCE_GUIDANCE
@@ -779,6 +1074,15 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 ('\n' + artifact_names.PENDING_GUIDANCE if pending_filename else
                  '\n' + artifact_names.GUIDANCE if required_filename else '') +
                 ('\n' + goal_artifact_revision.GUIDANCE if stale_artifacts else '') +
+                ('\n' + goal_artifact_manifest.GUIDANCE if manifest else '') +
+                ('\n' + goal_document_prerequisites.GUIDANCE if prerequisites else '') +
+                ('\n' + goal_document_prerequisites.CHOICE_GUIDANCE
+                 if prerequisites and prerequisites.get('choice_offers') else '') +
+                ('\n' + goal_document_prerequisites.ALTERNATIVE_GUIDANCE
+                 if prerequisites and prerequisites.get('alternatives') else '') +
+                ('\n' + goal_document_prerequisites.STAGE_GUIDANCE if stage_prerequisites else '') +
+                ('\n' + goal_stage_files.CONFIRMED_JSON_GUIDANCE if approval_layout else '') +
+                ('\n' + goal_prerequisite_drafts.GUIDANCE if prerequisite_drafts else '') +
                 ('\n' + document_ranges.LOOKUP_GUIDANCE if catalog else '') +
                 ('\n' + document_ranges.LOOKUP_EVIDENCE_GUIDANCE
                  if any(step['action']['tool'] == 'find_document_text' for step in payload['steps']) else '') +
@@ -854,7 +1158,28 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 ('\n' + quantity_report_fields.NATURAL_GUIDANCE
                  if any(field.get('natural_assignment') for field in report_fields) else '') +
                 ('\n' + goal_partials.FOLLOWUP_GUIDANCE if reply_sources or guidance_sources else '') +
-                '\n\n目標與已觀察資料：\n' + json.dumps(payload, ensure_ascii=False), cancel)
+                ('\n' + goal_report_format.GUIDANCE if report_keys else '') +
+                ('\n' + goal_csv_rows.GUIDANCE if csv_file else '') +
+                ('\n定稿中的 checked_draft_rows 每筆須各佔一列。照錄欄位、對象、值及其來源。' if row_review else '') +
+                ('\nJSON 採陣列，每筆使用 checked_json_keys 的鍵名。' if row_review and row_review.json_keys else '') +
+                '\n\n目標與已觀察資料：\n' + json.dumps(payload, ensure_ascii=False))
+            raw = None
+            if needs_engine and rephrase_prompt:
+                try:
+                    raw = engine.answer(rephrase_prompt, cancel)
+                except EngineError as exc:
+                    if exc.code == 'cancelled':
+                        cancel.set()
+                    raw = ''
+            elif needs_engine and source_draft:
+                error = goal['steps'][-1]['observation'].get('error')
+                raw = engine.answer(source_draft.prompt(error), cancel)
+                if isinstance(raw, str) and raw.strip() == '續作':
+                    source_draft = None
+                    if not cancel.is_set():
+                        raw = engine.answer(regular_prompt, cancel)
+            elif needs_engine:
+                raw = engine.answer(regular_prompt, cancel)
             if cancel.is_set():
                 reason = 'cancelled'
                 update(store, gid, 'paused', notice='已停止，未執行此次傳回的動作。')
@@ -865,11 +1190,32 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 break
             attempted = None
             try:
-                if len(raw) > 20000:
+                if needs_engine and not rephrase_prompt and len(raw) > 20000:
                     raise ValueError('動作輸出過長。')
-                candidate = strict_json(raw)
+                if prose and not revision_action:
+                    if proposal is None:
+                        if retry:
+                            raise ValueError('原文修訂需要重新核對提案。')
+                        proposal = prose.model_proposal(raw)
+                    revision_action, revision_files = prose.step(proposal)
+                    if revision_action is None:
+                        raise ValueError('缺少修訂提案。')
+                candidate = revision_action or comparison_action or draft_action
+                if candidate is None:
+                    if retry:
+                        candidate = json.loads(json.dumps(retry['candidate'], ensure_ascii=False))
+                    elif rephrase_prompt:
+                        candidate = row_review.rephrased_action(raw)
+                    elif source_draft:
+                        candidate = source_draft.action(raw)
+                    elif stage_file_delivery or scoped_csv_prompt or ordinary_document_prompt:
+                        candidate = goal_stage_files.delivery_action(raw)
+                        if scoped_csv_prompt:
+                            candidate = goal_artifact_revision.scoped_action(candidate)
+                    else:
+                        candidate = strict_json(raw)
                 verified_rows = None
-                expected_files = None
+                expected_files = draft_files
                 calc_sources = None
                 if (isinstance(candidate, dict) and set(candidate) == {'tool', 'args', 'note'}
                         and isinstance(candidate['tool'], str) and isinstance(candidate['args'], dict)
@@ -889,21 +1235,118 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 if recovery:
                     action = recovery
                     verified_rows = expected_files = None
+                offered_choice = goal_document_prerequisites.selected_offer(prerequisites, action)
+                if offered_choice:
+                    action['args']['question'] = offered_choice['question']
+                goal_document_prerequisites.check_action(prerequisites, action)
+                if prerequisites:
+                    goal_prerequisite_drafts.check_action(prerequisites, prerequisite_drafts, action)
+                if stage_prerequisites:
+                    goal_prerequisite_drafts.check_stage(stage_prerequisites, action, goal['steps'], layout=approval_layout)
+                layout_receipt = None
+                approval_rows = goal_prerequisite_layout.plan(goal, prerequisites, manifest)
+                if approval_rows:
+                    filename = approval_rows['filename']
+                    if action['tool'] == 'write_artifact' and action['args']['filename'].casefold() == filename.casefold():
+                        if action['args']['filename'] != filename:
+                            raise ValueError(f'請使用指定檔名「{filename}」。')
+                        proposal_content = action['args']['content']
+                        action['args']['content'] = goal_prerequisite_layout.render(approval_rows, proposal_content, normalize=True)
+                        layout_receipt = {'proposal': proposal_content}
+                    elif action['tool'] == 'deliver' and action['args']['filenames'] == [filename]:
+                        artifact = artifacts._record(store, gid, filename)
+                        if artifact['name'] != filename:
+                            raise ValueError(f'已保存檔名與指定檔名「{filename}」不一致。')
+                        goal_prerequisite_layout.render(approval_rows, artifact['content'])
+                        if expected_files is None:
+                            expected_files = {filename.casefold(): artifact['content']}
+                        layout_receipt = {'sha256': artifact['sha256']}
+                verified_stage_action = verified_json and action == verified_json[0]
+                if verified_stage_action and action['tool'] == 'deliver':
+                    expected_files = {verified_json[1]['filename'].casefold(): verified_json[2]}
+                if retry and action != retry['action']:
+                    raise ValueError('原交付條件已變更，請接續目標重新核對。')
+                stage_receipt = None
+                if stage_fields and action['tool'] in ('ask', 'write_artifact', 'deliver', 'finish'):
+                    action = goal_stage_field_sources.pending_question(stage_fields, file_catalog) or action
+                if stage_layout:
+                    expected_name = stage_layout['filename']
+                    if action['tool'] == 'write_artifact' and action['args']['filename'] == expected_name:
+                        action['args']['content'] = goal_stage_files.check_single_record(
+                            action['args']['content'], stage_layout, formatting=True)
+                        if stage_fields:
+                            goal_stage_field_sources.check(action['args']['content'], stage_fields)
+                    elif action['tool'] == 'deliver' and (stage_fields or expected_name in action['args']['filenames']):
+                        if stage_fields and action['args']['filenames'] != [expected_name]:
+                            raise ValueError(f'請交付指定文件「{expected_name}」。')
+                        saved = artifacts._record(store, gid, expected_name)
+                        goal_stage_files.check_single_record(saved['content'], stage_layout)
+                        if stage_fields:
+                            action['args']['report'], stage_receipt = goal_stage_field_sources.delivery(saved['content'], stage_fields)
                 file_checks = goal_stage_files.citations(action, file_reads)
+                checked_draft_rows = False
+                if row_review and action['tool'] == 'write_artifact' and action['args']['filename'] == row_review.filename:
+                    action['args']['content'] = row_review.checked_content(action['args']['content'], for_write=True)
+                    checked_draft_rows = True
+                elif row_review and action['tool'] == 'deliver' and action['args']['filenames'] == [row_review.filename]:
+                    saved = artifacts._record(store, gid, row_review.filename)['content']
+                    row_review.checked_content(saved)
+                    expected_files = {row_review.filename.casefold(): saved}
+                    checked_draft_rows = True
                 declared = rule_scope['ranges'] if rule_scope else []
                 check = None
                 plan_check = None
                 if action['tool'] in work_plan.DELIVERY_TOOLS:
-                    goal_artifact_revision.check_action(stale_artifacts, inventory, action, goal['steps'])
-                    if required_filename:
-                        artifact_names.check_action(required_filename, action, pending=pending_filename)
-                    plan_check = work_plan.check_delivery(goal['work_plan'], conditions_hash, action, goal['steps'])
+                    if action['tool'] == 'deliver':
+                        goal_artifact_manifest.check(manifest, action['args']['filenames'])
+                    goal_artifact_revision.check_action(stale_artifacts, inventory, action, goal['steps'], sources=goal['sources'])
+                    if required_filename and (not manifest_handles_name or pending_filename):
+                        companions = ()
+                        if revision_action == action and revision and revision.get('mode') == issued_text.PAIRED:
+                            edit, _ = issued_text.paired_request(goal['objective'])
+                            if required_filename['filename'] == edit[1]:
+                                companions = (revision['companion']['name'],)
+                        artifact_names.check_action(required_filename, action, pending=pending_filename,
+                                                    companions=companions)
+                    plan_check = work_plan.check_delivery(goal['work_plan'], conditions_hash, action, goal['steps'],
+                                                          csv_layout=csv_file)
+                    if action['tool'] == 'finish' and report_keys:
+                        goal_report_format.check(action['args']['report'], report_keys, json_bindings)
                     if declared:
                         check = source_decision.checked_step(goal['steps'], declared, conditions_hash)
                         if check is None:
                             raise ValueError('交付前請按目前條件核對全部宣告的原文規則區段。')
+                if export_action and action == export_action and action['tool'] == 'deliver':
+                    expected_files = {current_export['filename'].casefold(): current_export['content']}
                 recheck_comparison = comparison is not None and action['tool'] in work_plan.DELIVERY_TOOLS
-                with goal_comparison_handoff.locked(store, originals) if recheck_comparison else nullcontext():
+                recheck_delivery = delivery_check is not None and action['tool'] in work_plan.DELIVERY_TOOLS
+                lock_sources = originals if recheck_comparison else handoff.sources(delivery_proof) if recheck_delivery else []
+                if revision_action and revision.get('goal_id'):
+                    lock_sources = [revision]
+                with goal_comparison_handoff.locked(store, lock_sources) if lock_sources else nullcontext():
+                    if revision_action:
+                        with store.connect() as db:
+                            if prose:
+                                current = issued_text.prepare_editor(db, sid, goal['objective'], revision,
+                                                                    reply_sources, guidance_sources, goal['steps'])
+                                if current.mark(proposal) != prose.mark(proposal):
+                                    raise ValueError('修訂來源已變更，請重新核對。')
+                                checked, expected_files = current.step(proposal)
+                            else:
+                                checked, expected_files = issued_text.plan(db, sid, goal['objective'], revision, chosen, goal['steps'])
+                        if (checked, expected_files) != (action, revision_files):
+                            raise ValueError('原交付文字已變更，本步需重新核對。')
+                    if recheck_delivery:
+                        current_delivery = handoff.evidence(store, sid, delivery_proof)
+                        if current_delivery != delivery_check:
+                            raise ValueError('本步交付比較的來源已變更，請依重新核對的內容繼續。')
+                        layout = goal_delivery_handoff.layout_request(goal['objective'], guidance_sources, reply_sources,
+                                                                    len(goal['steps']) + 1)
+                        checked_files = handoff.check_action(layout, action, goal['steps'], current_delivery)
+                        if checked_files is not None:
+                            if expected_files is not None and expected_files != checked_files:
+                                raise ValueError('交付來源與要交付的檔案內容不符。')
+                            expected_files = checked_files
                     if recheck_comparison:
                         with store.connect() as db:
                             db.execute('BEGIN')
@@ -916,20 +1359,101 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                             if expected_files is not None and expected_files != comparison_files:
                                 raise ValueError('比較來源與驗證文件內容不一致。')
                             expected_files = comparison_files
+                    def save_delivery(digests):
+                        saved_candidate = attempted
+                        if verified_rows is not None:
+                            saved_candidate = {**attempted, 'args': {
+                                'filenames': attempted['args']['filenames'],
+                                'calculation_report': verified_rows['rows']}}
+                        goal_delivery_attempts.save(store, sid, gid, len(goal['steps']) + 1, conditions_hash,
+                                                    attempted, saved_candidate, digests)
+
                     observation = execute(store, documents, action, goal['steps'], gid=gid, sid=sid, cancel=cancel,
                                           reply_sources=reply_sources, guidance_sources=guidance_sources,
                                           declared_rule_ranges=declared, pending_document_rule=pending_document_rule,
                                           document_version_reply=document_version_reply, document_version_rules=document_version_rules,
                                           recheck_evidence=recheck_evidence, calculation_sources=calc_sources,
-                                          expected_files=expected_files, previous_files=previous_files)
+                                          expected_files=expected_files, previous_files=previous_files,
+                                          expected_digests=retry['digests'] if retry else None,
+                                          before_publish=save_delivery if action['tool'] == 'deliver' else None,
+                                          superseded_supplement_ranges=superseded_supplements,
+                                          document_history=(row_review.comparison if checked_draft_rows
+                                                            and row_review.comparison and row_review.comparison.sources else None))
                     if recheck_comparison:
                         observation[goal_comparison_handoff.RECEIPT] = current
+                    if current_question and action == current_question:
+                        observation[goal_comparison_current.CHOICE_MARK] = current_marker
+                    if export_action and action == export_action:
+                        observation[current_export['marker']] = current_export['source']
+                    if recheck_delivery:
+                        observation[handoff.MARK] = handoff.stamp(current_delivery)
+                    if checked_draft_rows:
+                        observation[row_review.row_mark()] = row_review.marker()
+                    elif source_draft and action['tool'] == 'write_artifact':
+                        observation[goal_source_draft.MARK] = source_draft.marker()
+                    waiting_draft = source_draft or row_review
+                    if waiting_draft and waiting_draft.question and action['tool'] == 'ask' and draft_action == action:
+                        observation[waiting_draft.question_mark()] = waiting_draft.marker()
+                    if prose:
+                        observation[prose_revision.MARK] = prose.mark(proposal)
+                    elif revision_action:
+                        observation[issued_text.MARK] = revision
+                saved_offer = offered_choice and action['tool'] == 'ask' and observation['question'] == offered_choice['question']
+                if saved_offer:
+                    observation[goal_document_prerequisites.CHOICE_OFFER] = offered_choice
+                scope_asked = scope_action == action
+                if scope_asked:
+                    observation[goal_prerequisite_scope.QUESTION_MARK] = prerequisites['scope_pending'][0]
+                value_asked = value_action == action
+                if value_asked:
+                    observation[goal_prerequisite_scope.VALUE_QUESTION_MARK] = value_proof
+                if prerequisites:
+                    file_action = action['tool'] in ('write_artifact', 'deliver')
+                    if prerequisites.get('ordered_updates') and (
+                            file_action or (saved_offer or scope_asked or value_asked) and prerequisites['ordered_multi']):
+                        marker = (goal_document_prerequisites.MULTI_ORDERED_RECEIPT if prerequisites['ordered_multi']
+                                  else goal_document_prerequisites.ORDERED_RECEIPT)
+                        observation[marker] = prerequisites['ordered_updates']
+                    if file_action and prerequisites.get('choice_replies'):
+                        observation[goal_document_prerequisites.CHOICE_REPLIES] = prerequisites['choice_replies']
+                    if (file_action or saved_offer or scope_asked or value_asked) and prerequisites.get('scope_replies'):
+                        observation[goal_prerequisite_scope.RESOLUTION_MARK] = prerequisites['scope_replies']
+                    if (file_action or action['tool'] == 'ask') and prerequisites.get('scope_automatic'):
+                        observation[goal_prerequisite_scope.AUTO_MARK] = prerequisites['scope_automatic']
+                    if any(marker in observation for marker in (
+                            goal_prerequisite_scope.QUESTION_MARK, goal_prerequisite_scope.RESOLUTION_MARK,
+                            goal_prerequisite_scope.AUTO_MARK)):
+                        observation[goal_prerequisite_scope.TIMELINE_MARK] = True
+                if layout_receipt is not None:
+                    layout_marker = goal_prerequisite_layout.receipt_marker(manifest)
+                    observation[layout_marker] = layout_receipt
                 if action['tool'] == 'deliver' and (receipt := goal_artifact_revision.delivery_check(goal, stale_artifacts)):
                     observation[goal_artifact_revision.DELIVERY_MARK] = receipt
+                if action['tool'] == 'deliver' and manifest:
+                    observation[goal_artifact_manifest.RECEIPT] = goal_artifact_manifest.proof(manifest, observation['artifacts'])
+                if action['tool'] == 'deliver' and prerequisite_drafts:
+                    marker = (goal_prerequisite_drafts.REVISED_RECEIPT
+                              if any(goal_prerequisite_layout.MARKERS & goal['steps'][row['write_step']-1]['observation'].keys()
+                                     for row in prerequisite_drafts.values()) else goal_prerequisite_drafts.RECEIPT)
+                    observation[marker] = goal_prerequisite_drafts.proof(prerequisite_drafts)
+                if action['tool'] == 'deliver' and prerequisites and prerequisites.get('alternatives'):
+                    observation[goal_prerequisite_drafts.ALTERNATIVE_RECEIPT] = prerequisites['alternatives']
+                if action['tool'] == 'deliver' and stage_prerequisites:
+                    observation[goal_prerequisite_drafts.STAGE_RECEIPT] = stage_prerequisites['confirmed']
+                    if approval_layout and approval_layout['filename'] in action['args']['filenames']:
+                        observation[goal_prerequisite_drafts.LAYOUT_RECEIPT] = approval_layout
                 if file_recovery:
                     observation['previous_file_recovery'] = {'before_tool': attempted['tool']}
                 elif recovery:
                     observation['required_read_recovery'] = {'before_tool': attempted['tool']}
+                if stage_receipt:
+                    observation[goal_stage_field_sources.RECEIPT] = stage_receipt
+                if stage_question and action == stage_question[0]:
+                    observation[goal_stage_approval_question.MARK] = stage_question[1]
+                if verified_stage_action:
+                    observation[goal_stage_approval_question.DELIVERY_MARK] = verified_json[1]
+                if approval_json and action == approval_json[0]:
+                    observation[goal_prerequisite_json.MARK] = approval_json[1]
                 if file_checks:
                     observation['previous_file_citations'] = file_checks
                 if verified_rows is not None:
@@ -938,13 +1462,28 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                     observation['source_check_step'] = check
                 if plan_check is not None:
                     observation['plan_check_step'] = plan_check
+                if action['tool'] == 'finish' and json_bindings:
+                    observation[goal_report_format.MARK] = {'keys': report_keys, 'fields': json_bindings}
+                if retry and retry.get('interrupted'):
+                    observation['delivery_recovered'] = True
+                elif retry:
+                    observation['delivery_retry_of'] = retry['sequence']
             except (ValueError, TypeError, KeyError) as exc:
                 action = {'tool': 'invalid', 'args': {}, 'note': '工具要求未通過驗證'}
                 observation = {'error': str(exc)[:500],
                                'error_phase': 'execution' if attempted is not None else 'validation'}
+                if attempted is None and prose and (failure := prose.repair_failure(proposal)) and failure[1] == str(exc):
+                    observation[prose_revision.MARK] = prose.mark(proposal)
                 if attempted is not None:
                     action['note'] = '工具嘗試未成功；原動作保留供核對'
                     observation['failed_action'] = attempted
+                    if attempted['tool'] == 'deliver' and isinstance(exc, artifacts.ArtifactConflict):
+                        observation['artifact_conflicts'] = exc.names
+                        if exc.digests is not None:
+                            observation['delivery_intent'] = exc.digests
+                        if verified_rows is not None:
+                            observation['delivery_candidate'] = {**attempted, 'args': {
+                                'filenames': attempted['args']['filenames'], 'calculation_report': verified_rows['rows']}}
                     if attempted['tool']=='calculate_expression' and isinstance(exc,expression_math.CalculationFailure):
                         observation['calculation_failure'] = exc.details()
             observation['companion_profile'] = profile
@@ -952,19 +1491,30 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 observation['engine_selection'] = engine_selection
             observation['goal_conditions_sha256'] = conditions_hash
             status = 'needs_input' if action['tool'] == 'ask' else 'report_ready' if action['tool'] in ('finish', 'deliver') else 'running'
+            notice = ''
             if cancel.is_set():
                 reason = 'cancelled'
                 status = 'paused'  # Preserve an already executed file action, but do not continue.
+                notice = '已停止；此次已執行的動作及文件紀錄保留。'
+            elif observation.get('artifact_conflicts'):
+                reason = 'artifact_conflict'
+                status = 'paused'
+                notice = '交付遇到同名檔，請查看衝突檔案後接續。'
+            elif retry and action['tool'] == 'invalid':
+                reason = 'artifact_conflict'
+                status = 'paused'
+                notice = observation['error']
             with store.connect() as db:
                 db.execute('INSERT INTO autonomous_steps(goal_id,sequence,action_json,observation_json) VALUES(?,?,?,?)',
                     (gid, len(goal['steps']) + 1, json.dumps(action, ensure_ascii=False), json.dumps(observation, ensure_ascii=False)))
+                db.execute('DELETE FROM autonomous_delivery_attempts WHERE goal_id=?', (gid,))
                 db.execute('UPDATE autonomous_goals SET status=?,question=?,result=?,notice=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',
                            (status, observation.get('question', '') if status == 'needs_input' else '',
-                            observation.get('report', '') if status == 'report_ready' else '',
-                            '已停止；此次已執行的動作及文件紀錄保留。' if status == 'paused' else '', gid))
+                            observation.get('report', '') if status == 'report_ready' else '', notice, gid))
             progress({'step': len(goal['steps']) + 1, 'tool': action['tool'], 'note': action['note']})
             if status != 'running':
-                reason = 'cancelled' if status == 'paused' else status
+                if status != 'paused':
+                    reason = status
                 break
             failed = (action['tool'] == 'invalid' or observation.get('error') or
                       observation.get('status') in ('failed', 'cancelled') or

@@ -12,6 +12,7 @@ from scripts.daily_expenses import DailyAssistant
 
 
 def run_daily_window(store, engine, *, default_chat=False):
+    from assistant import reference_lookup
     from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
     from assistant.gui import App, tk
     from assistant.chat_calculation import describe
@@ -66,7 +67,13 @@ def run_daily_window(store, engine, *, default_chat=False):
                 messagebox.showerror('會議紀錄', '這筆會議回答已無法核對。', parent=self.root)
                 return
             meeting_schema = None
-            if context and daily_explicit_json.FIELD in context:
+            if context and reference_lookup.FIELD in context:
+                title = '本次指代查詢'
+                try:
+                    lines = reference_lookup.describe(reference_lookup.read(self.store, answer_id)).splitlines()
+                except (TypeError, KeyError, ValueError, sqlite3.Error):
+                    lines = ['無法核對這次指代查詢的來源。']
+            elif context and daily_explicit_json.FIELD in context:
                 title = '本機 JSON 欄位核對'
                 try:
                     receipt = daily_explicit_json.read(self.store, answer_id)
@@ -247,7 +254,7 @@ def main():
         if stream is not None and hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument('--engine', choices=('local', 'codex'))
+    parser.add_argument('--engine', choices=('local', 'codex', 'qwen27'))
     parser.add_argument('--qualified-segment', action='store_true')
     choices = parser.add_mutually_exclusive_group()
     choices.add_argument('--qualified-base-assay')
@@ -262,6 +269,8 @@ def main():
     mode.add_argument('--retry-answer', action='store_true')
     args, other = parser.parse_known_args()
 
+    if args.engine == 'qwen27' and (args.local_experiment or args.local_batch or args.local_active or other):
+        parser.error('27B 與原 4B 模型選項需分開選用。')
     use_codex = False
     if args.qualified_base_assay is not None:
         if args.engine or args.qualified_segment or other:
@@ -272,12 +281,14 @@ def main():
         if other:
             from scripts.learning.segment_chat import main as segment_main
             return segment_main()
-    elif args.engine != 'local' or other:
-        if (other or args.file or args.local_experiment is not None
-                or args.local_batch is not None or args.local_active):
-            from assistant.__main__ import main as ordinary_main
-            return ordinary_main()
-        use_codex = True
+    elif other or (args.engine == 'codex' and (args.file or args.local_experiment is not None
+                                               or args.local_batch is not None or args.local_active)):
+        from assistant.__main__ import main as ordinary_main
+        return ordinary_main()
+    else:
+        use_codex = args.engine == 'codex'
+        if args.engine is None and args.local_experiment is None and args.local_batch is None:
+            args.local_active = True
     if args.retry_answer and (not args.session or args.file):
         parser.error('--retry-answer 需要 --session，且不能再附加文件。')
     if args.file and not args.ask:
@@ -294,6 +305,9 @@ def main():
             elif args.qualified_segment:
                 from scripts.learning.segment_chat import SegmentEngine
                 raw = SegmentEngine(args.data_dir)
+            elif args.engine == 'qwen27':
+                from assistant.qwen27_engine import Qwen27Engine
+                raw = Qwen27Engine(args.data_dir)
             else:
                 raw = LocalEngine(args.data_dir, experiment=args.local_experiment, batch=args.local_batch,
                                   active=args.local_active, recover_chat_budget=True)

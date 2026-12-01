@@ -380,7 +380,7 @@ class GoalPartialRecheckTests(unittest.TestCase):
 
     def test_cli_is_an_explicit_fingerprinted_entry_point(self):
         previous = self.save('本批台面正式改為青石台。')
-        args = ['assistant', '--data-dir', str(self.root), '--session', self.sid, '--recheck-goal-partial', self.gid]
+        args = ['assistant', '--engine', 'codex', '--data-dir', str(self.root), '--session', self.sid, '--recheck-goal-partial', self.gid]
         engine = ScriptedEngine(self.result())
         with patch('assistant.__main__.CodexEngine', return_value=engine) as factory:
             with patch('sys.argv', args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

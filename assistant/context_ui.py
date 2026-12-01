@@ -3,9 +3,9 @@ import json
 import sqlite3
 from tkinter import messagebox, ttk
 from .document_ranges import range_status_text
-from .companion_profile import describe as describe_profile
+from .companion_profile import describe as describe_profile, tone_summary
 from .context import CURRENT_MESSAGE_ONLY
-from . import named_topics
+from . import conversation_reference, named_topics, pending_choices
 
 
 class BriefWindow:
@@ -77,6 +77,17 @@ def show_context(parent, store, message_id):
     calculated = context.get('response_mode') == 'local_calculation'
     transcribed = context.get('response_mode') == 'local_transcription'
     evidence = context.get('response_mode') == 'local_evidence'
+    from . import profile_tone_read
+    tone_read = context.get('response_mode') == profile_tone_read.MODE
+    if tone_read:
+        try:
+            tone_receipt = profile_tone_read.read(store, message_id)
+            if tone_receipt is None:
+                raise ValueError('找不到已儲存語氣的讀取紀錄。')
+        except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+            window.destroy()
+            messagebox.showerror('語氣讀取紀錄無法核對', str(exc), parent=parent)
+            return
     from . import document_calculation
     document_math = context.get('response_mode') == document_calculation.MODE
     if document_math:
@@ -106,10 +117,10 @@ def show_context(parent, store, message_id):
             window.destroy()
             messagebox.showerror('本機轉錄紀錄無法核對',str(exc),parent=parent)
             return
-    window.title('本機文件計算紀錄' if document_math else '本機條件核對紀錄' if evidence else '本機逐字轉錄紀錄' if transcribed else '本機精確計算紀錄' if calculated else '本機記憶操作紀錄' if local else f"本次參考資料 · 回答 #{message_id}")
+    window.title('已儲存語氣' if tone_read else '本機文件計算紀錄' if document_math else '本機條件核對紀錄' if evidence else '本機逐字轉錄紀錄' if transcribed else '本機精確計算紀錄' if calculated else '本機記憶操作紀錄' if local else f"本次參考資料 · 回答 #{message_id}")
     window.geometry("820x640")
     window.minsize(600, 420)
-    notice = ('這是本機操作完成時的紀錄，沒有呼叫模型。後續編輯不會改寫這份歷史紀錄。' if local or calculated or transcribed or evidence or document_math else
+    notice = ('這是本機操作完成時的紀錄，沒有呼叫模型。後續編輯不會改寫這份歷史紀錄。' if local or calculated or transcribed or evidence or document_math or tone_read else
               "顯示此回答送出時的參考資料，不代表模型實際採用了每一筆。之後編輯記憶不會改寫此快照。")
     if context.get('context_scope') == CURRENT_MESSAGE_ONLY:
         notice = '本次只提供這則訊息和隨本輪送出的圖片。'
@@ -127,12 +138,17 @@ def show_context(parent, store, message_id):
     ]
     if named_topics.valid_reference(context['current_request'], context.get('named_topic')):
         sections.append(('具名話題', named_topics.describe(context['named_topic'])))
+    if choice_sources := pending_choices.describe(context):
+        sections.append(('交件來源', choice_sources))
+    elif pair_sources := conversation_reference.describe_pair(context):
+        sections.append(('交件來源', pair_sources))
     documents = context.get("documents", {})
     if context.get('image_inputs'):
         sections.append(('本次圖片', '以下是本次實際附件的順序與本機副本指紋；不是辨識正確性的保證。\n\n' +
                          json.dumps(context['image_inputs'], ensure_ascii=False, indent=2)))
     if not local:
-        sections.append(('夥伴設定', describe_profile(context.get('companion_profile'))))
+        profile = describe_profile(context.get('companion_profile'))
+        sections.append(('夥伴設定', '\n'.join(filter(None, (profile, tone_summary(context))))))
         if context.get('engine_selection'):
             sections.append(('推理引擎', '這是此回答選用的引擎與參數版本；成功回覆前已核對相同選用指紋。不是目前仍在執行的程序狀態，也不代表自動訓練或回答正確性。\n\n' +
                              json.dumps(context['engine_selection'], ensure_ascii=False, indent=2)))
@@ -166,6 +182,38 @@ def show_context(parent, store, message_id):
     sections.append(('工作結果', '以下是提問時已保存的工作狀態快照，並非聊天模型新執行的操作。\n\n' +
                      (json.dumps(context.get('task_runs'), ensure_ascii=False, indent=2) if context.get('task_runs') else '本次未提供工作紀錄。')))
     work = context.get('autonomous_goals', {})
+    if table := work.get('issued_table'):
+        from .issued_table import describe as describe_table
+        sections.append(('已交付表格', describe_table(table)))
+    if issued := work.get('issued_transfer'):
+        from .delivery_followup import describe as describe_transfer
+        sections.append(('已交付單據', describe_transfer(issued)))
+    if compared := work.get('delivery_comparison'):
+        from .delivery_comparison import describe
+        title = work.get('reference', {}).get('name', '')
+        sections.append(('交付版本比較', (title + '\n' if title else '') + describe(compared)))
+    if file := work.get('delivery_field'):
+        summary = {'not_delivered': '尚無完成的檔案交付。', 'not_in_delivery': '指定檔名不在最後交付中。',
+                   'select_file': '請指定一份交付檔。', 'field_unverified': '無法確認指定欄位。',
+                   'select_row': '請依 CSV 第一欄指定資料列。'}
+        lines = [work['reference']['name']]
+        if file['status'] == 'verified':
+            if 'row' in file:
+                lines.append('資料列：' + file['row'])
+            lines.append(f"{file['field']} = {json.dumps(file['value'], ensure_ascii=False)}")
+        else:
+            lines.append(summary.get(file['status'], '交付紀錄無法核對。'))
+        if 'name' in file:
+            disk = {'matches': '與交付版本相同', 'missing': '找不到檔案', 'changed': '內容已變動'}
+            lines.extend([file['name'], file['sha256'], '查詢時的本機檔案：' + disk.get(file['disk'], '無法查驗')])
+        lines.extend(file.get('names', []))
+        sections.append(('交付檔核對', '\n'.join(lines)))
+    if check := work.get('saved_reply_check'):
+        status = {'saved': '曾保存逐字相同的答覆。', 'no_exact_match': '正式答覆中查無相同原句。'}
+        details = [work['reference']['name'], status.get(check['status'], '紀錄不足，無法核對。')]
+        if check['status'] == 'saved':
+            details.extend([check['citation'], check['sha256']])
+        sections.append(('答覆保存紀錄', '\n'.join(details)))
     if fields := work.get('saved_work_fields'):
         sections.append(('工作欄位', '\n\n'.join(_work_field_text(field) for field in fields)))
     elif field := work.get('saved_field'):
@@ -180,6 +228,10 @@ def show_context(parent, store, message_id):
         sections = [('轉錄紀錄','當時請求：\n'+context['current_request']+'\n\n'+describe_transcription(transcription_receipt))]
     if evidence:
         sections = [('條件核對', '當時請求：\n' + context['current_request'] + '\n\n' + chat_evidence.describe(evidence_receipt))]
+    if tone_read:
+        revision = tone_receipt['plan']['revision']
+        source = f'讀取夥伴設定第 {revision} 版' if revision else '讀取時尚無儲存版本'
+        sections = [('已儲存語氣', tone_receipt['output'] + '\n\n' + source)]
     if document_math:
         details = document_calculation.describe(math_receipt)
         if math_receipt['schema'] == document_calculation.COMPARISON_RECEIPT:

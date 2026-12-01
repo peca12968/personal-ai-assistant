@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import unicodedata
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .retrieval import rank_memories, terms
 from .context import MAX_EARLIER_CORRECTIONS, is_explicit_correction, is_formal_field_decision
-from .documents import MAX_DOCUMENTS, MAX_SESSION_BYTES, read_document
+from .documents import MAX_DOCUMENTS, MAX_SESSION_BYTES, WEB_IMPORT_PREFIX, decode_document, read_document
+from .chat_history import assert_active
+from .document_ids import create_document_table
 
 
 def validate_memory(content, kind, expires_on):
@@ -49,6 +52,15 @@ class Store:
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                CREATE TABLE IF NOT EXISTS chat_history_state (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    state TEXT NOT NULL CHECK(state IN ('trash','purged')),
+                    changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                CREATE TABLE IF NOT EXISTS model_power (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    owner TEXT NOT NULL,
+                    mode TEXT NOT NULL CHECK(mode IN ('off','chat','training','stopping')),
+                    revision INTEGER NOT NULL CHECK(revision>=0));
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
                     role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
@@ -60,6 +72,9 @@ class Store:
                     token TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
                     revision INTEGER NOT NULL CHECK(revision>=1),
                     message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id), UNIQUE(session_id,revision));
+                CREATE TABLE IF NOT EXISTS learning_draft (
+                    id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL CHECK(revision>=1),
+                    payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS memories (
                     id INTEGER PRIMARY KEY, content TEXT NOT NULL,
                     kind TEXT NOT NULL CHECK(kind IN ('preference', 'fact', 'lesson')),
@@ -122,11 +137,6 @@ class Store:
                           (status<>'succeeded' AND answer_message_id IS NULL)));
                 CREATE UNIQUE INDEX IF NOT EXISTS one_running_answer_per_session
                     ON answer_runs(session_id) WHERE status='running';
-                CREATE TABLE IF NOT EXISTS documents (
-                    id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
-                    name TEXT NOT NULL, source_path TEXT NOT NULL, path_key TEXT NOT NULL,
-                    content TEXT NOT NULL, sha256 TEXT NOT NULL, encoding TEXT NOT NULL, size_bytes INTEGER NOT NULL,
-                    imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(session_id, path_key));
                 CREATE TABLE IF NOT EXISTS answer_checks (
                     message_id INTEGER PRIMARY KEY REFERENCES messages(id), payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS answer_deliveries (
@@ -200,6 +210,9 @@ class Store:
                     status TEXT NOT NULL CHECK(status IN ('prepared','verified','uncertain')),
                     error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     verified_at TEXT, UNIQUE(goal_id,file_key));
+                CREATE TABLE IF NOT EXISTS autonomous_delivery_attempts (
+                    goal_id TEXT PRIMARY KEY REFERENCES autonomous_delivery(goal_id),
+                    payload TEXT NOT NULL, sha256 TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS goal_reviews (
                     goal_id TEXT PRIMARY KEY REFERENCES autonomous_goals(id),
                     fingerprint TEXT NOT NULL, hidden_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -250,6 +263,7 @@ class Store:
                 db.execute("PRAGMA user_version = 2")
             db.execute('INSERT OR IGNORE INTO memory_sequence(id,last_id) VALUES(1,0)')
             db.execute('UPDATE memory_sequence SET last_id=MAX(last_id,(SELECT COALESCE(MAX(id),0) FROM memories)) WHERE id=1')
+            create_document_table(db)
             from .feedback_order import initialize
             initialize(db)
 
@@ -323,36 +337,40 @@ class Store:
 
     def sessions(self):
         with self.connect() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM sessions ORDER BY rowid DESC")]
+            return [dict(r) for r in db.execute("""SELECT s.* FROM sessions s
+                WHERE NOT EXISTS (SELECT 1 FROM chat_history_state h WHERE h.session_id=s.id)
+                ORDER BY s.rowid DESC""")]
 
     def add_message(self, sid, role, content):
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            assert_active(db, sid)
             cur = db.execute("INSERT INTO messages(session_id, role, content) VALUES (?, ?, ?)",
                              (sid, role, content))
             if role == "user":
                 db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新對話'", (content[:50], sid))
             return cur.lastrowid
 
-    def messages(self, sid, limit=30, exclude_local=False, exclude_message_id=None):
+    def messages(self, sid, limit=30, exclude_local=False, exclude_message_id=None, *, since=0):
         local_filter = ' AND id NOT IN (SELECT message_id FROM local_memory_messages)' if exclude_local else ''
         with self.connect() as db:
             return [dict(r) for r in db.execute(
-                "SELECT * FROM (SELECT * FROM messages WHERE session_id=? AND id<>?" + local_filter + " ORDER BY id DESC LIMIT ?) ORDER BY id",
-                (sid, exclude_message_id or -1, limit))]
+                "SELECT * FROM (SELECT * FROM messages WHERE session_id=? AND id>=? AND id<>?" + local_filter + " ORDER BY id DESC LIMIT ?) ORDER BY id",
+                (sid, since, exclude_message_id or -1, limit))]
 
-    def earlier_user_messages(self, sid, before_id, limit=200, exclude_local=False, exclude_message_id=None):
+    def earlier_user_messages(self, sid, before_id, limit=200, exclude_local=False, exclude_message_id=None, *, since=0):
         local_filter = ' AND id NOT IN (SELECT message_id FROM local_memory_messages)' if exclude_local else ''
         with self.connect() as db:
             rows = [dict(row) for row in db.execute("""SELECT * FROM (SELECT * FROM messages
-                WHERE session_id=? AND role='user' AND id<? AND id<>?""" + local_filter + " ORDER BY id DESC LIMIT ?) ORDER BY id",
-                (sid, before_id, exclude_message_id or -1, limit))]
-            first = db.execute("SELECT * FROM messages WHERE session_id=? AND role='user' AND id<? AND id<>?" + local_filter + " ORDER BY id LIMIT 1",
-                               (sid, before_id, exclude_message_id or -1)).fetchone()
+                WHERE session_id=? AND role='user' AND id>=? AND id<? AND id<>?""" + local_filter + " ORDER BY id DESC LIMIT ?) ORDER BY id",
+                (sid, since, before_id, exclude_message_id or -1, limit))]
+            first = db.execute("SELECT * FROM messages WHERE session_id=? AND role='user' AND id>=? AND id<? AND id<>?" + local_filter + " ORDER BY id LIMIT 1",
+                               (sid, since, before_id, exclude_message_id or -1)).fetchone()
             if first and (not rows or rows[0]["id"] != first["id"]):
                 rows.insert(0, dict(first))
             return rows
 
-    def earlier_correction_messages(self, sid, before_id, exclude_message_id=None, *, provided=()):
+    def earlier_correction_messages(self, sid, before_id, exclude_message_id=None, *, provided=(), since=0):
         """Read the newest explicit user corrections beyond the recent window.
 
         Evaluate only bounded prefixes in SQLite; return at most seven original
@@ -370,12 +388,12 @@ class Store:
             from .sqlite_text import register_correction
             register_correction(db, is_explicit_correction)
             return [dict(row) for row in db.execute("""SELECT * FROM messages
-                WHERE session_id=? AND role='user' AND id<? AND id<>?
+                WHERE session_id=? AND role='user' AND id>=? AND id<? AND id<>?
                 AND id NOT IN (SELECT message_id FROM local_memory_messages)
                 """ + skip + """
                 AND explicit_correction_bytes(substr(CAST(content AS BLOB),1,644),length(CAST(content AS BLOB)))
                 ORDER BY id DESC LIMIT ?""",
-                (sid, before_id, exclude_message_id or -1, *taken, MAX_EARLIER_CORRECTIONS + 1))]
+                (sid, since, before_id, exclude_message_id or -1, *taken, MAX_EARLIER_CORRECTIONS + 1))]
 
     def session_brief(self, sid):
         with self.connect() as db:
@@ -395,6 +413,8 @@ class Store:
 
     def add_answer(self, sid, answer, context, checks=None):
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            assert_active(db, sid)
             mid = db.execute("INSERT INTO messages(session_id, role, content) VALUES (?, 'assistant', ?)",
                              (sid, answer)).lastrowid
             db.execute("INSERT INTO answer_contexts(message_id, payload) VALUES (?, ?)",
@@ -415,27 +435,50 @@ class Store:
             return json.loads(row["payload"]) if row else []
 
     def attach_document(self, sid, path, *, scope=None, expected_sha256=None, cancel=None):
-        def check_cancel():
-            if cancel is not None and cancel.is_set():raise ValueError('已停止文件匯入，這個檔案未保存。')
-        check_cancel()
+        if cancel is not None and cancel.is_set():
+            raise ValueError('已停止文件匯入，這個檔案未保存。')
         document = read_document(path, scope=scope, **({'cancel':cancel} if cancel is not None else {}))
-        check_cancel()
+        if cancel is not None and cancel.is_set():
+            raise ValueError('已停止文件匯入，這個檔案未保存。')
         if expected_sha256 is not None and document['sha256'] != expected_sha256:
             raise ValueError('文件已在搜尋後變更，請重新搜尋並確認預覽。')
+        return self._save_document(sid, document, cancel=cancel)
+
+    def import_document_bytes(self, sid, name, raw):
+        if (not isinstance(name, str) or not name.strip() or len(name) > 255
+                or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in name)):
+            raise ValueError('請使用有效的原始檔名。')
+        document = decode_document(name, raw)
+        key = WEB_IMPORT_PREFIX + hashlib.sha256((name + '\0' + document['sha256']).encode('utf-8')).hexdigest()
+        document_id = self._save_document(sid, {**document, 'source_path': key, 'path_key': key}, web_import=True)
+        return {'id': document_id, 'name': name, 'line_count': len(document['content'].splitlines())}
+
+    def _save_document(self, sid, document, *, cancel=None, web_import=False):
+        def check_cancel():
+            if cancel is not None and cancel.is_set():raise ValueError('已停止文件匯入，這個檔案未保存。')
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             check_cancel()
+            if web_import:
+                assert_active(db, sid)
+                if not db.execute('SELECT 1 FROM sessions WHERE id=?', (sid,)).fetchone():
+                    raise ValueError('找不到要匯入文件的對話。')
+            existing = db.execute('SELECT id FROM documents WHERE session_id=? AND path_key=?',
+                                  (sid, document['path_key'])).fetchone()
+            if web_import and existing is not None:
+                return existing['id']
             size = db.execute("SELECT COALESCE(SUM(size_bytes),0), COUNT(*) FROM documents WHERE session_id=? AND path_key<>?",
                               (sid, document["path_key"])).fetchone()
             if size[1] >= MAX_DOCUMENTS or size[0] + document["size_bytes"] > MAX_SESSION_BYTES:
                 raise ValueError("每段對話最多 8 個文件、合計 8 MiB；請先移除不需要的參考文件。")
-            db.execute("""INSERT INTO documents(session_id, name, source_path, path_key, content, sha256, encoding, size_bytes)
-                VALUES (:session_id, :name, :source_path, :path_key, :content, :sha256, :encoding, :size_bytes)
+            saved = db.execute("""INSERT INTO documents(id, session_id, name, source_path, path_key, content, sha256, encoding, size_bytes)
+                VALUES (:id, :session_id, :name, :source_path, :path_key, :content, :sha256, :encoding, :size_bytes)
                 ON CONFLICT(session_id, path_key) DO UPDATE SET name=excluded.name, source_path=excluded.source_path,
                 content=excluded.content, sha256=excluded.sha256, encoding=excluded.encoding,
-                size_bytes=excluded.size_bytes, imported_at=CURRENT_TIMESTAMP""", {"session_id": sid, **document})
+                size_bytes=excluded.size_bytes, imported_at=CURRENT_TIMESTAMP RETURNING id""",
+                {**document, 'session_id': sid, 'id': existing['id'] if existing is not None else None}).fetchone()
             check_cancel()
-            return db.execute("SELECT id FROM documents WHERE session_id=? AND path_key=?", (sid, document["path_key"])).fetchone()[0]
+            return saved['id']
 
     def documents(self, sid, include_content=False, *, document_ids=None):
         columns = "*" if include_content else "id, name, source_path, sha256, encoding, size_bytes, imported_at"
@@ -528,11 +571,13 @@ class Store:
                     'groups': [group for i, group in enumerate(aliases['groups']) if '@user_alias:' + str(i) in shared]}
         return selected
 
-    def rate(self, message_id, rating, correction=""):
+    def rate(self, message_id, rating, correction="", *, db=None):
         if rating not in (-1, 1):
             raise ValueError("評分只能是 -1 或 1。")
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
+        owns_transaction = db is None
+        with (self.connect() if owns_transaction else nullcontext(db)) as db:
+            if owns_transaction:
+                db.execute('BEGIN IMMEDIATE')
             row = db.execute("SELECT role FROM messages WHERE id=?", (message_id,)).fetchone()
             if row is None or row["role"] != "assistant":
                 raise ValueError("只能評價助理回答。")

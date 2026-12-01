@@ -5,6 +5,7 @@ creates a missing file, including after backup restoration. Receipts describe
 verification at a point in time, not permanent filesystem state.
 """
 import hashlib
+import math
 import os
 import re
 import stat
@@ -94,42 +95,209 @@ def _record(store, gid, name):
     return dict(row)
 
 
+class ContentMismatch(ValueError):
+    pass
+
+
+class ArtifactConflict(ValueError):
+    def __init__(self, names):
+        self.names = validate_names(list(names))
+        self.digests = None
+        labels = '、'.join(f'「{name}」' for name in self.names)
+        super().__init__(f'{labels}已有內容不同的同名文件，未覆寫。請將既有檔案移至別處或改名，再接續交付。')
+
+
 def _verify_file(path, expected):
     _ordinary(path, directory=False)
     with path.open('rb') as stream:
         actual = stream.read(MAX_BYTES + 1)
     if actual != expected:
-        raise ValueError('同名文件內容不同，未覆寫；請保留原檔並使用新檔名。')
+        raise ContentMismatch()
+
+
+def _publish_file(store, gid, target, expected):
+    pending = target.with_name(f'.artifact-{uuid.uuid4().hex}.pending')
+    created = False
+    try:
+        with pending.open('xb') as stream:
+            created = True
+            if stream.write(expected) != len(expected):
+                raise OSError('Incomplete artifact write')
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            _verify_file(pending, expected)
+        except ContentMismatch:
+            raise OSError('Staged artifact read-back mismatch') from None
+        directory(store, gid)
+        try:
+            # Windows rename fails on an existing destination, including on exFAT.
+            if os.name == 'nt':
+                os.rename(pending, target)
+            else:
+                os.link(pending, target)
+        except FileExistsError:
+            # The caller will verify the winning file against the saved content.
+            pass
+    finally:
+        if created:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def delivery_record(name, content, row_label):
+    """Return a single record; CSV row identity is the first column."""
+    if name.lower().endswith('.csv'):
+        header, rows = parse_csv(content.removeprefix('\ufeff'))
+        if row_label is not None:
+            rows = [row for row in rows if row[0] == row_label]
+        elif len(rows) > 1:
+            return {'status': 'select_row', 'row_key': header[0]}, None
+        if len(rows) != 1:
+            return {'status': 'row_ambiguous' if rows else 'row_missing', 'row_key': header[0]}, None
+        return {'status': 'record', 'row_key': header[0]}, dict(zip(header, rows[0], strict=True))
+    if name.lower().endswith('.json') and row_label is None:
+        fields = strict_json(content)
+        if isinstance(fields, dict):
+            return {'status': 'record'}, fields
+    return {'status': 'field_unverified'}, None
+
+
+def bounded_scalar(value):
+    return (not isinstance(value, (dict, list)) and (not isinstance(value, float) or math.isfinite(value))
+            and len(str(value)) <= 240 and (not isinstance(value, str) or not value or value.isprintable()))
+
+
+def _project_field(name, content, keys, row_label):
+    detail, fields = delivery_record(name, content, row_label)
+    unknown = {'status': 'field_unverified'}
+    if fields is None:
+        return detail if detail['status'] == 'select_row' else unknown
+    found = [key for key in keys if key in fields]
+    if len(found) != 1:
+        return unknown
+    key, = found
+    value = fields[key]
+    if not bounded_scalar(value):
+        return unknown
+    result = {'status': 'verified', 'field': key, 'value': value}
+    if row_label is not None:
+        result['row'] = row_label
+    return result
+
+
+def saved_delivery(db, sid, gid, requested_file, *, match_stem=False):
+    """Verify the delivered database bytes against the final action and receipt."""
+    step = db.execute('''SELECT g.status,g.result,s.action_json,s.observation_json FROM autonomous_goals g
+        LEFT JOIN autonomous_steps s ON s.goal_id=g.id WHERE g.session_id=? AND g.id=?
+        ORDER BY s.sequence DESC LIMIT 1''', (sid, gid)).fetchone()
+    if step is None or step[0] != 'report_ready':
+        return {'status': 'not_delivered'}, None
+    _, report, raw_action, raw_observation = step
+    try:
+        action, obs = strict_json(raw_action), strict_json(raw_observation)
+        if action['tool'] == 'finish':
+            return {'status': 'not_delivered'}, None
+        names = validate_names(action['args']['filenames'])
+        receipts = obs['artifacts']
+        if (action['tool'] != 'deliver' or obs['report'] != report
+                or action['args']['report'] != report or [r['name'].casefold() for r in receipts]
+                != [name.casefold() for name in names]):
+            return {'status': 'unverified'}, None
+        if requested_file is None and len(names) > 1:
+            return {'status': 'select_file', 'names': names}, None
+        if match_stem:
+            matches = [n for n in names if Path(n).stem.casefold() == requested_file.casefold()]
+            if not matches:
+                return {'status': 'not_in_delivery'}, None
+            if len(matches) > 1:
+                return {'status': 'select_file', 'names': matches}, None
+            requested_file = matches[0]
+        name = requested_file or names[0]
+        receipt = next((r for r in receipts if r['name'].casefold() == name.casefold()), None)
+        if receipt is None:
+            return {'status': 'not_in_delivery'}, None
+        row = db.execute('SELECT name,content,size_bytes,sha256 FROM autonomous_artifacts WHERE goal_id=? AND file_key=?',
+                         (gid, name.casefold())).fetchone()
+        if row is None or row[0] != receipt['name']:
+            return {'status': 'unverified'}, None
+        saved_name, content, size, sha = row
+        data = payload(saved_name, content)
+        if not (len(data) == size == receipt['size_bytes']
+                and hashlib.sha256(data).hexdigest() == sha == receipt['sha256']):
+            return {'status': 'unverified'}, None
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
+        return {'status': 'unverified'}, None
+    return {'name': saved_name, 'sha256': sha}, content
+
+
+def read_delivery(store, db, sid, gid, requested_file, *, match_stem=False):
+    """Return receipt metadata and the verified historical text, without rebuilding."""
+    receipt, content = saved_delivery(db, sid, gid, requested_file, match_stem=match_stem)
+    if content is None:
+        return receipt, None
+    try:
+        _verify_file(directory(store, gid) / receipt['name'], content.encode('utf-8'))
+        disk = 'matches'
+    except FileNotFoundError:
+        disk = 'missing'
+    except ContentMismatch:
+        disk = 'changed'
+    except (OSError, ValueError):
+        disk = 'unverified'
+    return {**receipt, 'disk': disk}, content
+
+
+def delivered_field(store, db, sid, gid, requested_file, keys, row_label):
+    receipt, content = read_delivery(store, db, sid, gid, requested_file)
+    if content is None:
+        return receipt
+    return {**receipt, **_project_field(receipt['name'], content, keys, row_label)}
+
+
+def _saved_bytes(row):
+    expected = payload(row['name'], row['content'])
+    if hashlib.sha256(expected).hexdigest() != row['sha256'] or len(expected) != row['size_bytes']:
+        raise ValueError('已保存文件的內容與指紋不一致，未建立文件。')
+    return expected
+
+
+def _mark_uncertain(store, row, error):
+    if isinstance(error, ContentMismatch):
+        issue = ArtifactConflict([row['name']])
+    elif isinstance(error, ValueError):
+        issue = error
+    else:
+        issue = ValueError(f'「{row["name"]}」讀寫未完成。已保存內容可供核對或重建。')
+    with store.connect() as db:
+        db.execute("UPDATE autonomous_artifacts SET status='uncertain',error=? WHERE id=?", (str(issue), row['id']))
+    return issue
+
+
+def _ensure_file(store, gid, name, expected):
+    target = directory(store, gid, create=True) / name
+    try:
+        _verify_file(target, expected)
+    except FileNotFoundError:
+        _publish_file(store, gid, target, expected)
+        directory(store, gid)
+        _verify_file(target, expected)
 
 
 def materialize(store, gid, name):
-    """Caller holds the goal lease. No deletion or replacement on any path."""
+    """Caller holds the goal lease. Published files are never deleted or replaced."""
     row = _record(store, gid, name)
-    expected = payload(row['name'], row['content'])
-    digest = hashlib.sha256(expected).hexdigest()
-    if digest != row['sha256'] or len(expected) != row['size_bytes']:
-        raise ValueError('已保存文件的內容與指紋不一致，未建立文件。')
+    expected = _saved_bytes(row)
     try:
-        folder = directory(store, gid, create=True)
-        target = folder / row['name']
-        try:
-            with target.open('xb') as stream:
-                stream.write(expected)
-                stream.flush()
-                os.fsync(stream.fileno())
-        except FileExistsError:
-            pass
-        directory(store, gid)
-        _verify_file(target, expected)
+        _ensure_file(store, gid, row['name'], expected)
     except (OSError, ValueError) as exc:
-        message = str(exc) if isinstance(exc, ValueError) else '本機文件讀寫未完成；已保存內容保留，可核對或重建。'
-        with store.connect() as db:
-            db.execute("UPDATE autonomous_artifacts SET status='uncertain',error=? WHERE id=?", (message, row['id']))
-        raise ValueError(message) from None
+        raise _mark_uncertain(store, row, exc) from None
     with store.connect() as db:
         db.execute("UPDATE autonomous_artifacts SET status='verified',error='',verified_at=CURRENT_TIMESTAMP WHERE id=?", (row['id'],))
         verified_at = db.execute('SELECT verified_at FROM autonomous_artifacts WHERE id=?', (row['id'],)).fetchone()[0]
-    return {'name': row['name'], 'sha256': digest, 'size_bytes': len(expected), 'verified_at': verified_at,
+    return {'name': row['name'], 'sha256': row['sha256'], 'size_bytes': len(expected), 'verified_at': verified_at,
             'verification': 'UTF-8 bytes read back and matched saved content'}
 
 
@@ -162,17 +330,49 @@ def validate_names(names):
     return names
 
 
-def deliver(store, gid, names, *, expected=None):
+def deliver(store, gid, names, *, expected=None, expected_digests=None, before_publish=None):
     names = validate_names(names)
     with store.connect() as db:
         if not enabled(db, gid):
             raise ValueError('此目標目前採用文字交付，請在視窗交付文字。')
-    # Check the whole selection before any reconstruction writes.
+    selected = []
     for name in names:
         row = _record(store, gid, name)
         if expected is not None and row['content'] != expected.get(name.casefold()):
             raise ValueError('檔案登記的內容與目前已核對的成果不一致。')
-    return [materialize(store, gid, name) for name in names]
+        selected.append((row, _saved_bytes(row)))
+    digests = {row['file_key']: row['sha256'] for row, _ in selected}
+    if expected_digests is not None and digests != expected_digests:
+        raise ValueError('已保存的交付檔案已變更，請重新核對。')
+    if before_publish is not None:
+        before_publish(digests)
+    # Find visible conflicts before reconstructing any missing files. Materialization
+    # will still recheck files and handle changes by other processes after this scan.
+    try:
+        folder = directory(store, gid)
+    except FileNotFoundError:
+        folder = None
+    except OSError:
+        raise ValueError('無法讀取此目標的成果資料夾。已保存內容可供核對或重建。') from None
+    conflicts = []
+    if folder is not None:
+        for row, data in selected:
+            try:
+                _verify_file(folder / row['name'], data)
+            except FileNotFoundError:
+                continue
+            except ContentMismatch as exc:
+                _mark_uncertain(store, row, exc)
+                conflicts.append(row['name'])
+            except (OSError, ValueError) as exc:
+                raise _mark_uncertain(store, row, exc) from None
+    try:
+        if conflicts:
+            raise ArtifactConflict(conflicts)
+        return [materialize(store, gid, name) for name in names]
+    except ArtifactConflict as exc:
+        exc.digests = digests
+        raise
 
 
 def rebuild(store, sid, gid, cancel=None):

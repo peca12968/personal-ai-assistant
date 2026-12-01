@@ -186,6 +186,278 @@ class DocumentCalculationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '試算來源已變更'):
             app.retry(self.sid)
 
+    def test_revised_scenario_keeps_its_original_values_and_changes_only_its_assumption(self):
+        first = self.attach('器材費：3 元', 'equipment.txt')
+        second = self.attach('物流費：4 元', 'shipping.txt')
+        app = DailyAssistant(self.store, NoModel())
+        formula = '文件問答：計算 [D1:L1] 的器材費 加上 [D2:L1] 的物流費，單位為元。'
+        opening = formula + '假設 [D2:L1] 的物流費改為 5 元，只做試算。'
+        earlier = app.ask(self.sid, opening)
+        original = self.receipt(earlier)
+        self.assertEqual(original['result']['exact'], '7')
+        self.assertEqual(original['scenario']['result']['exact'], '8')
+
+        self.assertEqual(self.attach('器材費：55 元', 'equipment.txt'), first)
+        self.store.detach_document(self.sid, second)
+        detail = f'接續文件試算 #{earlier["id"]}'
+        revision = detail + '，把「物流費」改為 9 元，只做試算。'
+        with self.assertRaisesRegex(ValueError, '假設欄位是「物流費」'):
+            app.ask(self.sid, detail + '，把「器材費」改為 6 元。')
+        with self.assertRaisesRegex(ValueError, '找不到本對話'):
+            app.ask(self.store.new_session(), revision)
+
+        plan = document_calculation.capture_scenario_revision(self.store, self.sid, revision)
+        calculate = document_calculation.exact_math.calculate
+        with patch.object(document_calculation.exact_math, 'calculate', wraps=calculate) as arithmetic:
+            _, trial = document_calculation.evaluate(plan)
+            arithmetic.assert_called_once_with({'operation': 'sum', 'values': ['3', '9']})
+        self.assertEqual(trial['observations'], original['observations'])
+        self.assertEqual(trial['result'], original['result'])
+
+        revised = app.ask(self.sid, revision)
+        revised_receipt = self.receipt(revised)
+        self.assertEqual(revised_receipt['plan']['documents'], original['plan']['documents'])
+        self.assertEqual(revised_receipt['scenario']['result']['exact'], '12')
+        self.assertEqual(document_calculation.read(self.store, earlier['id']), original)
+        newest = app.ask(self.sid, f'接續文件試算 #{revised["id"]}，試算值改成 11 元。')
+        self.assertEqual(self.receipt(newest)['scenario']['result']['exact'], '14')
+        comparison = app.ask(self.sid, f'比較文件試算回答 #{earlier["id"]} 和 #{newest["id"]}。')
+        self.assertEqual(self.receipt(comparison)['scenario_delta']['exact'], '6')
+        search = self.receipt(app.ask(self.sid, '查文件試算紀錄，假設物流費為 11 元。'))
+        self.assertEqual([row['answer_id'] for row in search['plan']['matches']], [newest['id']])
+        selected = self.receipt(app.ask(self.sid, '第一筆。'))
+        self.assertEqual(selected['action_receipt']['scenario']['result']['exact'], '14')
+
+        archive = create_backup(self.store.path)['path']
+        restore_backup(archive, self.root / 'revision-restored')
+        restored = Store(self.root / 'revision-restored' / 'assistant.sqlite3')
+        for result in (earlier, revised, newest, comparison):
+            self.assertEqual(document_calculation.read(restored, result['id']),
+                             document_calculation.read(self.store, result['id']))
+
+    def test_mixed_trial_binds_original_versions_and_blocks_unresolved_values(self):
+        first = self.attach('場務費：12.125 元', 'original.txt')
+        second = self.attach('搬運費：3.375 元', 'delivery.txt')
+        app = DailyAssistant(self.store, NoModel())
+        trial = ('文件問答：計算 [D1:L1] 的場務費 加上 [D2:L1] 的搬運費，單位為元。'
+                 '假設 [D2:L1] 的搬運費改為 5 元，只做試算。')
+        parent = app.ask(self.sid, trial)
+        previous = self.receipt(parent)
+        self.assertEqual(self.attach('場務費：90 元', 'original.txt'), first)
+        self.store.detach_document(self.sid, second)
+        head = f'沿用文件試算 #{parent["id"]}，核對正式更正與一次試算。\n'
+        official = '正式把「場務費」改為 13.875 元。'
+        hypothetical = '若「搬運費」改為 2.625 元，只做一次試算。'
+        for note, error in (
+            (official+'正式把「場務費」改為 14.125 元。'+hypothetical, '正式更正有多筆'),
+            ('提案把「場務費」改為 13.875 元，尚未核准。'+hypothetical, '確認正式更正'),
+            (official+'若「搬運費」改為 2.625 元或 4.625 元，只做一次試算。', '確認一次試算'),
+            (official+'若「搬運費」改為 2.625 公斤。', '單位無法換算'),
+        ):
+            with self.subTest(note=note), self.assertRaisesRegex(ValueError, error):
+                app.ask(self.sid, head + note)
+        self.assertEqual(self.store.messages(self.sid)[-1]['id'], parent['id'])
+        self.assertRaisesRegex(ValueError, '找不到本對話', app.ask, self.store.new_session(), head + official + hypothetical)
+        result = app.ask(self.sid, head + hypothetical + official)
+        receipt = self.receipt(result)
+        self.assertEqual(receipt['formal_result']['exact'], '69/4')
+        self.assertEqual(receipt['trial_result']['exact'], '33/2')
+        self.assertEqual(receipt['plan']['documents'], previous['plan']['documents'])
+        self.assertEqual([receipt['plan']['updates'][key]['clause'] for key in ('formal','trial')], [2, 1])
+        self.assertEqual(document_calculation.read(self.store, parent['id']), previous)
+        restore_backup(create_backup(self.store.path)['path'], self.root / 'mixed-restored')
+        restored = Store(self.root / 'mixed-restored' / 'assistant.sqlite3')
+        self.assertEqual(document_calculation.read(restored, result['id']), receipt)
+
+    def test_mixed_trial_can_use_the_same_field_in_distinct_scopes_and_exact_units(self):
+        self.attach('投料重量：1.5 公斤。', 'input.txt')
+        self.attach('保留重量：300 公克。', 'reserved.txt')
+        app = DailyAssistant(self.store, NoModel())
+        trial = ('文件問答：計算 [D1:L1] 的投料重量 減去 [D2:L1] 的保留重量，換算成 公克。'
+                 '假設 [D1:L1] 的投料重量改用 2.5 公斤，只做試算。')
+        parent = app.ask(self.sid, trial)
+        note = ('提案把「投料重量」改為 7 公斤，未採用。正式更正「投料重量」為 2 公斤。'
+                '假設「投料重量」改用 750 公克，只做一次試算。')
+        request = f'沿用文件試算 #{parent["id"]}，核對正式更正與一次試算。\n{note}'
+        receipt = self.receipt(app.ask(self.sid, request))
+        self.assertEqual((receipt['result']['exact'], receipt['formal_result']['exact'], receipt['trial_result']['exact']),
+                         ('1200', '1700', '450'))
+        self.assertEqual([receipt['plan']['updates'][key]['clause'] for key in ('formal', 'trial')], [2, 3])
+        for update in receipt['plan']['updates'].values():
+            self.assertTrue(note.startswith(update['quote'], update['offset']))
+
+    def test_saved_formal_result_supports_followup_trial_withdrawal_and_confirmation(self):
+        self.attach('場務費：12.125 元。', 'site.txt')
+        second = self.attach('搬運費：3.375 元。', 'transport.txt')
+        app = DailyAssistant(self.store, NoModel())
+        original = app.ask(self.sid, '文件問答：計算 [D1:L1] 的場務費 加上 [D2:L1] 的搬運費，單位為元。'
+                                    '假設 [D2:L1] 的搬運費改為 5 元，只做試算。')
+        formal = app.ask(self.sid, f'沿用文件試算 #{original["id"]}，核對正式更正與一次試算。\n'
+                                   '正式把「場務費」改為 13.875 元。若「搬運費」改為 2.625 元，只做一次試算。')
+        saved = self.receipt(formal)
+        self.attach('場務費：99 元。', 'site.txt')
+        self.store.detach_document(self.sid, second)
+        trial_note = '若「搬運費」改成 2.125 元，只做一次試算。'
+        trial = app.ask(self.sid, f'以正式結果 #{formal["id"]} 為準，{trial_note}')
+        trial_receipt = self.receipt(trial)
+        self.assertEqual(trial_receipt['formal_result']['exact'], '69/4')
+        self.assertEqual(trial_receipt['trial_result']['exact'], '16')
+        self.assertEqual(trial_receipt['plan']['documents'], saved['plan']['documents'])
+        self.assertEqual(trial_receipt['plan']['action']['quote'], trial_note)
+        pending = app.ask(self.sid, f'沿用正式結果 #{trial["id"]}，撤回「場務費」的正式值。')
+        pending_receipt = self.receipt(pending)
+        self.assertIsNone(pending_receipt['formal_result'])
+        self.assertIsNone(pending_receipt['trial_result'])
+        self.assertIn('搬運費」為 3.375 元', pending['content'])
+        self.assertIn('請確認「場務費」', pending['content'])
+        self.assertNotIn('12.125', pending['content'])
+        self.assertNotIn('13.875', pending['content'])
+        for mid in (formal['id'], pending['id']):
+            with self.assertRaisesRegex(ValueError, '場務費'):
+                app.ask(self.sid, f'沿用正式結果 #{mid}，{trial_note}')
+        with self.assertRaisesRegex(ValueError, '場務費'):
+            app.ask(self.sid, f'沿用正式結果 #{pending["id"]}，正式確認「搬運費」為 8 元。')
+        self.assertEqual(self.store.messages(self.sid)[-1]['id'], pending['id'])
+        restore_backup(create_backup(self.store.path)['path'], self.root / 'formal-restored')
+        restored = Store(self.root / 'formal-restored' / 'assistant.sqlite3')
+        for result in (original, formal, trial, pending):
+            self.assertEqual(document_calculation.read(restored, result['id']),
+                             document_calculation.read(self.store, result['id']))
+        confirmed = DailyAssistant(restored, NoModel()).ask(
+            self.sid, f'沿用正式結果 #{pending["id"]}，正式確認「場務費」為 14 元。')
+        result = document_calculation.read(restored, confirmed['id'])
+        self.assertEqual(result['formal_result']['exact'], '139/8')
+        self.assertEqual(result['plan']['documents'], saved['plan']['documents'])
+        self.assertEqual(document_calculation.read(restored, pending['id']), pending_receipt)
+
+    def test_same_name_formal_fields_keep_distinct_document_rows_after_withdrawal(self):
+        self.attach('存量：1.25 公斤。', 'main.txt')
+        self.attach('存量：500 公克。', 'reserved.txt')
+        app = DailyAssistant(self.store, NoModel())
+        original = app.ask(self.sid, '文件問答：計算 [D1:L1] 的存量 減去 [D2:L1] 的存量，換算成 公克。'
+                                    '假設 [D2:L1] 的存量改用 1 公斤，只做試算。')
+        original_receipt = self.receipt(original)
+        head = f'沿用文件試算 #{original["id"]}，核對正式更正與一次試算。\n'
+        hypothesis = '若 [D2:L1] 的「存量」改用 0.625 公斤，只做一次試算。'
+        with self.assertRaisesRegex(ValueError, r'\[D1:L1\].*\[D2:L1\]'):
+            app.ask(self.sid, head + '正式把「存量」改成 2 公斤。' + hypothesis)
+        formal = app.ask(self.sid, head + '正式把 [D1:L1] 的「存量」改成 2 公斤。' + hypothesis)
+        first = self.receipt(formal)
+        self.assertEqual(first['formal_result']['exact'], '1500')
+        self.assertEqual(first['trial_result']['exact'], '1375')
+        self.assertEqual(first['plan']['updates']['formal']['operand_index'], 0)
+        self.assertEqual(first['plan']['updates']['trial']['operand_index'], 1)
+
+        head = f'沿用正式結果 #{formal["id"]}，'
+        with self.assertRaisesRegex(ValueError, r'\[D1:L1\].*\[D2:L1\]'):
+            app.ask(self.sid, head + '撤回「存量」的正式值。')
+        with self.assertRaisesRegex(ValueError, '與保存算式中的欄位不符'):
+            app.ask(self.sid, head + '撤回 [D2:L2] 的「存量」的正式值。')
+        pending = app.ask(self.sid, head + '撤回 [D1:L1] 的「存量」的正式值。')
+        pending_receipt = self.receipt(pending)
+        self.assertEqual(pending_receipt['formal_values'], [None, '500'])
+        self.assertIn('請確認 [D1:L1] 的「存量」的正式值。', pending['content'])
+        self.assertIn('仍確認 [D2:L1] 的「存量」為 500 公克。', pending['content'])
+        with self.assertRaisesRegex(ValueError, r'待確認.*\[D1:L1\]'):
+            app.ask(self.sid, f'沿用正式結果 #{pending["id"]}，正式確認 [D2:L1] 的「存量」為 0.875 公斤。')
+
+        restore_backup(create_backup(self.store.path)['path'], self.root / 'by-source')
+        restored = Store(self.root / 'by-source' / 'assistant.sqlite3')
+        confirmed = DailyAssistant(restored, NoModel()).ask(
+            self.sid, f'沿用正式結果 #{pending["id"]}，正式確認「存量」為 0.875 公斤。')
+        confirmed_receipt = document_calculation.read(restored, confirmed['id'])
+        self.assertEqual(confirmed_receipt['formal_result']['exact'], '375')
+        self.assertEqual(confirmed_receipt['formal_values'], ['875', '500'])
+        self.assertEqual(document_calculation.read(restored, original['id']), original_receipt)
+        self.assertEqual(document_calculation.read(restored, pending['id']), pending_receipt)
+
+    def test_formal_same_name_fields_in_one_document_match_line_not_document(self):
+        self.attach('維護費：12 元。\n維護費：12 元。', 'costs.txt')
+        app = DailyAssistant(self.store, NoModel())
+        original = app.ask(self.sid, '文件問答：計算 [D1:L1] 的維護費 加上 [D1:L2] 的維護費，單位為元。'
+                                    '假設 [D1:L1] 的維護費改為 100 元，只做試算。')
+        formal = app.ask(self.sid, f'沿用文件試算 #{original["id"]}，核對正式更正與一次試算。\n'
+                                   '正式把 [D1:L2] 的「維護費」改成 20 元。假如 [D1:L1] 的「維護費」改成 5 元。')
+        self.attach('維護費：600 元。\n維護費：800 元。', 'costs.txt')
+        continued = app.ask(self.sid, f'以正式結果 #{formal["id"]} 為準，若 [D1:L2] 的「維護費」改為 3 元，只做一次試算。')
+        receipt = self.receipt(continued)
+        self.assertEqual(receipt['plan']['action']['operand_index'], 1)
+        self.assertEqual(receipt['plan']['values'], ['12', '20'])
+        self.assertEqual(receipt['formal_result']['exact'], '32')
+        self.assertEqual(receipt['trial_result']['exact'], '15')
+        self.assertEqual(receipt['plan']['documents'], self.receipt(original)['plan']['documents'])
+
+    def test_spoken_confirmation_completes_only_unique_pending_quantity(self):
+        self.attach('庫存：21.5 公斤。', 'upper.txt')
+        self.attach('庫存：3.5 公斤。', 'lower.txt')
+        app = DailyAssistant(self.store, NoModel())
+        original = app.ask(self.sid, '文件問答：計算 [D1:L1] 的庫存 減去 [D2:L1] 的庫存，單位為公斤。'
+                                    '假設 [D2:L1] 的庫存改為 4 公斤，只做試算。')
+        formal = app.ask(self.sid, f'沿用文件試算 #{original["id"]}，核對正式更正與一次試算。\n'
+                                   '正式把 [D1:L1] 的「庫存」改為 20 公斤。若 [D2:L1] 的「庫存」改為 6 公斤。')
+        pending = app.ask(self.sid, f'沿用正式結果 #{formal["id"]}，撤回 [D2:L1] 的「庫存」 的正式值。')
+        note = '這個量補 7.125 公斤，幫我把差額接著算完。'
+        before = self.receipt(pending)
+        for rejected in ('有人提議這個量補 7.125 公斤。', '這個量補 7.125 公斤或 9 公斤。',
+                         '這個量補 7.125 公尺，幫我把差額接著算完。'):
+            with self.subTest(rejected=rejected), self.assertRaises(ValueError):
+                app.ask(self.sid, f'沿用正式結果 #{pending["id"]}，{rejected}')
+        self.assertEqual(self.store.messages(self.sid)[-1]['id'], pending['id'])
+        answer = app.ask(self.sid, f'以正式結果 #{pending["id"]} 為準，{note}')
+        receipt = self.receipt(answer)
+        self.assertEqual(receipt['plan']['action']['quote'], note)
+        self.assertEqual(receipt['formal_result']['exact'], '103/8')
+        self.assertEqual(receipt['formal_values'], ['20', '7.125'])
+        self.assertEqual(document_calculation.read(self.store, pending['id']), before)
+
+        first = app.ask(self.sid, f'沿用正式結果 #{answer["id"]}，撤回 [D1:L1] 的「庫存」的正式值。')
+        second = app.ask(self.sid, f'沿用正式結果 #{first["id"]}，撤回 [D2:L1] 的「庫存」的正式值。')
+        with self.assertRaisesRegex(ValueError, r'\[D1:L1\].*\[D2:L1\]'):
+            app.ask(self.sid, f'以正式結果 #{second["id"]} 為準，{note}')
+        self.assertEqual(self.store.messages(self.sid)[-1]['id'], second['id'])
+        restored_path = self.root / 'spoken-confirmation'
+        restore_backup(create_backup(self.store.path)['path'], restored_path)
+        restored = Store(restored_path / 'assistant.sqlite3')
+        self.assertEqual(document_calculation.read(restored, answer['id']), receipt)
+
+    def test_spoken_quantity_uses_adjacent_pending_receipt_and_survives_restore(self):
+        self.attach('箱數：19 箱。', 'morning.txt')
+        self.attach('箱數：9 箱。', 'evening.txt')
+        app = DailyAssistant(self.store, NoModel())
+        original = app.ask(self.sid, '文件問答：計算 [D1:L1] 的箱數 加上 [D2:L1] 的箱數，單位為箱。'
+                                    '假設 [D2:L1] 的箱數改為 2 箱，只做試算。')
+        formal = app.ask(self.sid, f'沿用文件試算 #{original["id"]}，核對正式更正與一次試算。\n'
+                                   '正式把 [D1:L1] 的「箱數」改為 17 箱。若 [D2:L1] 的「箱數」改為 4 箱。')
+        pending = app.ask(self.sid, f'沿用正式結果 #{formal["id"]}，撤回 [D2:L1] 的「箱數」的正式值。')
+        question = '待補的那欄填上 11 箱，請把合計再算完。'
+        answer = app.ask(self.sid, question)
+        receipt = self.receipt(answer)
+        self.assertEqual(receipt['formal_result']['exact'], '28')
+        self.assertEqual(receipt['plan']['request'], question)
+        self.assertEqual(receipt['plan']['formal_source']['answer_id'], pending['id'])
+        second = app.ask(self.sid, f'沿用正式結果 #{answer["id"]}，撤回 [D1:L1] 的「箱數」的正式值。')
+        app.ask(self.sid, '請計算 20+2。')
+        unrelated = self.store.messages(self.sid)[-1]['id']
+        with self.assertRaisesRegex(ValueError, '指出要接續的正式結果'):
+            app.ask(self.sid, question)
+        with self.assertRaisesRegex(ValueError, '待補的正式結果已變更'):
+            app.ask(self.sid, question, expected_formal_pending={'id': second['id']})
+        self.assertEqual(self.store.messages(self.sid)[-1]['id'], unrelated)
+        explicit = app.ask(self.sid, f'沿用正式結果 #{second["id"]}，{question}')
+        self.assertEqual(self.receipt(explicit)['formal_result']['exact'], '22')
+
+        third = app.ask(self.sid, f'沿用正式結果 #{explicit["id"]}，撤回 [D1:L1] 的「箱數」的正式值。')
+        fourth = app.ask(self.sid, f'沿用正式結果 #{third["id"]}，撤回 [D2:L1] 的「箱數」的正式值。')
+        with self.assertRaisesRegex(ValueError, r'\[D1:L1\].*\[D2:L1\]'):
+            app.ask(self.sid, question)
+        self.assertEqual(self.store.messages(self.sid)[-1]['id'], fourth['id'])
+
+        restored_path = self.root / 'adjacent-formal-restore'
+        restore_backup(create_backup(self.store.path)['path'], restored_path)
+        restored = Store(restored_path / 'assistant.sqlite3')
+        self.assertEqual(document_calculation.read(restored, answer['id']), receipt)
+        self.assertEqual(document_calculation.read(restored, fourth['id']), self.receipt(fourth))
+
     def test_short_original_followup_uses_only_the_adjacent_scenario_and_actual_values(self):
         self.attach('甲重量為十二公斤。', 'a.txt')
         second = self.attach('乙重量為4公斤。', 'b.txt')

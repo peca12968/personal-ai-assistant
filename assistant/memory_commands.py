@@ -154,6 +154,7 @@ def operate(db, command):
 
 
 def handle_command(store, sid, question, command, cancel=None, draft=None):
+    from .chat_history import assert_active
     def check_cancel():
         if cancel and cancel.is_set():
             raise RuntimeError('已停止本次記憶操作，沒有保存變更。')
@@ -161,6 +162,7 @@ def handle_command(store, sid, question, command, cancel=None, draft=None):
     # Mutation, receipts and local-only markers commit together, or all roll back.
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
+        assert_active(db, sid)
         uid = db.execute("INSERT INTO messages(session_id,role,content) VALUES(?,'user',?)", (sid, question)).lastrowid
         from .chat_drafts import consume
         consume(db, sid, question, draft, uid)

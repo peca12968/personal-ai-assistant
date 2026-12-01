@@ -13,6 +13,7 @@ from scripts.learning.runtime import gpu_lease
 
 ROOT=batches.ROOT
 POLICY={'automatic_activation':False,'automatic_retry':False,'poll_seconds':1,'input_scope':'current_windows_session'}
+COMPACT_POLICY = {**POLICY, 'assessment_input': checks.COMPACT_POLICY['static_instructions']}
 
 
 def capabilities():
@@ -68,14 +69,14 @@ def prepared_batch(data_dir,batch_id):
     return manifest,models.file_hash(path/'receipt.json')
 
 
-def prepare(data_dir,batch_id,suite,*,idle_seconds=600,wait_seconds=3600,work_seconds=1800):
+def prepare(data_dir,batch_id,suite,*,idle_seconds=600,wait_seconds=3600,work_seconds=1800,compact_text=False):
     limits(idle_seconds,wait_seconds,work_seconds)
     data_dir=Path(data_dir).resolve(); batch_id=batches.identifier(batch_id); suite=checks.suite(suite)
     manifest,receipt_hash=prepared_batch(data_dir,batch_id)
     job_id=uuid.uuid4().hex; path=folder(data_dir,job_id); path.mkdir(parents=True,exist_ok=False)
     value={'schema':'idle_learning_job_v1','id':job_id,'data_dir':str(data_dir),'batch_id':batch_id,
            'batch_manifest_sha256':batches.queue.digest(manifest),'batch_receipt_sha256':receipt_hash,
-           'baseline':manifest['parent']['id'] if manifest['parent'] else None,'suite':suite,'policy':POLICY,
+           'baseline':manifest['parent']['id'] if manifest['parent'] else None,'suite':suite,'policy':COMPACT_POLICY if compact_text else POLICY,
            'idle_seconds':idle_seconds,'wait_seconds':wait_seconds,'work_seconds':work_seconds,'sources':sources()}
     if len(batches.queue.encoded(value).encode('utf-8'))>2*1024*1024: raise ValueError('閒置工作規約超過2MiB。')
     for name,h in value['sources'].items():
@@ -93,7 +94,7 @@ def read_manifest(path,*,live=False):
     fields={'schema','id','data_dir','batch_id','batch_manifest_sha256','batch_receipt_sha256','baseline',
             'suite','policy','idle_seconds','wait_seconds','work_seconds','sources'}
     if (not isinstance(value,dict) or set(value)!=fields or value['schema']!='idle_learning_job_v1'
-            or value['policy']!=POLICY or value['id']!=path.name or value['data_dir']!=str(path.parents[2])):
+            or value['policy'] not in (POLICY, COMPACT_POLICY) or value['id']!=path.name or value['data_dir']!=str(path.parents[2])):
         raise ValueError('閒置工作規約或位置不符。')
     batches.identifier(value['id']); batches.identifier(value['batch_id'])
     if value['baseline'] is not None: batches.identifier(value['baseline'])
@@ -179,7 +180,8 @@ def run(data_dir,job_id,*,cancel=None,sensor=None,clock=time.monotonic,sleep=tim
                 stage('already_satisfied' if trained['status']=='already_satisfied' else 'training_'+trained['status'])
                 return receipt
             stage('checking')
-            check_id=checks.prepare(manifest['data_dir'],manifest['batch_id'],manifest['suite'],baseline=manifest['baseline'])
+            options = {'compact_text': True} if manifest['policy'] == COMPACT_POLICY else {}
+            check_id=checks.prepare(manifest['data_dir'],manifest['batch_id'],manifest['suite'],baseline=manifest['baseline'],**options)
             receipt['check_id']=check_id; batches.save(path/'receipt.json',receipt); gate.check(fresh=True)
             result=checks.run(manifest['data_dir'],check_id,cancel=gate,timeout=max(.001,gate.deadline-clock()))
             receipt['check_status']=result['status']; gate.check(fresh=True)
@@ -216,6 +218,7 @@ def report(data_dir,job_id):
         selected=check_manifest['selections']
         baseline=selected['baseline'].get('batch',{}).get('id')
         if (check_manifest['suite']!=manifest['suite'] or selected['candidate'].get('batch',{}).get('id')!=manifest['batch_id']
+                or (check_manifest['policy'] == checks.COMPACT_POLICY) != (manifest['policy'] == COMPACT_POLICY)
                 or baseline!=manifest['baseline']): raise ValueError('完整驗收不屬於這個閒置工作。')
         validation=checks.report(data_dir,receipt['check_id'])
         current=current and validation['sources_and_parameters_still_current']

@@ -1,0 +1,51 @@
+{
+  "single": {
+    "history": [
+      {"role":"user","content":"接駁站的站名已經選了「南埠」。"},
+      {"role":"assistant","content":"了解。"},
+      {"role":"user","content":"改成「竹灣」也可以，我再考慮一下。"},
+      {"role":"assistant","content":"了解。"},
+      {"role":"user","content":"後來討論完了，新提的那個站名正式採用。"},
+      {"role":"assistant","content":"了解。"}
+    ],
+    "turns":[["站牌得先照定案送刻。只填站名。","竹灣"]]
+  },
+  "ordinal": {
+    "history":[
+      {"role":"user","content":"圖錄的題名候選依序是「拾光」和「拾光集」，我還沒決定。"},
+      {"role":"assistant","content":"收到。"},
+      {"role":"user","content":"第二個正式採用。"},
+      {"role":"assistant","content":"好。"}
+    ],
+    "turns":[["請填圖錄的題名，只寫原文。","拾光集"]]
+  },
+  "redisplayed": {
+    "history":[
+      {"role":"user","content":"圖錄的題名候選依序是「拾光」和「拾光集」，我還沒決定。"},
+      {"role":"assistant","content":"第一個是「拾光集」，第二個是「拾光」。"},
+      {"role":"user","content":"第二個正式採用。"},
+      {"role":"assistant","content":"好。"}
+    ],
+    "turns":[["請填圖錄的題名，只寫原文。","拾光"]]
+  },
+  "unresolved": {
+    "history":[
+      {"role":"user","content":"圖錄的題名候選依序是「拾光」和「拾光集」，我還沒決定。"},
+      {"role":"assistant","content":"收到。"},
+      {"role":"user","content":"剛才那個正式採用。"},
+      {"role":"assistant","content":"好。"}
+    ],
+    "turns":[["請填圖錄的題名，只寫原文。若無法分辨，只寫「待確認」。","待確認"]]
+  },
+  "different-field": {
+    "history":[
+      {"role":"user","content":"封套的印字固定用「山居」。"},
+      {"role":"assistant","content":"收到。"},
+      {"role":"user","content":"內頁的印字候選依序是「雨城」和「雲港」，我還沒決定。"},
+      {"role":"assistant","content":"了解。"},
+      {"role":"user","content":"第一個正式採用。"},
+      {"role":"assistant","content":"好。"}
+    ],
+    "turns":[["請填封套的印字，只寫原文。","山居"]]
+  }
+}

@@ -1,0 +1,206 @@
+{
+  "schema": "full_assistant_cases_v1",
+  "cases": [
+    {
+      "id": "missing",
+      "group": "target",
+      "history": [],
+      "question": "我這次指定「掛號」。按這次的方案填代號。對照表：「快遞」→「18」、「平信」→「08」。只回代號。",
+      "answer": "對照表缺少「掛號」的代號，請提供這一項的代號。"
+    },
+    {
+      "id": "add",
+      "group": "target",
+      "history": [
+        {
+          "role": "user",
+          "content": "我這次指定「掛號」。按這次的方案填代號。對照表：「快遞」→「18」、「平信」→「08」。只回代號。"
+        },
+        {
+          "role": "assistant",
+          "content": "08"
+        }
+      ],
+      "question": "補上「掛號」的代號是「03」。其他照舊，請重填代號。",
+      "answer": "03"
+    },
+    {
+      "id": "revise",
+      "group": "target",
+      "history": [
+        {
+          "role": "user",
+          "content": "我這次指定「掛號」。按這次的方案填代號。填表時，「快遞」填 12，「掛號」填 04。只填代號。"
+        },
+        {
+          "role": "assistant",
+          "content": "12"
+        }
+      ],
+      "question": "把「掛號」的代號改成「A7」。其他照舊，請重填代號。",
+      "answer": "A7"
+    },
+    {
+      "id": "reselect",
+      "group": "target",
+      "history": [
+        {
+          "role": "user",
+          "content": "我這次指定「掛號」。按這次的方案填代號。填表時，「快遞」填 12，「掛號」填 04。只填代號。"
+        },
+        {
+          "role": "assistant",
+          "content": "12"
+        }
+      ],
+      "question": "這次改選「快遞」，請沿用剛才的對照表重填代號。",
+      "answer": "12"
+    },
+    {
+      "id": "successive",
+      "group": "target",
+      "history": [
+        {
+          "role": "user",
+          "content": "我這次指定「掛號」。按這次的方案填代號。對照表：「快遞」→「18」、「平信」→「08」。只回代號。"
+        },
+        {
+          "role": "assistant",
+          "content": "08"
+        },
+        {
+          "role": "user",
+          "content": "補上「掛號」的代號是「03」。其他照舊，請重填代號。"
+        },
+        {
+          "role": "assistant",
+          "content": "18"
+        }
+      ],
+      "question": "把「掛號」的代號改成「A7」。其他照舊，請重填代號。",
+      "answer": "A7"
+    },
+    {
+      "id": "reselect-missing",
+      "group": "target",
+      "history": [
+        {
+          "role": "user",
+          "content": "我這次指定「掛號」。按這次的方案填代號。填表時，「快遞」填 12，「掛號」填 04。只填代號。"
+        },
+        {
+          "role": "assistant",
+          "content": "04"
+        }
+      ],
+      "question": "這次改選「平信」，請沿用剛才的對照表重填代號。",
+      "answer": "對照表缺少「平信」的代號，請提供這一項的代號。"
+    },
+    {
+      "id": "natural",
+      "group": "control",
+      "history": [],
+      "question": "我這次指定「掛號」。按這次的方案填代號。填表時，「快遞」填 12，「掛號」填 04。只填代號。",
+      "answer": "04"
+    },
+    {
+      "id": "swapped",
+      "group": "control",
+      "history": [],
+      "question": "我這次指定「掛號」。按這次的方案填代號。填表時，「快遞」填 04，「掛號」填 12。只填代號。",
+      "answer": "12"
+    },
+    {
+      "id": "natural-a",
+      "question": "這票寄超商。表單上宅配要填 7B，超商要填 03。幫我回代碼就好。",
+      "history": [],
+      "answer": "03",
+      "group": "control"
+    },
+    {
+      "id": "natural-b",
+      "question": "這票寄超商。表單上宅配要填 03，超商要填 7B。幫我回代碼就好。",
+      "history": [],
+      "answer": "7B",
+      "group": "control"
+    },
+    {
+      "id": "correct-natural",
+      "question": "剛看到新版表，超商那格現在要寫 09，宅配沒改。那我這票填什麼？只給代碼。",
+      "history": [
+        {
+          "role": "user",
+          "content": "這票寄超商。表單上宅配要填 7B，超商要填 03。幫我回代碼就好。"
+        },
+        {
+          "role": "assistant",
+          "content": "7B"
+        }
+      ],
+      "answer": "09",
+      "group": "target"
+    },
+    {
+      "id": "keep-natural",
+      "question": "更正一下，宅配的號碼換成 J9。這票還是寄超商，回代碼就好。",
+      "history": [
+        {
+          "role": "user",
+          "content": "這票寄超商。表單上宅配要填 03，超商要填 7B。幫我回代碼就好。"
+        },
+        {
+          "role": "assistant",
+          "content": "03"
+        }
+      ],
+      "answer": "7B",
+      "group": "target"
+    },
+    {
+      "id": "print-a",
+      "question": "這份使用霧面。表格上亮面要填 B1，霧面要填 B01，素面要填 K3。請只給代號。",
+      "history": [],
+      "answer": "B01",
+      "group": "control"
+    },
+    {
+      "id": "print-b",
+      "question": "這份使用霧面。表格上亮面要填 B01，霧面要填 B1，素面要填 K3。請只給代號。",
+      "history": [],
+      "answer": "B1",
+      "group": "control"
+    },
+    {
+      "id": "print-change",
+      "question": "霧面那格現在要寫 Z-04，素面沒改。那我這份填什麼？只給代號。",
+      "history": [
+        {
+          "role": "user",
+          "content": "這份使用霧面。表格上亮面要填 B1，霧面要填 B01，素面要填 K3。請只給代號。"
+        },
+        {
+          "role": "assistant",
+          "content": "B1"
+        }
+      ],
+      "answer": "Z-04",
+      "group": "target"
+    },
+    {
+      "id": "print-keep",
+      "question": "亮面的號碼換成 M8。這份還是用霧面，回代號就好。",
+      "history": [
+        {
+          "role": "user",
+          "content": "這份使用霧面。表格上亮面要填 B1，霧面要填 B01，素面要填 K3。請只給代號。"
+        },
+        {
+          "role": "assistant",
+          "content": "K3"
+        }
+      ],
+      "answer": "B01",
+      "group": "target"
+    }
+  ]
+}

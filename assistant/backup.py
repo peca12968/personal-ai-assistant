@@ -15,11 +15,13 @@ from . import __version__
 
 MAX_DATABASE_BYTES = 512 * 1024 * 1024
 TABLES = {
+    'chat_history_state': {'session_id', 'state', 'changed_at'},
+    'model_power': {'id', 'owner', 'mode', 'revision'},
     'learning_examples': {'id','revision','status','prompt','answer','source_json','fingerprint','recorded_at'},
     'chat_images': {'id','session_id','name','format','width','height','size_bytes','sha256','data','active','created_at'},
     'chat_drafts': {'session_id','revision','content'},
     'chat_draft_submissions': {'token','session_id','revision','message_id'},
-    'feedback_versions': {'revision','message_id','order_basis'},
+    'feedback_versions': {'revision','message_id','order_basis','history_through'},
     'sessions': {'id', 'title', 'created_at'},
     'messages': {'id', 'session_id', 'role', 'content', 'created_at'},
     'memories': {'id', 'content', 'kind', 'created_at', 'active', 'expires_on', 'updated_at'},
@@ -33,6 +35,7 @@ TABLES = {
     'answer_contexts': {'message_id', 'payload'},
     'local_memory_messages': {'message_id'},
     'answer_runs': {'id', 'session_id', 'user_message_id', 'answer_message_id', 'status', 'error_code', 'context_json', 'started_at', 'finished_at'},
+    'learning_draft': {'id', 'revision', 'payload'},
     'documents': {'id', 'session_id', 'name', 'source_path', 'path_key', 'content', 'sha256', 'encoding', 'size_bytes', 'imported_at'},
     'answer_checks': {'message_id', 'payload'},
     'answer_deliveries': {'message_id', 'payload'},
@@ -50,6 +53,7 @@ TABLES = {
     'companion_profile': {'id', 'revision', 'settings_json', 'updated_at'},
     'autonomous_delivery': {'goal_id', 'enabled'},
     'autonomous_delivery_changes': {'goal_id', 'citation', 'notes_start', 'receipt_json'},
+    'autonomous_delivery_attempts': {'goal_id', 'payload', 'sha256'},
     'autonomous_artifacts': {'id', 'goal_id', 'name', 'file_key', 'content', 'sha256', 'size_bytes', 'status', 'error', 'created_at', 'verified_at'},
     'goal_reviews': {'goal_id', 'fingerprint', 'hidden_at'},
     'review_reminders': {'id','revision','enabled','daily_time','last_day','snooze_until','notice_token'},
@@ -108,6 +112,10 @@ def validate_database(path):
         delivery_changes = {'autonomous_delivery_changes'}
         if delivery_changes <= actual_tables and not delivery_tables <= actual_tables:
             raise ValueError('自主交付方式更正資料表不完整。')
+        delivery_attempts = {'autonomous_delivery_attempts'}
+        if (delivery_attempts <= actual_tables and not delivery_tables <= actual_tables
+                and db.execute('SELECT 1 FROM autonomous_delivery_attempts LIMIT 1').fetchone()):
+            raise ValueError('自主交付進度缺少原檔資料表。')
         csv_tables = {'autonomous_csv_sources', 'autonomous_csv_plans'}
         if len(actual_tables & csv_tables) == 1 or (csv_tables <= actual_tables and 'autonomous_goals' not in actual_tables):
             raise ValueError('自主CSV資料表不完整。')
@@ -116,15 +124,21 @@ def validate_database(path):
             raise ValueError('記憶草稿資料表不完整。')
         if 'memory_replacements' in actual_tables and not memory_tables <= actual_tables:
             raise ValueError('記憶更新來源資料表不完整。')
-        if not set(TABLES) - draft_tables - memory_tables - {'answer_deliveries', 'learning_examples', 'chat_images', 'feedback_versions', 'memory_replacements', 'review_reminders', 'memory_aliases'} - {'task_runs', 'memory_sequence', 'local_memory_messages', 'answer_runs', 'autonomous_goals', 'autonomous_steps', 'autonomous_decision_scopes', 'autonomous_handoffs', 'companion_profile', 'goal_reviews', 'autonomous_conversations', 'autonomous_continuous_runs', 'autonomous_conversation_history', 'autonomous_reply_sources', 'autonomous_guidance_sources', 'autonomous_question_withdrawals', 'autonomous_partial_rechecks', 'autonomous_comparison_resumes'} - delivery_tables - delivery_changes - csv_tables - quantity_scope_tables <= actual_tables <= set(TABLES):
+        if not set(TABLES) - draft_tables - memory_tables - {'model_power', 'chat_history_state', 'answer_deliveries', 'learning_examples', 'chat_images', 'feedback_versions', 'memory_replacements', 'review_reminders', 'memory_aliases', 'learning_draft'} - {'task_runs', 'memory_sequence', 'local_memory_messages', 'answer_runs', 'autonomous_goals', 'autonomous_steps', 'autonomous_decision_scopes', 'autonomous_handoffs', 'companion_profile', 'goal_reviews', 'autonomous_conversations', 'autonomous_continuous_runs', 'autonomous_conversation_history', 'autonomous_reply_sources', 'autonomous_guidance_sources', 'autonomous_question_withdrawals', 'autonomous_partial_rechecks', 'autonomous_comparison_resumes'} - delivery_tables - delivery_changes - delivery_attempts - csv_tables - quantity_scope_tables <= actual_tables <= set(TABLES):
             raise ValueError('資料庫格式不相容，請使用建立備份時的相容版本。')
         for name, columns in TABLES.items():
             if name not in actual_tables:
                 continue
-            if {row[1] for row in db.execute(f'PRAGMA table_info({name})')} != columns:
+            observed = {row[1] for row in db.execute(f'PRAGMA table_info({name})')}
+            if name == 'feedback_versions' and observed == columns - {'history_through'}:
+                continue
+            if observed != columns:
                 raise ValueError('資料庫欄位不相容：' + name)
         if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
             raise ValueError('資料庫完整性檢查未通過。')
+        if 'chat_history_state' in actual_tables:
+            from .chat_history import validate_saved as validate_history
+            validate_history(db)
         from .image_inputs import validate_saved as validate_images
         validate_images(db, table_present='chat_images' in actual_tables)
         if 'feedback_versions' in actual_tables:
@@ -138,24 +152,93 @@ def validate_database(path):
         if 'answer_deliveries' in actual_tables:
             from .response_delivery import validate_saved
             validate_saved(db)
-        from . import chat_evidence, chat_transcription, document_calculation, local_answer_receipts
+        from . import approval_ledger, chat_evidence, chat_transcription, document_calculation, document_handoff, document_handoff_choice, form_choices, local_answer_receipts, named_setting_read, profile_tone_read, reference_lookup, setting_followup
+        from . import confirmed_answer_read, confirmed_json_delivery, confirmed_source_chat, document_chat_compare, document_line_copy, permission_revision, previous_reply, project_history, project_source, resource_planning, web_answer_read, web_capabilities, web_exact_tools, web_game, web_learning_status
+        from . import batch_choice_read, chat_message_compare, github_change, github_change_diff, github_followup, github_public, github_review, github_source, project_sync, web_game_revision, web_tool_continue
         local_answer_receipts.validate_saved(db, {
+            reference_lookup.MODE: (reference_lookup.FIELD, reference_lookup.validate, False, reference_lookup.validate_origin),
             chat_transcription.MODE: (chat_transcription.FIELD, chat_transcription.validate),
             chat_evidence.MODE: (chat_evidence.FIELD, chat_evidence.validate),
+            # The resolver validates source lines in the receipt. [D#] in its reply selects a document.
+            approval_ledger.MODE: (approval_ledger.FIELD, approval_ledger.validate, 'literal',
+                                   approval_ledger.validate_history),
+            profile_tone_read.MODE: (profile_tone_read.FIELD, profile_tone_read.validate),
+            named_setting_read.MODE: (named_setting_read.FIELD, named_setting_read.validate, False,
+                                      named_setting_read.validate_origin),
+            setting_followup.MODE: (setting_followup.FIELD, setting_followup.validate, False,
+                                    setting_followup.validate_origin),
+            batch_choice_read.MODE: (batch_choice_read.FIELD, batch_choice_read.validate, False,
+                                    batch_choice_read.validate_origin),
+            project_history.MODE: (project_history.FIELD, project_history.validate),
+            project_source.MODE: (project_source.FIELD, project_source.validate),
+            github_public.MODE: (github_public.FIELD, github_public.validate),
+            github_review.MODE: (github_review.FIELD, github_review.validate),
+            github_source.MODE: (github_source.FIELD, github_source.validate),
+            github_followup.MODE: (github_followup.FIELD, github_followup.validate, False, github_followup.validate_origin),
+            github_change.MODE: (github_change.FIELD, github_change.validate),
+            github_change_diff.MODE: (github_change_diff.FIELD, github_change_diff.validate, False, github_change_diff.validate_origin),
+            web_tool_continue.MODE: (web_tool_continue.FIELD, web_tool_continue.validate, False, web_tool_continue.validate_origin),
+            web_tool_continue.GAME_MODE: (web_tool_continue.GAME_FIELD, web_tool_continue.validate_game, False,
+                                          web_tool_continue.validate_origin),
+            project_sync.MODE: (project_sync.FIELD, project_sync.validate),
+            web_capabilities.MODE: (web_capabilities.FIELD, web_capabilities.validate),
+            web_exact_tools.MODE: (web_exact_tools.FIELD, web_exact_tools.validate),
+            web_learning_status.MODE: (web_learning_status.FIELD, web_learning_status.validate),
+            web_game.MODE: (web_game.FIELD, web_game.validate),
+            web_game_revision.MODE: (web_game_revision.FIELD, web_game_revision.validate, False,
+                                     web_game_revision.validate_origin),
+            web_answer_read.MODE: (web_answer_read.FIELD, web_answer_read.validate, False, web_answer_read.validate_origin),
+            previous_reply.COPY_MODE: (previous_reply.COPY_FIELD, previous_reply.validate_copy, False,
+                                       previous_reply.validate_copy_origin, previous_reply.MAX_SOURCE_BYTES),
+            previous_reply.NUMBERED_COPY_MODE: (previous_reply.NUMBERED_COPY_FIELD, previous_reply.validate_numbered_copy,
+                                                False, previous_reply.validate_numbered_copy_origin, previous_reply.MAX_SOURCE_BYTES),
+            chat_message_compare.MODE: (chat_message_compare.FIELD, chat_message_compare.validate, False,
+                                        chat_message_compare.validate_origin),
+            confirmed_answer_read.MODE: (confirmed_answer_read.FIELD, confirmed_answer_read.validate, False,
+                                         confirmed_answer_read.validate_origin),
+            confirmed_json_delivery.MODE: (confirmed_json_delivery.FIELD, confirmed_json_delivery.validate, 'literal',
+                                           confirmed_json_delivery.validate_origin),
+            resource_planning.MODE: (resource_planning.FIELD, resource_planning.validate, False,
+                                     resource_planning.validate_origin),
+            permission_revision.MODE: (permission_revision.FIELD, permission_revision.validate, False,
+                                        permission_revision.validate_origin),
+            document_handoff_choice.MODE: (document_handoff_choice.FIELD, document_handoff_choice.validate, 'literal',
+                                           document_handoff_choice.validate_origin),
+            document_line_copy.MODE: (document_line_copy.FIELD, document_line_copy.validate, 'literal',
+                                      document_line_copy.validate_origin),
+            document_chat_compare.MODE: (document_chat_compare.FIELD, document_chat_compare.validate, 'literal',
+                                        document_chat_compare.validate_origin),
             document_calculation.MODE: (document_calculation.FIELD, document_calculation.validate, True,
                                         document_calculation.validate_origin),
+        }, scope_validators={
+            **dict.fromkeys(previous_reply.VERIFIED_SCOPES, previous_reply.validate_bound_saved),
+            confirmed_source_chat.SCOPE: confirmed_source_chat.validate_saved,
+            document_handoff.MODE: document_handoff.validate_saved,
+            form_choices.SCOPE: form_choices.validate_saved,
+            form_choices.CONTINUATION_SCOPE: form_choices.validate_saved,
+            form_choices.RESUME_SCOPE: form_choices.validate_saved,
+            form_choices.NAMED_CHOICE_SCOPE: form_choices.validate_saved,
         })
         if draft_tables <= actual_tables:
             from .chat_drafts import validate_saved
+            validate_saved(db)
+        if 'learning_draft' in actual_tables:
+            from .learning_draft import validate_saved
             validate_saved(db)
         if memory_tables <= actual_tables:
             from .memory_drafts import validate_saved
             validate_saved(db)
         if 'autonomous_conversations' in actual_tables:
-            from . import goal_comparison_handoff, goal_conversation
+            from . import goal_comparison_handoff, goal_conversation, goal_delivery_handoff, goal_transfer_handoff, issued_table, issued_text
             for gid, sid, objective in db.execute('''SELECT g.id,g.session_id,g.objective
                     FROM autonomous_goals g JOIN autonomous_conversations c ON c.goal_id=g.id'''):
                 value = goal_conversation.read(db, gid)
+                if issued_text.KEY in value:
+                    issued_text.validate_steps(db, gid, sid, objective, value[issued_text.KEY])
+                for handoff in (goal_delivery_handoff, goal_transfer_handoff, issued_table):
+                    if handoff.KEY in value:
+                        original = handoff.original(db, sid, objective, value['messages'], value[handoff.KEY])
+                        handoff.validate_steps(db, gid, objective, original)
                 if goal_comparison_handoff.BASIS in value:
                     basis = value[goal_comparison_handoff.BASIS]
                     originals = goal_comparison_handoff.selected(db, sid, objective, basis)
@@ -209,12 +292,35 @@ def validate_database(path):
             from .goal_stages import read
             for (gid,) in db.execute('SELECT goal_id FROM autonomous_handoffs'):
                 read(db, gid)
+        if delivery_attempts <= actual_tables:
+            from .goal_delivery_attempts import validate_saved as validate_delivery_attempts
+            validate_delivery_attempts(db)
         if 'autonomous_steps' in actual_tables:
+            from .goal_comparison_current import CHOICE_MARK, CSV_EXPORT_MARK, EXPORT_ASK_MARK, EXPORT_MARK, KEY as CURRENT_COMPARISON
+            marked_pinned = db.execute('''SELECT DISTINCT goal_id FROM autonomous_steps
+                WHERE json_type(observation_json,?) IS NOT NULL OR json_type(observation_json,?) IS NOT NULL
+                   OR json_type(observation_json,?) IS NOT NULL OR json_type(observation_json,?) IS NOT NULL''',
+                ('$.' + CHOICE_MARK, '$.' + EXPORT_MARK, '$.' + CSV_EXPORT_MARK, '$.' + EXPORT_ASK_MARK))
+            for (gid,) in marked_pinned:
+                if 'autonomous_conversations' not in actual_tables or not db.execute(
+                        '''SELECT 1 FROM autonomous_conversations WHERE goal_id=? AND json_type(context_json,?)='object' ''',
+                        (gid, '$.' + CURRENT_COMPARISON)).fetchone():
+                    raise ValueError('比較的提問或交付紀錄缺少已核對的來源。')
+            marked = db.execute("""SELECT DISTINCT goal_id FROM autonomous_steps
+                WHERE json_type(observation_json,'$.literal_text_revision') IS NOT NULL
+                   OR json_type(observation_json,'$.drafted_sentence_revision') IS NOT NULL""")
+            for (gid,) in marked:
+                if 'autonomous_conversations' not in actual_tables or not db.execute(
+                        """SELECT 1 FROM autonomous_conversations WHERE goal_id=? AND
+                        json_type(context_json,'$.issued_text_revision')='object'""", (gid,)).fetchone():
+                    raise ValueError('文字修訂紀錄缺少同一工作的對話來源。')
             from .goal_stage_files import validate_saved as validate_stage_files
             validate_stage_files(db, handoffs_present='autonomous_handoffs' in actual_tables,
                                  artifacts_present='autonomous_artifacts' in actual_tables,
                                  replies_present='autonomous_reply_sources' in actual_tables,
                                  guidance_present='autonomous_guidance_sources' in actual_tables)
+            from .goal_stage_field_revisions import validate_saved as validate_field_revisions
+            validate_field_revisions(db, dependencies_present=delivery_tables | {'autonomous_handoffs'} <= actual_tables)
             from .decision_table import validate_saved as validate_decisions
             validate_decisions(db, replies_present='autonomous_reply_sources' in actual_tables,
                                guidance_present='autonomous_guidance_sources' in actual_tables)
@@ -244,6 +350,11 @@ def validate_database(path):
             validate_guidance_sources(db, table_present=guidance_present)
             from .goal_artifact_revision import validate_saved as validate_artifact_revisions
             validate_artifact_revisions(db, replies_present=reply_sources_present, guidance_present=guidance_present)
+            from .goal_prerequisite_drafts import validate_saved as validate_prerequisite_drafts
+            validate_prerequisite_drafts(db, replies_present=reply_sources_present, guidance_present=guidance_present)
+            from .goal_artifact_manifest import validate_saved as validate_delivery_manifests
+            validate_delivery_manifests(db, artifacts_present='autonomous_artifacts' in actual_tables,
+                                        replies_present=reply_sources_present, guidance_present=guidance_present)
             from .goal_required_supplement import validate_saved as validate_required_supplements
             validate_required_supplements(
                 db, replies_present=reply_sources_present, guidance_present=guidance_present,
@@ -284,10 +395,14 @@ def create_backup(database, destination=None):
                 raise ValueError('目前備份上限為 512 MiB。')
         try:
             source.backup(target, pages=256, progress=progress, sleep=0.05)
+            counts = validate_database(snapshot)
+            if 'model_power' in counts:
+                with target:
+                    target.execute('DROP TABLE model_power')
+                counts.pop('model_power')
         finally:
             source.close()
             target.close()
-        counts = validate_database(snapshot)
         manifest = {'format': 'personal-ai-assistant-backup', 'format_version': 1,
                     'app_version': __version__, 'created_at': datetime.now(timezone.utc).isoformat(),
                     'database_bytes': snapshot.stat().st_size, 'sha256': digest(snapshot), 'counts': counts}

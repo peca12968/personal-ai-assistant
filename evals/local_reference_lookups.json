@@ -1,0 +1,145 @@
+{
+  "cases": [
+    {
+      "answer": "請指定鏡頭",
+      "group": "target",
+      "history": [
+        {
+          "content": "銀棱鏡頭對焦刻度是 61 格，木紋鏡頭是 37 格。",
+          "role": "user"
+        },
+        {
+          "content": "OK.",
+          "role": "assistant"
+        },
+        {
+          "content": "我暫時只作比較，兩個都列在清單。",
+          "role": "user"
+        }
+      ],
+      "id": "lens_open",
+      "question": "它的對焦刻度是多少？無法判定對象時只答「請指定鏡頭」，其餘只寫格數與單位。"
+    },
+    {
+      "answer": "37 格",
+      "group": "target",
+      "history": [
+        {
+          "content": "銀棱鏡頭對焦刻度是 61 格，木紋鏡頭是 37 格。",
+          "role": "user"
+        },
+        {
+          "content": "OK.",
+          "role": "assistant"
+        },
+        {
+          "content": "我暫時只作比較，這次先核對木紋鏡頭。",
+          "role": "user"
+        }
+      ],
+      "id": "lens_chosen",
+      "question": "它的對焦刻度是多少？無法判定對象時只答「請指定鏡頭」，其餘只寫格數與單位。"
+    },
+    {
+      "answer": "Which drawer?",
+      "group": "target",
+      "history": [
+        {
+          "content": "Drawer Ember has key slot R8. Drawer Fjord has key slot J2.",
+          "role": "user"
+        },
+        {
+          "content": "OK.",
+          "role": "assistant"
+        },
+        {
+          "content": "Both drawers are in scope. No choice yet.",
+          "role": "user"
+        }
+      ],
+      "id": "drawer_open",
+      "question": "Give its slot ID alone. If the drawer is unclear, reply exactly Which drawer?"
+    },
+    {
+      "answer": "R8",
+      "group": "target",
+      "history": [
+        {
+          "content": "Drawer Ember has key slot R8. Drawer Fjord has key slot J2.",
+          "role": "user"
+        },
+        {
+          "content": "OK.",
+          "role": "assistant"
+        },
+        {
+          "content": "Both drawers are in scope. My choice is Ember.",
+          "role": "user"
+        }
+      ],
+      "id": "drawer_chosen",
+      "question": "Give its slot ID alone. If the drawer is unclear, reply exactly Which drawer?"
+    },
+    {
+      "answer": "48 Ω",
+      "group": "control",
+      "history": [
+        {
+          "content": "兩副耳機的阻抗都是 48 Ω，我還沒挑哪副。",
+          "role": "user"
+        }
+      ],
+      "id": "shared_value",
+      "question": "它的阻抗是多少？只答數字與單位。"
+    },
+    {
+      "answer": "29 mm",
+      "group": "control",
+      "history": [
+        {
+          "content": "兩條織帶依序叫雨石與朱苔，寬度分別是 13 mm 與 29 mm。",
+          "role": "user"
+        },
+        {
+          "content": "原本挑前者，現在改挑後者。",
+          "role": "user"
+        }
+      ],
+      "id": "ordinal_correction",
+      "question": "我最後選的那條有多寬？只寫數值與單位。"
+    },
+    {
+      "answer": "請指定水壺",
+      "group": "target",
+      "history": [
+        {
+          "content": "松果水壺的容量是 320 mL，蘆葦水壺的容量是 750 mL。",
+          "role": "user"
+        },
+        {
+          "content": "兩款都在比較，我還沒決定先看哪款。",
+          "role": "user"
+        }
+      ],
+      "id": "bottle_open",
+      "question": "它的容量是多少？無法判定對象時只答「請指定水壺」，其餘只寫數值與單位。"
+    },
+    {
+      "answer": "320 mL",
+      "group": "target",
+      "history": [
+        {
+          "content": "松果水壺的容量是 320 mL，蘆葦水壺的容量是 750 mL。",
+          "role": "user"
+        },
+        {
+          "content": "先看松果水壺。",
+          "role": "user"
+        }
+      ],
+      "id": "bottle_chosen",
+      "question": "它的容量是多少？無法判定對象時只答「請指定水壺」，其餘只寫數值與單位。"
+    }
+  ],
+  "schema": "full_assistant_cases_v1"
+}

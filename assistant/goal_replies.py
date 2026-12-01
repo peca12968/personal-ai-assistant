@@ -215,18 +215,27 @@ def _save_filename_reply(db, current, steps, notes):
                (notes, 'needs_input' if question else 'paused', question, notice, gid))
 
 
-def save(store, sid, gid, answer, *, expected_fingerprint):
+def save(store, sid, gid, answer, *, expected_fingerprint, active_session=False):
     answer = text(answer, 4000)
     if not isinstance(expected_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', expected_fingerprint):
         raise ValueError('請先讀取目前問題與目標指紋，再保存回答。')
     with lease(store, gid), store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
+        if active_session:
+            from .chat_history import assert_active
+            assert_active(db, sid)
         current = _snapshot(db, sid, gid, include_reply_positions=True)
         if current['fingerprint'] != expected_fingerprint:
             raise StaleReply('問題、目標進度或來源已變更；回答尚未保存。請重新載入並核對，草稿仍保留。')
+        from . import goal_stage_field_choices
+        if goal_stage_field_choices.apply_reply(db, sid, current, answer):
+            return _snapshot(db, sid, gid)
         goal = current['goal']
         if goal['status'] != 'needs_input' or not goal['question']:
             raise ValueError('此目標目前沒有等待補充的問題。')
+        if artifacts.enabled(db, gid):
+            from . import goal_artifact_manifest
+            goal_artifact_manifest.validate_update(goal, answer)
         steps = _steps(db, gid)
         pending_target = work_plan_scope.pending_confirmation_target(steps)
         colloquial = current.get('report_colloquial_question')

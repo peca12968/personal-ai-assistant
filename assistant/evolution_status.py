@@ -60,14 +60,15 @@ def improvement_context(root, question):
             if status not in {'published', 'applied_unpublished', 'not_applied', 'preparing',
                               'generating', 'testing', 'applying', 'publishing', 'baseline_testing',
                               'acceptance_testing', 'no_change_needed', 'holdout_baseline_testing',
-                              'holdout_testing', 'needs_reproduction'}:
+                              'holdout_testing', 'needs_reproduction', 'committing', 'committed_local', 'applied_unverified',
+                              'preview_verified', 'repairing_proposal', 'rechecking_preview'}:
                 continue
             row = {'id': report['id'], 'recorded_status': status, 'revision_verified': False}
             commit = report.get('commit', '')
             files = report.get('files', {})
             allowed = {'assistant/communication.py', 'assistant/context.py',
                        'assistant/retrieval.py', 'prompts/communication.txt'}
-            if status == 'published' and re.fullmatch('[a-f0-9]{40}', commit) and files and set(files).issubset(allowed):
+            if status in {'published', 'committed_local'} and re.fullmatch('[a-f0-9]{40}', commit) and files and set(files).issubset(allowed):
                 def git(*args):
                     return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.DEVNULL, timeout=5,
                         creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)

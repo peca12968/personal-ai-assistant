@@ -64,8 +64,12 @@ def main():
     parser.add_argument('--goal-fingerprint', help='從 --goal-guidance-status 或 --goal-reply-status 取得的指紋')
     parser.add_argument('--goal-steps', type=int, help='搭配 --run-goal，每輪最多1到12步，預設6步')
     mode.add_argument('--export-task', help='匯出已完成報告；需 --session 與 --output')
-    mode.add_argument('--improve', help='指定方向，自我修改限定程式、驗證並發布一輪')
-    mode.add_argument('--rollback-improvement', help='回復仍為最新版本的自我改進紀錄 ID 並發布')
+    mode.add_argument('--improve', help='指定方向，自我修改限定程式、驗證並提交一輪到本機 Git')
+    parser.add_argument('--preview-improvement', action='store_true', help='在副本執行本機溝通短語驗收')
+    mode.add_argument('--review-preview-improvement', help='查看指定自我改進試跑的差異與指紋')
+    mode.add_argument('--apply-preview-improvement', help='重驗並採用指定試跑，需 --preview-fingerprint')
+    parser.add_argument('--preview-fingerprint', help='查看試跑差異時取得的完整指紋')
+    mode.add_argument('--rollback-improvement', help='回復仍為最新版本的自我改進紀錄 ID，在本機建立回復提交')
     parser.add_argument('--edit', action='append', help='搭配 --improve 指定可修改模組，可重複')
     parser.add_argument('--acceptance', type=Path, help='搭配 --improve 指定 JSON 驗收案例，核對改前／改後')
     parser.add_argument('--holdout', type=Path, help='搭配 --improve 與 --acceptance 的保留案例，不加入提案模型提示')
@@ -76,19 +80,25 @@ def main():
     parser.add_argument("--session", help="延續指定對話 ID")
     mode.add_argument("--doctor", action="store_true", help="檢查環境")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
-    parser.add_argument('--engine', choices=('codex', 'local'), default='codex', help='選用推理引擎；local為需另裝環境的本機Qwen3-4B實驗引擎')
+    parser.add_argument('--engine', choices=('codex', 'local'), help='預設使用本機模型與已保存的參數選擇')
     parser.add_argument('--local-experiment', help='搭配--engine local，明確選用已驗證研究參數；預設為未微調底座')
     parser.add_argument('--local-batch', help='搭配--engine local，選用此資料目錄內仍有效的已驗證確認批次')
     parser.add_argument('--local-active', action='store_true', help='搭配--engine local，載入明確保存的模型選擇；變更後需重新開啟')
     parser.add_argument("--file", type=Path, action="append", default=[], help="匯入文字文件供本次對話分析；可重複指定")
     parser.add_argument('--image', type=Path, action='append', default=[], help='搭配--ask匯入並附上PNG／JPEG，可重複指定，最多4張')
     args = parser.parse_args()
+    if args.engine is None:
+        args.engine = 'local'
+        if args.local_experiment is None and args.local_batch is None:
+            args.local_active = True
     if any((args.local_experiment is not None,args.local_batch is not None,args.local_active)) and args.engine != 'local':
         parser.error('本機參數選項需搭配--engine local。')
     if sum((args.local_experiment is not None,args.local_batch is not None,args.local_active))>1:
         parser.error('--local-experiment、--local-batch與--local-active只能選一個。')
-    if args.engine == 'local' and (args.improve or args.rollback_improvement):
-        parser.error('程式自我改進目前使用Codex；本機參數學習是另一個流程，不能混用--engine local。')
+    if args.engine == 'local' and args.improve and not args.acceptance:
+        parser.error('本機溝通短語改進需以 --acceptance 提供回答長度驗收例子。')
+    if args.preview_improvement and not (args.improve and args.engine == 'local'):
+        parser.error('--preview-improvement 需搭配本機模式及 --improve。')
     def make_engine(*, recover_chat_budget=False):
         if args.engine == 'local':
             from .local_engine import LocalEngine
@@ -167,15 +177,30 @@ def main():
         parser.error('--plan-workflow 與 --workflow-spec 需一起使用。')
     if bool(args.propose_csv) != bool(args.request):
         parser.error('--propose-csv 與 --request 需一起使用。')
-    if (args.improve or args.rollback_improvement) and any((args.file, args.session, args.output,
-                                                         args.group_column, args.value_column, args.query)):
+    evolution_mode = any(value is not None for value in (
+        args.improve, args.rollback_improvement, args.review_preview_improvement, args.apply_preview_improvement))
+    if evolution_mode and any((args.file, args.session, args.output, args.group_column, args.value_column, args.query)):
         parser.error('自我改進／回復不能混用對話、文件或 CSV 工作參數。')
+    if (args.apply_preview_improvement is None) != (args.preview_fingerprint is None):
+        parser.error('--apply-preview-improvement 與 --preview-fingerprint 需一起使用。')
     if args.edit and not args.improve:
         parser.error('--edit 需搭配 --improve。')
     if args.acceptance and not args.improve:
         parser.error('--acceptance 需搭配 --improve。')
     if args.holdout and (not args.improve or not args.acceptance):
         parser.error('--holdout需搭配 --improve 與 --acceptance。')
+    if args.review_preview_improvement is not None or args.apply_preview_improvement is not None:
+        from .evolution_preview import apply_preview, review_preview
+        try:
+            if args.review_preview_improvement is not None:
+                result = review_preview(args.review_preview_improvement)
+            else:
+                result = apply_preview(args.apply_preview_improvement, args.preview_fingerprint,
+                                       progress=lambda state: print(state, file=sys.stderr, flush=True))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        except Exception as exc:
+            parser.exit(1, '自我改進試跑核對或套用未完成：' + str(exc) + '\n')
+        return
     if args.rollback_improvement:
         from .evolution import rollback
         try:
@@ -189,7 +214,10 @@ def main():
         try:
             suite = load_suite(args.acceptance) if args.acceptance else None
             withheld = load_suite(args.holdout) if args.holdout else None
-            result = improve(args.improve, args.edit, progress=lambda state: print(state, flush=True), acceptance=suite, holdout=withheld)
+            options = ({'local_style': True, 'engine': make_engine(), 'preview': args.preview_improvement}
+                       if args.engine == 'local' else {})
+            result = improve(args.improve, args.edit, progress=lambda state: print(state, flush=True),
+                             acceptance=suite, holdout=withheld, **options)
             print(json.dumps(result, ensure_ascii=False, indent=2))
         except Exception as exc:
             parser.exit(1, '自我改進未完成：' + str(exc) + '\n')

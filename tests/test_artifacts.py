@@ -45,6 +45,1073 @@ class ArtifactTests(unittest.TestCase):
         self.assertNotIn('成果.md', json.dumps(summary, ensure_ascii=False))
         self.assertNotIn(str(self.store.path), json.dumps(summary))
 
+    def test_named_delivery_cannot_finish_with_only_the_revised_file(self):
+        gid = a.create_goal(self.store, self.sid, '只交付「入口.json」、`提醒.md`及「器材.csv」。', file_delivery=True)
+        files = {'入口.json': '{"門":"西門"}', '提醒.md': '# 入口提醒\n', '器材.csv': '項目,件數\n背帶,4\n'}
+        pending = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            *(action('write_artifact', filename=name, content=content) for name, content in files.items()),
+            action('write_artifact', filename='草稿.txt', content='內部備註')), max_steps=4)
+        result = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            action('deliver', filenames=['入口.json'], report='只交其中一份。'),
+            action('deliver', filenames=[*files, '草稿.txt'], report='混入未指定的草稿。'),
+            action('deliver', filenames=list(files), report='交付三份指定檔案。')), max_steps=3)
+        self.assertEqual([step['action']['tool'] for step in result['steps'][4:]], ['invalid', 'invalid', 'deliver'])
+        self.assertEqual(result['steps'][:4], pending['steps'])
+        self.assertEqual([row['name'] for row in result['steps'][-1]['observation']['artifacts']], list(files))
+        validate_database(self.store.path)
+
+    def test_delivery_repairs_only_the_reviewed_disk_conflict_and_retries_without_model(self):
+        from assistant import web_goals
+        from assistant.html_chat import ChatApp
+
+        contents = {'動線.json': '{"出口":"東側"}', '值勤.md': '# 值勤\n', '封條.csv': '品項,封條\n讀卡器,S-8\n'}
+        gid = a.create_goal(self.store, self.sid, '只交付「動線.json」、「值勤.md」及「封條.csv」。', file_delivery=True)
+        initial = a.run_goal(self.store, self.sid, gid, ScriptedEngine(*(action('write_artifact', filename=name, content=body)
+            for name, body in contents.items())), max_steps=3)
+        folder = f.directory(self.store, gid)
+        retained = {name: (folder / name).stat().st_mtime_ns for name in ('動線.json', '封條.csv')}
+        target = folder / '值勤.md'
+        target.write_bytes(b'external edits\r\n')
+        paused = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            action('deliver', filenames=list(contents), report='三份檔案已核對。')))
+        self.assertEqual(paused['status'], 'paused')
+        reviewed = web_goals.read(self.store, self.sid, gid)
+        files = reviewed['delivery_recovery']
+        self.assertEqual([(row['name'], row['status']) for row in files],
+                         [('動線.json', 'matches'), ('值勤.md', 'changed'), ('封條.csv', 'matches')])
+        self.assertFalse(reviewed['files'])
+        app = ChatApp(self.store, controlled=True)
+        body = {'sid': self.sid, 'goal': gid, 'name': '值勤.md', 'fingerprint': reviewed['fingerprint'],
+                'ticket': files[1]['ticket']}
+        target.write_bytes(b'later external edits\r\n')
+        with self.assertRaises(ValueError):
+            app.dispatch('recover-delivery-file', body)
+        self.assertEqual(target.read_bytes(), b'later external edits\r\n')
+        fresh = web_goals.read(self.store, self.sid, gid)
+        saved = app.dispatch('recover-delivery-file', dict(body, ticket=fresh['delivery_recovery'][1]['ticket']))
+        self.assertEqual((folder / saved['archived']).read_bytes(), b'later external edits\r\n')
+        self.assertEqual(target.read_bytes(), contents['值勤.md'].encode())
+        self.assertEqual(retained, {name: (folder / name).stat().st_mtime_ns for name in retained})
+        self.assertEqual(app.mode, 'off')
+        ready = web_goals.read(self.store, self.sid, gid)
+        self.assertTrue(ready['delivery_retry'])
+        final = a.run_goal(self.store, self.sid, gid, None, delivery_retry=ready['delivery_retry'],
+                           expected_fingerprint=ready['fingerprint'])
+        self.assertEqual(final['status'], 'report_ready')
+        self.assertEqual(final['steps'][:3], initial['steps'])
+        self.assertEqual([row['name'] for row in final['steps'][-1]['observation']['artifacts']], list(contents))
+        self.assertEqual(retained, {name: (folder / name).stat().st_mtime_ns for name in retained})
+        validate_database(self.store.path)
+
+    def test_recovery_interrupted_after_archiving_leaves_retry_and_the_external_bytes_intact(self):
+        from assistant import web_goals
+        from assistant.html_chat import ChatApp
+
+        gid = a.create_goal(self.store, self.sid, '只交付「確認.txt」及「項目.json」。', file_delivery=True)
+        a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            action('write_artifact', filename='確認.txt', content='已核對'),
+            action('write_artifact', filename='項目.json', content='{"編號":74}')), max_steps=2)
+        folder = f.directory(self.store, gid)
+        external = folder / '確認.txt'
+        external.write_bytes(b'external copy')
+        a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            action('deliver', filenames=['確認.txt', '項目.json'], report='核對兩份。')))
+        current = web_goals.read(self.store, self.sid, gid)
+        app = ChatApp(self.store, controlled=True)
+        body = {'sid': self.sid, 'goal': gid, 'name': external.name, 'fingerprint': current['fingerprint'],
+                'ticket': current['delivery_recovery'][0]['ticket']}
+        with patch.object(f, 'materialize', side_effect=OSError('interrupted file write')):
+            with self.assertRaisesRegex(ValueError, '磁碟版本已保留'):
+                app.dispatch('recover-delivery-file', body)
+        archive, = folder.glob('保留磁碟版本-*/確認.txt')
+        self.assertEqual(archive.read_bytes(), b'external copy')
+        self.assertFalse(external.exists())
+        ready = web_goals.read(self.store, self.sid, gid)
+        self.assertEqual([row['status'] for row in ready['delivery_recovery']], ['missing', 'matches'])
+        clone_path = self.root / 'disk-recovery-restored'
+        restore_backup(create_backup(self.store.path)['path'], clone_path)
+        clone = Store(clone_path / 'assistant.sqlite3')
+        restored = web_goals.read(clone, self.sid, gid)
+        result = a.run_goal(clone, self.sid, gid, None, delivery_retry=restored['delivery_retry'],
+                            expected_fingerprint=restored['fingerprint'])
+        self.assertEqual(result['status'], 'report_ready')
+        self.assertEqual((f.directory(clone, gid) / '確認.txt').read_bytes(), '已核對'.encode())
+        self.assertEqual(archive.read_bytes(), b'external copy')
+
+    def test_finished_delivery_disk_recovery_keeps_the_original_receipt_after_restore(self):
+        from assistant import web_goals
+        from assistant.html_chat import ChatApp
+
+        name = '完成稿.txt'
+        body = '已簽核的內容\r\n'
+        final = a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(
+            action('write_artifact', filename=name, content=body),
+            action('write_artifact', filename='附件.json', content='{"數量":3}'),
+            action('deliver', filenames=[name, '附件.json'], report='已完成交付。')))
+        self.assertEqual(final['status'], 'report_ready')
+        folder = f.directory(self.store, self.gid)
+        (folder / name).write_bytes(b'outside edits')
+
+        def repair(app):
+            review = web_goals.read(app.store, self.sid, self.gid)
+            self.assertEqual(review['status'], 'report_ready')
+            self.assertIsNone(review['delivery_retry'])
+            row = next(row for row in review['delivery_recovery'] if row['name'] == name)
+            return app.dispatch('recover-delivery-file', {'sid': self.sid, 'goal': self.gid, 'name': name,
+                'fingerprint': review['fingerprint'], 'ticket': row['ticket']})
+
+        app = ChatApp(self.store, controlled=True)
+        with patch.object(f, '_ensure_file', side_effect=OSError('interrupted after archiving')):
+            with self.assertRaisesRegex(ValueError, '磁碟版本已保留'):
+                repair(app)
+        archive, = folder.glob('保留磁碟版本-*/完成稿.txt')
+        self.assertEqual(archive.read_bytes(), b'outside edits')
+        self.assertFalse((folder / name).exists())
+
+        restored_path = self.root / 'restored-completed-delivery'
+        restore_backup(create_backup(self.store.path)['path'], restored_path)
+        restored = Store(restored_path / 'assistant.sqlite3')
+        app = ChatApp(restored, controlled=True)
+        with self.assertRaises(FileNotFoundError):
+            f.directory(restored, self.gid)
+        with restored.connect() as db:
+            inventory = f.inventory(db, self.gid)
+        before = web_goals.read(restored, self.sid, self.gid)
+        self.assertIsNone(repair(app)['archived'])
+        target = f.directory(restored, self.gid)
+        self.assertEqual((target / name).read_bytes(), body.encode('utf-8'))
+        self.assertFalse((target / '附件.json').exists())
+        after = web_goals.read(restored, self.sid, self.gid)
+        self.assertEqual((after['status'], after['steps'], after['files']),
+                         ('report_ready', before['steps'], before['files']))
+        self.assertEqual([row['status'] for row in after['delivery_recovery']], ['matches', 'missing'])
+        self.assertEqual(archive.read_bytes(), b'outside edits')
+        with restored.connect() as db:
+            self.assertEqual(f.inventory(db, self.gid), inventory)
+        validate_database(restored.path)
+
+    def test_changed_delivery_manifest_survives_interrupted_publication_and_restore(self):
+        from assistant import goal_artifact_manifest, web_goals
+        from assistant.html_chat import ChatApp
+
+        initial = '交付檔案「場次.csv」及「場務.md」。'
+        gid = a.create_goal(self.store, self.sid, initial, file_delivery=True)
+        notes = '# 說明\n場務保留原先的安排。\n'
+        a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            action('write_artifact', filename='場次.csv', content='場次,座位\n試場,7\n'),
+            action('write_artifact', filename='場務.md', content=notes)), max_steps=2)
+        app = ChatApp(self.store, controlled=True)
+        before = web_goals.read(self.store, self.sid, gid)
+        original_payload = {'sid': self.sid, 'goal': gid, 'fingerprint': before['fingerprint'],
+                            'manifest_update': True, 'answer': '交付清單將「場次.csv」改為「晚場.csv」。'}
+        with self.assertRaisesRegex(ValueError, '目前有效'):
+            app.dispatch('reply-goal', dict(original_payload, answer='交付清單移除「不存在.txt」。'))
+        review = app.dispatch('reply-goal', original_payload)
+        self.assertEqual(review['delivery_manifest']['files'], [{'name': '晚場.csv', 'status': 'missing'},
+                                                                {'name': '場務.md', 'status': 'written'}])
+        self.assertEqual(app.mode, 'off')
+        with self.assertRaises(ValueError):
+            app.dispatch('reply-goal', original_payload)
+        a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            action('write_artifact', filename='晚場.csv', content='場次,座位\n晚場,8\n'),
+            action('write_artifact', filename='補記.txt', content='本項另做補記。')), max_steps=2)
+        selected = ['晚場.csv', '場務.md', '補記.txt']
+        with patch.object(f, 'materialize', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                a.run_goal(self.store, self.sid, gid, ScriptedEngine(action('deliver', filenames=selected, report='交付成果。')))
+        halted = web_goals.read(self.store, self.sid, gid)
+        self.assertEqual(halted['status'], 'paused')
+        self.assertIsNotNone(halted['delivery_retry'])
+        self.assertFalse(halted['files'])
+        copy_path = self.root / 'delivery-list-restored'
+        restore_backup(create_backup(self.store.path)['path'], copy_path)
+        copy = Store(copy_path / 'assistant.sqlite3')
+        restored_review = web_goals.read(copy, self.sid, gid)
+        self.assertEqual(restored_review['delivery_manifest'], halted['delivery_manifest'])
+        done = a.run_goal(copy, self.sid, gid, None, delivery_retry=restored_review['delivery_retry'],
+                          expected_fingerprint=restored_review['fingerprint'])
+        self.assertEqual(done['status'], 'report_ready')
+        self.assertEqual([row['name'] for row in done['steps'][-1]['observation']['artifacts']], selected)
+        proof = done['steps'][-1]['observation'][goal_artifact_manifest.RECEIPT]
+        self.assertEqual(proof['manifest']['events'][-1]['citation'], '[更正#1]')
+        self.assertEqual((f.directory(copy, gid) / '場務.md').read_bytes(), notes.encode())
+        validate_database(copy.path)
+        with copy.connect() as db:
+            db.execute("UPDATE autonomous_steps SET observation_json=json_set(observation_json,"
+                       "'$.artifact_manifest_v1.manifest.events[1].filenames[1]','冒名.csv') WHERE goal_id=? AND sequence=5", (gid,))
+        with self.assertRaisesRegex(ValueError, '交付清單.*保存紀錄'):
+            validate_database(copy.path)
+
+    def test_answer_can_change_only_the_authorized_part_of_a_manifest(self):
+        from assistant import web_goals
+
+        gid = a.create_goal(self.store, self.sid, '交付清單：guide.md、list.csv。請先確認窗口。', file_delivery=True)
+        a.run_goal(self.store, self.sid, gid, ScriptedEngine(action('ask', question='窗口是哪一個？')))
+        current = web_goals.read(self.store, self.sid, gid)
+        with self.assertRaisesRegex(ValueError, '目前有效'):
+            goal_replies.save(self.store, self.sid, gid, '窗口為北窗。交付清單移除 absent.txt。',
+                              expected_fingerprint=current['fingerprint'])
+        goal_replies.save(self.store, self.sid, gid,
+                          '窗口為北窗。交付清單新增 seal.json。交付清單移除 list.csv。'
+                          '舉例說「交付清單改為備案.md」。交付清單改為候選.md，好嗎？',
+                          expected_fingerprint=current['fingerprint'])
+        review = web_goals.read(self.store, self.sid, gid)
+        self.assertEqual(review['delivery_manifest']['files'], [{'name': 'guide.md', 'status': 'missing'},
+                                                                {'name': 'seal.json', 'status': 'missing'}])
+
+    def test_ordinary_table_handoff_keeps_selected_receipt_and_exact_cells(self):
+        from assistant import answer_runs, issued_table as table
+        from assistant.engine import Assistant
+        body = '材料,庫位,單價,備註\n棉紙,A-007,15,internal-only\n銅版紙,B-080,25,other-row'
+        name = '報價.csv'
+
+        def issue(sid, gid, content):
+            result = a.run_goal(self.store, sid, gid, ScriptedEngine(
+                action('write_artifact', filename=name, content=content),
+                action('deliver', report='完成。', filenames=[name])))
+            self.assertEqual(result['status'], 'report_ready')
+
+        issue(self.sid, self.gid, body)
+        other = self.store.new_session()
+        q = '請查剛才交付的報價表，核對棉紙的庫位與單價，再附原表指紋。'
+        self.assertEqual(goal_context(self.store, other, q)[table.CHAT]['status'], 'no_delivery')
+        issue(other, a.create_goal(self.store, other, '報價', file_delivery=True), body.replace('A-007', 'other'))
+        assistant = Assistant(self.store, ScriptedEngine('核對完成。'))
+        answer = assistant.ask(self.sid, q)
+        selected = self.store.answer_context(answer['id'])['autonomous_goals'][table.CHAT]
+        self.assertEqual(selected['fields'], {'材料': '棉紙', '庫位': 'A-007', '單價': '15'})
+        self.assertNotIn('internal-only', str(selected))
+        prepared = assistant.prepare_context(self.sid, q)
+        newer = a.create_goal(self.store, self.sid, '新版報價', file_delivery=True)
+        issue(self.sid, newer, body.replace('A-007', 'A-010'))
+        with self.assertRaisesRegex(ValueError, '保存來源已變更'):
+            answer_runs.begin(self.store, self.sid, 'b'*32, q, prepared)
+        objective = '請依剛才的報價表交付 交接.json，欄位為「庫位」、「原報價表指紋」。'
+        gid = a.create_goal(self.store, self.sid, objective, from_chat=True, file_delivery=True)
+        context = a.get_goal(self.store, self.sid, gid)['conversation_context']
+        with self.store.connect() as db:
+            proof = table.original(db, self.sid, objective, context['messages'], context[table.KEY])
+        path = f.directory(self.store, self.gid) / name
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        path.unlink()
+        current = table.evidence(self.store, self.sid, proof)
+        self.assertEqual((current['sha256'], current['disk'], current['goal_id']), (sha, 'missing', self.gid))
+        for wrong in ({'原報價表指紋': 'f'*64}, {'庫位': 'A-007'}, {'列': [{'原報價表指紋': '0'*64}]}):
+            with self.assertRaisesRegex(ValueError, '原表指紋'):
+                table.check_action(objective, {'tool': 'write_artifact', 'args': {
+                    'filename': '交接.json', 'content': json.dumps(wrong)}}, [], current)
+        content = json.dumps({'原報價表指紋': sha, '庫位': 'A-007'}, ensure_ascii=False)
+        worker = ScriptedEngine(action('write_artifact', filename='交接.json', content=content),
+                                action('deliver', report='交付。', filenames=['交接.json']))
+        result = a.run_goal(self.store, self.sid, gid, worker)
+        self.assertEqual(result['status'], 'report_ready')
+        self.assertEqual((f.directory(self.store, gid) / '交接.json').read_bytes(), content.encode())
+        validate_database(self.store.path)
+        with self.store.connect() as db:
+            db.execute('DELETE FROM autonomous_artifacts WHERE goal_id=?', (self.gid,))
+        current = table.evidence(self.store, self.sid, proof)
+        self.assertEqual(current['status'], 'original_unverified')
+        self.assertNotIn('sha256', current)
+        self.assertNotIn('fields', current)
+
+    def test_multirow_handoff_pins_file_and_replays_cell_updates(self):
+        from assistant import issued_table
+        from assistant.engine import Assistant, EngineError
+        name = '備料.csv'
+        body = '組別,份數,每盒容量,內部備註\n青隊,12,4,hidden1\n青隊二班,21,6,hidden2\n備用組,30,7,hidden3'
+        def issue(gid, text):
+            result = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+                action('write_artifact', filename=name, content=text),
+                action('deliver', filenames=[name], report='交付。')))
+            self.assertEqual(result['status'], 'report_ready')
+        issue(self.gid, body)
+        def fail():
+            raise EngineError('回答中斷')
+        chat = Assistant(self.store, ScriptedEngine('已查。', '已記下。', fail, '已更正。', '晚安。'))
+        q = '請查剛才的備料表。只處理青隊二班與青隊，核對份數及每盒容量。不要列出內部備註。'
+        first = chat.ask(self.sid, q)['id']
+        table = self.store.answer_context(first)['autonomous_goals'][issued_table.CHAT]
+        group = table['group']
+        self.assertEqual([s['name'] for s in group['rows']], ['青隊二班', '青隊'])
+        self.assertEqual([s['values']['份數'] for s in group['rows']], ['21', '12'])
+        self.assertEqual(group['columns'], ['份數', '每盒容量'])
+        self.assertNotIn('hidden', str(table))
+        self.assertNotIn('備用組', str(table))
+        newer = a.create_goal(self.store, self.sid, '另一次備料', file_delivery=True)
+        issue(newer, body.replace('21,6', '80,8'))
+        (f.directory(self.store, self.gid) / name).write_bytes(b'external copy')
+        for invalid in ('更正，青隊的人數改為 12。', '假如青隊的份數改為 12。',
+                        '更正，備用組的份數改為 12。', '更正，青隊的份數可能改為 12。'):
+            self.assertNotIn(issued_table.CHAT, goal_context(self.store, self.sid, invalid))
+        edit = '更正，青隊二班的份數改為 16。'
+        self.assertNotIn(issued_table.CHAT, goal_context(self.store, self.store.new_session(), edit))
+        second = chat.ask(self.sid, edit)['id']
+        with self.assertRaises(EngineError):
+            chat.ask(self.sid, '更正，青隊二班的份數改為 19，其餘照舊。')
+        mid = chat.retry(self.sid)['id']
+        updated = self.store.answer_context(mid)['autonomous_goals'][issued_table.CHAT]
+        self.assertEqual((updated['goal_id'], updated['sha256'], updated['disk']), (self.gid, table['sha256'], 'changed'))
+        self.assertEqual((updated['previous_answer_id'], updated['table_request']), (second, q))
+        self.assertEqual(updated['cell_updates'], [{'row': '青隊二班', 'field': '份數', 'value': n} for n in ('16','19')])
+        self.assertEqual(updated['group'], group)
+        self.assertIn('青隊二班　份數：19', issued_table.describe(updated))
+        objective = '請依剛才的備料表與最新更正交付 盒數.json。'
+        gid = a.create_goal(self.store, self.sid, objective, file_delivery=True, from_chat=True)
+        chat.ask(self.sid, '晚安。')
+        self.assertNotIn(issued_table.CHAT, goal_context(self.store, self.sid, edit))
+        backup = self.root / 'groups.paibackup'
+        create_backup(self.store.path, backup)
+        restore_backup(backup, self.root / 'restore')
+        store = Store(self.root / 'restore' / 'assistant.sqlite3')
+        ctx = a.get_goal(store, self.sid, gid)['conversation_context']
+        with store.connect() as db:
+            proof = issued_table.original(db, self.sid, objective, ctx['messages'], ctx[issued_table.KEY])
+        current = issued_table.evidence(store, self.sid, proof)
+        self.assertEqual(current['disk'], 'missing')
+        self.assertEqual(current['group'], group)
+        self.assertEqual(current['cell_updates'], updated['cell_updates'])
+        with store.connect() as db:
+            db.execute('DELETE FROM autonomous_artifacts WHERE goal_id=?', (self.gid,))
+        unverified = issued_table.evidence(store, self.sid, proof)
+        self.assertNotIn('group', unverified)
+        self.assertNotIn('sha256', unverified)
+        self.assertEqual(unverified['cell_updates'], updated['cell_updates'])
+
+    def test_explicit_row_list_handles_missing_duplicate_quoted_and_numeric_ids(self):
+        from assistant import issued_rows
+        header = ['組別', '件數', '成本']
+        rows = [['Ａ與Ｂ', '', 'secret1'], ['A', '10', 'secret2'], ['007', '2', 'secret3'], ['007', '3', 'secret4']]
+        q = '請查剛才的備料表。只處理「Ａ與Ｂ」、007及缺貨組，核對件數。'
+        group = issued_rows.project(q, header, rows)
+        self.assertEqual(group['rows'], [{'name': 'Ａ與Ｂ', 'match': 'unique', 'values': {'件數': ''}},
+                         {'name': '007', 'match': 'duplicate'}, {'name': '缺貨組', 'match': 'missing'}])
+        self.assertNotIn('secret', str(group))
+        for text in ('請翻譯：「只處理A與007，核對件數。」', '只處理A或007，核對件數。',
+                     '只處理A與007以外，核對件數。', '只處理A與A，核對件數。'):
+            self.assertFalse(issued_rows.project(text, header, rows))
+        direct = '請查剛才的備料表，分別核對「Ａ與Ｂ」跟007的件數和成本。不要列出成本。'
+        self.assertEqual(issued_rows.project(direct, header, rows)['columns'], ['件數'])
+        self.assertFalse(issued_rows.project('只處理Ａ與Ｂ及007，核對件數。', header, rows))
+        reduced = issued_rows.project(q + '不含缺貨組。', header, rows)
+        self.assertEqual([r['name'] for r in reduced['rows']], ['Ａ與Ｂ', '007'])
+        self.assertFalse(issued_rows.project('只查A與007，核對A的成本，核對007的件數。', header, rows))
+
+    def test_table_row_identity_and_hash_only_request(self):
+        from assistant import issued_table as table
+        header = ['編號', '到場時間', '件數']
+        rows = [['011', '09:05', '3'], ['12', '09:10', '6']]
+        self.assertEqual(table._fields('訂量改 12，請核對件數', header, rows), {})
+        self.assertEqual(table._fields('請核對編號 011 的件數', header, rows), {'編號': '011', '件數': '3'})
+        self.assertEqual(table._fields('編號 011 改到 11:05，只要原表指紋', header, rows), {})
+        self.assertEqual(table.reference('請查剛才的「Ａ.csv」'), 'Ａ.csv')
+
+    def test_row_reply_pins_old_delivery_and_holds_through_clarification_and_restore(self):
+        from assistant import issued_table as table
+        from assistant.engine import Assistant
+        name = '排班.csv'
+        body = '班別,集合時間,人數,內部備註\n晚班,18:00,2,private-A\n晚班支援,19:30,3,private-B'
+
+        def issue(gid, text):
+            result = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+                action('write_artifact', filename=name, content=text),
+                action('deliver', report='排班已交付。', filenames=[name])))
+            self.assertEqual(result['status'], 'report_ready')
+
+        issue(self.gid, body)
+        chat = Assistant(self.store, ScriptedEngine('請提供第一欄名稱。', '請指定完整列名。', '已核對。', '晚安。'))
+        q = '請查剛才的排班表，核對集合時間和人數。車輛提早 15 分鐘到。'
+        initial = chat.ask(self.sid, q)
+        other = a.create_goal(self.store, self.sid, '同名排班', file_delivery=True)
+        issue(other, body.replace('19:30,3', '17:15,8'))
+        first_bytes = (f.directory(self.store, self.gid) / name).read_bytes()
+        (f.directory(self.store, self.gid) / name).write_text('磁碟已換版', encoding='utf8')
+        unresolved = chat.ask(self.sid, '支援那列。')
+        unresolved_proof = self.store.answer_context(unresolved['id'])['autonomous_goals'][table.CHAT]
+        self.assertEqual(unresolved_proof['status'], 'select_row')
+        self.assertNotIn('fields', unresolved_proof)
+        choice = '「晚班支援」'
+        mid = chat.ask(self.sid, choice)['id']
+        proof = self.store.answer_context(mid)['autonomous_goals'][table.CHAT]
+        self.assertEqual(proof['fields'], {'班別': '晚班支援', '集合時間': '19:30', '人數': '3'})
+        self.assertEqual(proof['sha256'], hashlib.sha256(first_bytes).hexdigest())
+        self.assertEqual((proof['goal_id'], proof['previous_answer_id'], proof['responding_to'], proof['disk']),
+                         (self.gid, initial['id'], unresolved['id'], 'changed'))
+        self.assertEqual(proof['previous_request'], q)
+        self.assertNotIn('private-', str(proof))
+        self.assertIn(q, table.describe(proof))
+        objective = '請依剛才的排班表及剛才選的班別交付 集合.json。'
+        self.assertEqual(table.reference('請依剛才的排班表以及新的集合條件交付 集合.json。'), '排班表')
+        gid = a.create_goal(self.store, self.sid, objective, file_delivery=True, from_chat=True)
+        chat.ask(self.sid, '晚安。')
+        self.assertNotIn(table.CHAT, goal_context(self.store, self.sid, choice))
+        archive = self.root / 'shift.paibackup'
+        create_backup(self.store.path, archive)
+        restored = self.root / 'restore'
+        restore_backup(archive, restored)
+        store = Store(restored / 'assistant.sqlite3')
+        context = a.get_goal(store, self.sid, gid)['conversation_context']
+        with store.connect() as db:
+            origin = table.original(db, self.sid, objective, context['messages'], context[table.KEY])
+        evidence = table.evidence(store, self.sid, origin)
+        self.assertEqual((evidence['disk'], evidence['fields'], evidence['user_report'], evidence['previous_request']),
+                         ('missing', proof['fields'], choice, q))
+        content = json.dumps({'班別': '晚班支援', '接車': '19:15', '原排班表指紋': proof['sha256']}, ensure_ascii=False)
+        result = a.run_goal(store, self.sid, gid, ScriptedEngine(action('write_artifact', filename='集合.json', content=content),
+                            action('deliver', filenames=['集合.json'], report='交付。')))
+        self.assertEqual(result['status'], 'report_ready')
+        self.assertEqual((f.directory(store, gid) / '集合.json').read_bytes(), content.encode())
+        validate_database(store.path)
+
+    def test_row_reply_with_missing_source_duplicate_identifier_and_unrelated_turn(self):
+        from assistant import issued_table as table
+        from assistant.engine import Assistant
+        name = '庫存.csv'
+        body = '編號,件數\n007,2\n007,5\n070,9'
+        a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(
+            action('write_artifact', filename=name, content=body),
+            action('deliver', filenames=[name], report='交付。')))
+        chat = Assistant(self.store, ScriptedEngine('請提供首欄編號。', '來源待確認。', '收到。'))
+        q = '請查剛才的庫存表，核對件數。'
+        chat.ask(self.sid, q)
+        def state(choice):
+            return goal_context(self.store, self.sid, choice).get(table.CHAT)
+        self.assertEqual(state('007那一列')['status'], 'select_row')
+        self.assertEqual(state('070')['fields'], {'編號': '070', '件數': '9'})
+        for text in ('換個話題', '假設是070呢？', '請翻譯「070那一列」'):
+            self.assertIsNone(state(text))
+        self.assertNotIn(table.CHAT, goal_context(self.store, self.store.new_session(), '070那一列'))
+        with self.store.connect() as db:
+            db.execute('DELETE FROM autonomous_artifacts WHERE goal_id=?', (self.gid,))
+        mid = chat.ask(self.sid, '070那一列')['id']
+        stale = self.store.answer_context(mid)['autonomous_goals'][table.CHAT]
+        self.assertEqual(stale['status'], 'original_unverified')
+        self.assertNotIn('fields', stale)
+        self.assertNotIn('sha256', stale)
+        objective = '請依剛才的庫存表交付 盤點.json。'
+        gid = a.create_goal(self.store, self.sid, objective, file_delivery=True, from_chat=True)
+        ctx = a.get_goal(self.store, self.sid, gid)['conversation_context']
+        with self.store.connect() as db:
+            proof = table.original(db, self.sid, objective, ctx['messages'], ctx[table.KEY])
+        self.assertEqual(table.evidence(self.store, self.sid, proof)['status'], 'original_unverified')
+        chat.ask(self.sid, '換個話題。')
+        self.assertIsNone(state('070那一列'))
+
+    def test_duplicate_row_can_be_narrowed_by_an_exact_second_field(self):
+        from assistant import issued_table as table
+        from assistant.engine import Assistant, EngineError
+        name = '報價.csv'
+        body = '材料,規格,單價,交期\n牛皮紙,60 磅,17,5\n牛皮紙,80 磅,21,8\n色紙,80 磅,13,1'
+        a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(
+            action('write_artifact', filename=name, content=body),
+            action('deliver', filenames=[name], report='交付。')))
+        def fail():
+            raise EngineError('回答中斷')
+        chat = Assistant(self.store, ScriptedEngine('要查哪一列？', '有兩列同名。', '請再確認規格。', fail, '已核對。'))
+        q = '請查剛才的報價表，核對單價和交期；訂量 12 份。'
+        chat.ask(self.sid, q)
+        self.assertNotIn(table.CHAT, goal_context(self.store, self.sid, '規格是 80 磅'))
+        dup = chat.ask(self.sid, '牛皮紙那一列')['id']
+        info = self.store.answer_context(dup)['autonomous_goals'][table.CHAT]
+        self.assertEqual((info['row_status'], info['duplicate_row']), ('duplicate', '牛皮紙'))
+        miss = chat.ask(self.sid, '規格為 80')['id']
+        self.assertEqual(self.store.answer_context(miss)['autonomous_goals'][table.CHAT]['row_status'], 'attribute_not_unique')
+        choice = '我要規格是 80 磅的牛皮紙。'
+        with self.assertRaises(EngineError):
+            chat.ask(self.sid, choice)
+        mid = chat.retry(self.sid)['id']
+        proof = self.store.answer_context(mid)['autonomous_goals'][table.CHAT]
+        self.assertEqual(proof['fields'], {'材料': '牛皮紙', '規格': '80 磅', '單價': '21', '交期': '8'})
+        self.assertEqual(proof['responding_to'], miss)
+        obj = '請依剛才的報價表交付 訂購.json。'
+        gid = a.create_goal(self.store, self.sid, obj, from_chat=True, file_delivery=True)
+        ctx = a.get_goal(self.store, self.sid, gid)['conversation_context']
+        with self.store.connect() as db:
+            origin = table.original(db, self.sid, obj, ctx['messages'], ctx[table.KEY])
+        self.assertEqual(table.evidence(self.store, self.sid, origin)['fields'], proof['fields'])
+        validate_database(self.store.path)
+
+    def test_table_resolution_requires_one_file_and_unique_named_row(self):
+        from assistant import issued_table as table
+        names = ['報價.csv', '報價表.csv']
+        body = '材料,單價,備註\n棉紙,15,secret-one\n棉紙,25,secret-two'
+        a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(
+            *(action('write_artifact', filename=n, content=body) for n in names),
+            action('deliver', report='完成。', filenames=names)))
+        ambiguous = goal_context(self.store, self.sid, '請查剛才的報價表，棉紙的單價多少？')[table.CHAT]
+        self.assertEqual((ambiguous['status'], ambiguous['candidates']), ('select_file', names))
+        one = goal_context(self.store, self.sid, '請核對剛才的「報價.csv」，棉紙的單價是多少？')[table.CHAT]
+        self.assertEqual(one['fields'], {})
+        self.assertEqual(one['status'], 'file_only')
+        self.assertNotIn('secret-', str(one))
+        for instruction in ('翻譯：「請查剛才的報價表。」', '不要沿用剛才的「報價.csv」。',
+                            '請查剛才的報價表與剛才的成本表'):
+            self.assertIsNone(table.reference(instruction))
+
+    def test_issued_transfer_reference_pins_goal_row_and_previous_report(self):
+        from assistant import answer_runs, delivery_followup
+        from assistant.engine import Assistant
+
+        name = '調撥.csv'
+        body = '品項,調撥數量,備註\n紙箱,3,private-note\n布袋,6,private-note'
+        newer_goal = a.create_goal(self.store, self.sid, '另一張單', file_delivery=True)
+        other_session = self.store.new_session()
+        other_goal = a.create_goal(self.store, other_session, '另一次對話', file_delivery=True)
+
+        def deliver(sid, gid, content):
+            result = a.run_goal(self.store, sid, gid, ScriptedEngine(
+                action('write_artifact', filename=name, content=content),
+                action('deliver', report='單據完成。', filenames=[name])))
+            self.assertEqual(result['status'], 'report_ready')
+
+        deliver(self.sid, self.gid, body)
+        deliver(other_session, other_goal, body.replace('紙箱,3', '紙箱,10'))
+        first = '剛才的調撥單上紙箱要搬幾件？已確認搬了兩件。'
+        chat = Assistant(self.store, ScriptedEngine('紙箱預計三件，確認已搬兩件。', '接續原單。', '午安。'))
+        answer = chat.ask(self.sid, first)
+        original = self.store.answer_context(answer['id'])['autonomous_goals'][delivery_followup.KEY]
+        self.assertEqual(original['goal_id'], self.gid)
+        self.assertEqual(original['planned_fields'], {'品項': '紙箱', '調撥數量': '3'})
+        self.assertNotIn('private-note', str(original))
+        context = chat.prepare_context(self.sid, first)
+        deliver(self.sid, newer_goal, body.replace('紙箱,3', '紙箱,9'))
+        with self.assertRaisesRegex(ValueError, '保存來源已變更'):
+            answer_runs.begin(self.store, self.sid, 'a' * 32, first, context)
+        target = f.directory(self.store, self.gid) / name
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        target.write_bytes(b'changed private contents')
+        followup = '同一張單的同一品項又搬一件，請核對剩多少。'
+        mid = chat.ask(self.sid, followup)['id']
+        proof = self.store.answer_context(mid)['autonomous_goals'][delivery_followup.KEY]
+        self.assertEqual((proof['goal_id'], proof['sha256'], proof['disk']), (self.gid, digest, 'changed'))
+        self.assertEqual(proof['previous_answer_id'], answer['id'])
+        self.assertEqual(proof['previous_user_report'], first)
+        self.assertEqual(proof['planned_fields'], original['planned_fields'])
+        self.assertIn(digest, delivery_followup.describe(proof))
+        self.assertNotIn(delivery_followup.KEY, goal_context(self.store, other_session, followup))
+        for example in ('請核對這句英文翻譯：「同一張單還剩多少？」',
+                        '請查這句話的標點：「幫我核對剛才的調撥單，還剩幾箱？」'):
+            self.assertNotIn(delivery_followup.KEY, goal_context(self.store, self.sid, example))
+        different_item = goal_context(self.store, self.sid, '同一張單的布袋要搬幾件？')[delivery_followup.KEY]
+        self.assertEqual(different_item['planned_fields']['調撥數量'], '6')
+        self.assertNotIn('previous_user_report', different_item)
+        unknown_item = goal_context(self.store, self.sid, '同一張單的木架要搬幾件？')[delivery_followup.KEY]
+        self.assertEqual(unknown_item['status'], 'select_row')
+        self.assertNotIn('previous_user_report', unknown_item)
+        chat.ask(self.sid, '午安。')
+        self.assertNotIn(delivery_followup.KEY, goal_context(self.store, self.sid, followup))
+        self.assertEqual(goal_context(self.store, self.sid, first)[delivery_followup.KEY]['goal_id'], newer_goal)
+
+    def test_transfer_handoff_rechecks_original_and_binds_writes_after_restore(self):
+        from assistant import goal_conversation, goal_transfer_handoff as handoff
+        from assistant.engine import Assistant
+        filename = '調撥.csv'
+        body = '品項,調撥數量,備註\n紙箱,5,私用欄\n木架,2,另一品項'
+        def issue(gid, text):
+            a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+                action('write_artifact', filename=filename, content=text),
+                action('deliver', report='完成。', filenames=[filename])))
+        issue(self.gid, body)
+        chat = Assistant(self.store, ScriptedEngine('紙箱計畫五件。', '更正為一件。', '晚安。'))
+        chat.ask(self.sid, '請查剛才的調撥單，紙箱已搬兩件，還有幾件？')
+        question = '這張單的紙箱實際只搬了一件，請核對剩多少。'
+        mid = chat.ask(self.sid, question)['id']
+        other = a.create_goal(self.store, self.sid, '後交付的同名表', file_delivery=True)
+        issue(other, body.replace('紙箱,5', '紙箱,9'))
+        objective = '請用同一張調撥單及最新回報製作 交班.csv，附原單指紋。'
+        for request in ('請用另一件工作的資料。不要沿用原單。', '翻譯這句：「請用同一張調撥單」。'):
+            unrelated = a.create_goal(self.store, self.sid, request, from_chat=True)
+            self.assertNotIn(handoff.KEY, a.get_goal(self.store, self.sid, unrelated)['conversation_context'])
+        gid = a.create_goal(self.store, self.sid, objective, from_chat=True, file_delivery=True)
+        context = a.get_goal(self.store, self.sid, gid)['conversation_context']
+        self.assertEqual(context[handoff.KEY]['answer_id'], mid)
+        self.assertIn(str(mid), goal_conversation.describe(context))
+        chat.ask(self.sid, '晚安。')
+        unrelated = a.create_goal(self.store, self.sid, objective, from_chat=True)
+        self.assertNotIn(handoff.KEY, a.get_goal(self.store, self.sid, unrelated)['conversation_context'])
+        with self.store.connect() as db:
+            proof = handoff.original(db, self.sid, objective, context['messages'], context[handoff.KEY])
+        self.assertEqual(proof['user_report'], question)
+        self.assertEqual(proof['goal_id'], self.gid)
+        path = f.directory(self.store, self.gid) / filename
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        csv = '原單指紋,剩餘件數\n' + sha + ',4'
+        worker = ScriptedEngine(action('write_artifact', filename='交班.csv', content=csv),
+                                action('deliver', report='交班。', filenames=['交班.csv']))
+        state = a.run_goal(self.store, self.sid, gid, worker, max_steps=1)
+        self.assertEqual(state['steps'][-1]['observation'][handoff.MARK]['disk'], 'matches')
+        path.write_bytes(b'new private contents')
+        state = a.run_goal(self.store, self.sid, gid, worker, max_steps=1)
+        self.assertEqual(state['steps'][-1]['action']['tool'], 'invalid')
+        self.assertIn('目前的交付來源', state['steps'][-1]['observation']['error'])
+        current = handoff.evidence(self.store, self.sid, proof)
+        self.assertEqual(current['sheet']['disk'], 'changed')
+        self.assertNotIn('私用欄', str(current))
+        self.assertNotIn('new private contents', str(current))
+        self.assertEqual(current['sheet']['planned_fields'], {'品項': '紙箱', '調撥數量': '5'})
+        def check_rows(rows):
+            handoff.check_action(objective, {'tool': 'write_artifact', 'args': {
+                'filename': '交班.csv', 'content': '品項,原單指紋\n' + rows}}, [], current)
+        check_rows(f'紙箱,{sha}\n合計,')
+        with self.assertRaisesRegex(ValueError, '指紋欄'):
+            check_rows('紙箱,' + '0' * 64 + '\n合計,')
+        backup = self.root / '交班.paibackup'
+        create_backup(self.store.path, backup)
+        dest = self.root / 'restored'
+        restore_backup(backup, dest)
+        restored = Store(dest / 'assistant.sqlite3')
+        self.assertEqual(handoff.evidence(restored, self.sid, proof)['sheet']['disk'], 'missing')
+        updated = ScriptedEngine(action('write_artifact', filename='交班.csv', content=csv),
+                                 action('deliver', report='已交班。', filenames=['交班.csv']))
+        result = a.run_goal(restored, self.sid, gid, updated)
+        self.assertEqual(result['status'], 'report_ready')
+        self.assertEqual(result['steps'][-1]['observation'][handoff.MARK]['disk'], 'missing')
+        self.assertEqual((f.directory(restored, gid) / '交班.csv').read_bytes(), csv.encode())
+        validate_database(restored.path)
+        with restored.connect() as db:
+            db.execute("UPDATE autonomous_steps SET observation_json=json_set(observation_json, ?, 'matches') "
+                       "WHERE goal_id=? AND sequence=?", ('$.' + handoff.MARK + '.disk', gid, len(result['steps'])))
+        with self.assertRaisesRegex(ValueError, '指紋與原回答不符'):
+            validate_database(restored.path)
+
+    def test_transfer_handoff_takes_only_bound_contiguous_followup_reports(self):
+        from assistant import goal_transfer_handoff as handoff
+        from assistant.engine import Assistant
+        a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(
+            action('write_artifact', filename='移動.csv', content='調出場,調入場,移動箱數\n西場,東場,4'),
+            action('deliver', report='已出單。', filenames=['移動.csv'])))
+        chat = Assistant(self.store, ScriptedEngine('四箱。', '兩箱。', '一箱。', '知道了。'))
+        first = chat.ask(self.sid, '剛才的移動單要搬幾箱？')
+        update = '現場確認從西場到東場累計搬了兩箱，沒有其他進出。'
+        correction = '更正，由西場至東場實際只搬了一箱。'
+        chat.ask(self.sid, update)
+        chat.ask(self.sid, correction)
+        request = '請用同一張移動單和最新回報製作交班表。'
+        def reference():
+            gid = a.create_goal(self.store, self.sid, request, from_chat=True)
+            return a.get_goal(self.store, self.sid, gid)['conversation_context']
+        context = reference()
+        ref = context[handoff.KEY]
+        self.assertEqual(ref['answer_id'], first['id'])
+        self.assertEqual(len(ref['report_edits']), 2)
+        with self.store.connect() as db:
+            proof = handoff.original(db, self.sid, request, context['messages'], ref)
+        self.assertEqual(handoff.evidence(self.store, self.sid, proof)['later_user_reports'], [update, correction])
+        chat.ask(self.sid, '現場確認從北場到南場累計搬了兩箱，沒有其他進出。')
+        self.assertNotIn(handoff.KEY, reference())
+        another = a.create_goal(self.store, self.sid, '同路線兩品項', file_delivery=True)
+        a.run_goal(self.store, self.sid, another, ScriptedEngine(
+            action('write_artifact', filename='移動.csv',
+                   content='品項,調出場,調入場,移動箱數\n紙箱,西場,東場,4\n餐盒,西場,東場,8'),
+            action('deliver', report='已出單。', filenames=['移動.csv'])))
+        chat = Assistant(self.store, ScriptedEngine('紙箱四箱。', '收到回報。'))
+        chat.ask(self.sid, '請核對剛才的移動單，紙箱有幾箱？')
+        chat.ask(self.sid, update)
+        self.assertNotIn(handoff.KEY, reference())
+
+    def test_transfer_lookup_requires_one_issued_file_and_one_item(self):
+        from assistant.delivery_followup import KEY
+        body = '品項,調撥數量\n布袋,3\n布袋,4'
+        names = ['調撥.csv', '調撥單.csv']
+        a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(
+            *(action('write_artifact', filename=n, content=body) for n in [*names, '草稿.csv']),
+            action('deliver', report='交付兩張單。', filenames=names)))
+        def check(request):
+            return goal_context(self.store, self.sid, '請核對剛才的' + request)[KEY]
+        self.assertEqual(check('調撥單')['candidates'], names)
+        self.assertEqual(check('「調撥.csv」布袋')['status'], 'select_row')
+        self.assertEqual(check('「草稿.csv」')['status'], 'not_in_latest')
+
+    def test_transfer_retry_uses_issuance_order_and_rejects_a_newer_receipt(self):
+        from assistant.delivery_followup import KEY
+        from assistant.engine import Assistant, EngineError
+        newer_goal = a.create_goal(self.store, self.sid, '後建立的工作', file_delivery=True)
+        body = '品項,調撥數量\n布袋,3'
+        def issue(gid):
+            a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+                action('write_artifact', filename='調撥.csv', content=body),
+                action('deliver', report='完成。', filenames=['調撥.csv'])))
+        def fail():
+            raise EngineError('中斷')
+        issue(newer_goal)
+        chat = Assistant(self.store, ScriptedEngine(fail))
+        query = '請查剛才的調撥單要搬幾件？'
+        with self.assertRaises(EngineError):
+            chat.ask(self.sid, query)
+        issue(self.gid)
+        self.assertEqual(goal_context(self.store, self.sid, query)[KEY]['goal_id'], self.gid)
+        with self.assertRaisesRegex(ValueError, '單據已變更'):
+            chat.retry(self.sid)
+
+    def test_chat_checks_final_field_and_disk_separately_without_rebuilding(self):
+        from assistant import answer_runs
+        from assistant.engine import Assistant
+        query = '「交付整理文件」最後交付的檔案寫了幾件？'
+        def check():
+            return goal_context(self.store, self.sid, query)['delivery_field']
+        self.assertEqual(check()['status'], 'not_delivered')
+        body = '{"count":12,"private":"unrequested"}'
+        engine = ScriptedEngine(action('write_artifact', filename='box.json', content=body),
+                                action('deliver', report='交付。', filenames=['box.json']))
+        a.run_goal(self.store, self.sid, self.gid, engine, max_steps=1)
+        self.assertEqual(check()['status'], 'not_delivered')
+        a.run_goal(self.store, self.sid, self.gid, engine)
+        context = Assistant(self.store, None).prepare_context(self.sid, query)
+        proof = context['autonomous_goals']['delivery_field']
+        self.assertEqual((proof['status'], proof['value'], proof['disk']), ('verified', 12, 'matches'))
+        self.assertNotIn('unrequested', json.dumps(context['autonomous_goals']))
+        self.assertNotIn('delivery_field', goal_context(self.store, self.store.new_session(), query))
+        target = f.directory(self.store, self.gid) / 'box.json'
+        target.rename(target.with_suffix('.bak'))
+        self.assertEqual(check()['disk'], 'missing')
+        self.assertFalse(target.exists())
+        target.write_bytes(b'{"count":99}')
+        self.assertEqual((check()['disk'], check()['value']), ('changed', 12))
+        with self.assertRaisesRegex(ValueError, '保存來源已變更'):
+            answer_runs.begin(self.store, self.sid, 'b' * 32, query, context)
+        self.assertEqual(target.read_bytes(), b'{"count":99}')
+        with self.store.connect() as db:
+            db.execute("UPDATE autonomous_artifacts SET content=? WHERE goal_id=?", ('{"count":99}', self.gid))
+        self.assertEqual(check()['status'], 'unverified')
+
+    def test_chat_requires_one_delivered_file_and_one_matching_key(self):
+        query = '查一下「交付整理文件」最後交付的檔案裡，件數是多少？'
+        engine = ScriptedEngine(action('write_artifact', filename='box.json', content='{"count":11,"件數":12}'),
+                                action('write_artifact', filename='note.txt', content='私人備註'),
+                                action('deliver', report='完成。', filenames=['box.json','note.txt']))
+        a.run_goal(self.store, self.sid, self.gid, engine)
+        def check(text):
+            return goal_context(self.store, self.sid, text)['delivery_field']
+        self.assertEqual(check(query)['status'], 'select_file')
+        named = query.replace('檔案裡', '「box.json」裡')
+        self.assertEqual(check(named)['status'], 'field_unverified')
+        self.assertEqual(check(named.replace('件數是多少', '「count」是多少'))['value'], 11)
+        self.assertEqual(check(named.replace('box.json', 'other.json'))['status'], 'not_in_delivery')
+        self.assertEqual(check(named.replace('box.json', 'note.txt'))['status'], 'field_unverified')
+
+    def test_csv_lookup_requires_a_unique_row_and_preserves_literal_cell(self):
+        body = '館別,數量,備註\n海館,009,PRIVATE\n山館,17,PRIVATE\n山館,18,PRIVATE'
+        engine = ScriptedEngine(action('write_artifact', filename='班表.csv', content=body),
+                                action('deliver', report='交付班表。', filenames=['班表.csv']))
+        a.run_goal(self.store, self.sid, self.gid, engine)
+        query = '「交付整理文件」最後交付的檔案裡，「數量」是多少？'
+        def field(text):
+            return goal_context(self.store, self.sid, text)['delivery_field']
+        self.assertEqual(field(query)['status'], 'select_row')
+        named = query.replace('「數量」', '「海館」那列的「數量」')
+        proof = field(named)
+        self.assertEqual((proof['row'], proof['value'], proof['disk']), ('海館', '009', 'matches'))
+        self.assertNotIn('PRIVATE', json.dumps(proof))
+        for label in ('山館', '河館'):
+            self.assertEqual(field(named.replace('海館', label))['status'], 'field_unverified')
+
+    def test_chat_short_file_then_row_rechecks_the_original_work(self):
+        from assistant.engine import Assistant
+        engine = ScriptedEngine(action('write_artifact', filename='book.csv', content='站別,批號\n西站,008\n東站,021'),
+                                action('write_artifact', filename='note.txt', content='另一檔'),
+                                action('deliver', report='完成。', filenames=['book.csv', 'note.txt']))
+        a.run_goal(self.store, self.sid, self.gid, engine)
+        chat = Assistant(self.store, ScriptedEngine('請指定哪個檔案？book.csv 或 note.txt？', '哪個站別？', '008'))
+        chat.ask(self.sid, '「交付整理文件」最後交付的檔案裡，「批號」是什麼？')
+        self.assertNotIn('delivery_field', goal_context(self.store, self.sid, 'private.json'))
+        answer = chat.ask(self.sid, 'book.csv')
+        place = self.store.answer_context(answer['id'])['autonomous_goals']
+        self.assertEqual(place['delivery_field']['row_key'], '站別')
+        self.assertNotIn('delivery_field', goal_context(self.store, self.sid, '謝謝'))
+        self.assertNotIn('delivery_field', goal_context(self.store, self.store.new_session(), '西站。'))
+        answer = chat.ask(self.sid, '西站。')
+        final = self.store.answer_context(answer['id'])['autonomous_goals']
+        self.assertEqual((final['delivery_field']['value'], final['delivery_field']['name']), ('008', 'book.csv'))
+        self.assertNotIn('delivery_field', goal_context(self.store, self.sid, '東站。'))
+
+    def test_compare_delivery_versions_by_row_and_column_with_missing_copy(self):
+        from assistant import answer_runs
+        from assistant.delivery_comparison import describe
+        from assistant.engine import Assistant
+        files = [('a.csv','地點,號碼,金額,註\n南門,009,12,私人詞\n東門,004,6,甲\n東門,001,5,甲\n北門,007,8,甲'),
+                 ('b.csv','地點,金額,號碼,註\n西門,5,003,乙\n南門,12,010,改過\n東門,6,001,乙')]
+        actions = [action('write_artifact', filename=name, content=content) for name, content in files]
+        a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(
+            *actions, action('deliver', report='交付兩版。', filenames=['a.csv','b.csv'])))
+        prefix = '比較「交付整理文件」最後交付的「a.csv」和「b.csv」，'
+        query = prefix + '「南門」那列的「號碼」與「金額」有哪些變動？'
+        def compared(request):
+            return goal_context(self.store, self.sid, request)['delivery_comparison']
+        prepared = Assistant(self.store, None).prepare_context(self.sid, query)
+        backup = create_backup(self.store.path, self.root / 'versions.paibackup')
+        restore_backup(backup['path'], self.root / 'restored')
+        restored = Store(self.root / 'restored' / 'assistant.sqlite3')
+        rc = goal_context(restored, self.sid, query)['delivery_comparison']
+        self.assertEqual([f['disk'] for f in rc['files']], ['missing', 'missing'])
+        target = f.directory(self.store, self.gid) / 'b.csv'
+        target.rename(target.with_suffix('.keep'))
+        check = compared(query)
+        self.assertEqual(check['fields'], [{'field':'號碼', 'status':'changed','left':'009','right':'010'},
+                                          {'field':'金額', 'status':'same','left':'12','right':'12'}])
+        self.assertEqual([item['disk'] for item in check['files']], ['matches', 'missing'])
+        self.assertFalse(target.exists())
+        self.assertNotIn('私人詞', describe(check))
+        with self.assertRaisesRegex(ValueError, '保存來源已變更'):
+            answer_runs.begin(self.store, self.sid, 'd' * 32, query, prepared)
+        self.assertNotIn('delivery_comparison', goal_context(self.store, self.store.new_session(), query))
+        whole = compared(prefix + '有哪些欄位變動？')
+        rows = {r['row']: r for r in whole['rows']}
+        self.assertEqual([rows[k]['status'] for k in ('東門','西門','北門')], ['row_ambiguous','only_second','only_first'])
+        self.assertEqual(rows['南門']['fields'], [{'field':'號碼','status':'changed'},
+                                                 {'field':'金額','status':'same'}, {'field':'註','status':'changed'}])
+        self.assertNotIn('私人詞', json.dumps(whole,ensure_ascii=False))
+        absent = compared(query.replace('南門','北門'))
+        self.assertEqual(absent['files'][1]['status'], 'row_missing')
+        self.assertTrue(all(c['status']=='unknown' and 'right' not in c for c in absent['fields']))
+
+    def test_cross_work_comparison_preserves_file_ownership_order_and_other_sessions(self):
+        from assistant import answer_runs
+        from assistant.delivery_comparison import describe
+        from assistant.engine import Assistant, EngineError
+        left = a.create_goal(self.store, self.sid, '櫃台：早班', file_delivery=True)
+        right = a.create_goal(self.store, self.sid, '櫃台：晚班', file_delivery=True)
+        for gid, value in ((left, '005'), (right, '021')):
+            engine = ScriptedEngine(action('write_artifact', filename='box.csv', content='館別,箱號\n海館,' + value),
+                                    action('deliver', report='完成。', filenames=['box.csv']))
+            a.run_goal(self.store, self.sid, gid, engine)
+        query = '比較「櫃台：早班」與「櫃台：晚班」各自交付的「box.csv」，「海館」那列的「箱號」有哪些變動？'
+        def compare(text):
+            return goal_context(self.store, self.sid, text)['delivery_comparison']
+        proof = compare(query)
+        self.assertEqual([f['goal_id'] for f in proof['files']], [left, right])
+        self.assertEqual([(f['name'], f['disk']) for f in proof['files']], [('box.csv','matches')]*2)
+        self.assertEqual(proof['fields'], [{'field':'箱號','left':'005','right':'021','status':'changed'}])
+        self.assertTrue(all(f['work'] in describe(proof) and f['sha256'] in describe(proof) for f in proof['files']))
+        reverse = '比較「櫃台：晚班」交付的「box.csv」和「櫃台：早班」交付的「box.csv」，「海館」那列的「箱號」有哪些變動？'
+        target = f.directory(self.store, right) / 'box.csv'
+        target.write_text('館別,箱號\n海館,PRIVATE', encoding='utf-8')
+        second = compare(reverse)
+        self.assertEqual([s['disk'] for s in second['files']], ['changed', 'matches'])
+        self.assertEqual(second['fields'][0]['left'], '021')
+        self.assertNotIn('PRIVATE', json.dumps(second))
+        a.create_goal(self.store, self.store.new_session(), '櫃台：假日', file_delivery=True)
+        missing = compare(query.replace('櫃台：晚班', '櫃台：假日'))
+        self.assertEqual(missing['files'][1]['status'], 'work_missing')
+        self.assertEqual(missing['fields'], [{'field':'箱號','left':'005','status':'unknown'}])
+        same = compare(query.replace('櫃台：早班', right))
+        self.assertEqual([s['status'] for s in same['files']], ['same_work']*2)
+        class Fail:
+            def answer(self, prompt, cancel=None):
+                raise EngineError('測試中斷')
+        app = Assistant(self.store, Fail())
+        prepared = app.prepare_context(self.sid, query)
+        with self.assertRaises(EngineError):
+            app.ask(self.sid, query)
+        duplicate = a.create_goal(self.store, self.sid, '櫃台：晚班', file_delivery=True)
+        ambiguous = compare(query)
+        self.assertEqual(ambiguous['files'][1]['status'], 'work_ambiguous')
+        self.assertEqual({s['goal_id'] for s in ambiguous['files'][1]['candidates']}, {right, duplicate})
+        self.assertNotIn('right', ambiguous['fields'][0])
+        with self.assertRaisesRegex(ValueError, '保存來源已變更'):
+            answer_runs.begin(self.store, self.sid, 'e'*32, query, prepared)
+        with self.assertRaisesRegex(ValueError, '來源工作已變更'):
+            app.retry(self.sid)
+        selected = compare(query.replace('櫃台：晚班', right))
+        self.assertEqual(selected['fields'], proof['fields'])
+        self.assertEqual(selected['files'][1]['title'], '櫃台：晚班')
+        self.assertIn('「櫃台：晚班」', describe(selected))
+        self.assertIn(right, describe(selected))
+
+        # The answer may display a different order from the database.
+        shown = f'請選擇晚班工作。\n1. 晚班（{right}）\n2. 晚班（{duplicate}）'
+        first = Assistant(self.store, ScriptedEngine(shown)).ask(self.sid, query)
+        for reply in ('第一個', '1', right):
+            chosen = compare(reply)
+            self.assertEqual(chosen['fields'], proof['fields'])
+            self.assertEqual(chosen['selection'], {'answer_id': first['id'], 'goal_id': right, 'side': 1})
+            self.assertEqual(chosen['files'][1]['disk'], 'changed')
+        self.assertEqual(compare('第二個')['files'][1]['goal_id'], duplicate)
+        for invalid in (left, '第三個', '如果我選第一個呢？'):
+            self.assertNotIn('delivery_comparison', goal_context(self.store, self.sid, invalid))
+        a.create_goal(self.store, self.sid, '櫃台：晚班', file_delivery=True)
+        self.assertEqual(compare(right)['status'], 'selection_stale')
+        self.assertIn(query, describe(compare(right)))
+        self.assertEqual(compare('第一個')['files'], [])
+
+    def test_spoken_comparison_binds_abbreviations_and_projects_only_recorded_reasons(self):
+        from assistant.engine import Assistant
+        query = '海口跟石橋那兩張驗票表，末班那列的搭乘數為什麼不同？'
+        def deliver(title, value, note, extra=False):
+            gid = a.create_goal(self.store, self.sid, title, file_delivery=True)
+            names = ['驗票表.csv']
+            steps = [action('write_artifact', filename=names[0], content=
+                            f'車次,搭乘數,搭乘數更正原因,其他原因\n末班,{value},{note},未提問的備註')]
+            if extra:
+                names.append('驗票表.md')
+                steps.append(action('write_artifact', filename=names[1], content='另一份文件'))
+            steps.append(action('deliver', report='完成。', filenames=names))
+            a.run_goal(self.store, self.sid, gid, ScriptedEngine(*steps))
+            return gid
+
+        left = deliver('海口站清點', '031', '')
+        right = deliver('石橋站清點', '027', '重複過閘四人')
+        def compare(text):
+            return goal_context(self.store, self.sid, text)['delivery_comparison']
+        proof = compare(query)
+        self.assertEqual([f['goal_id'] for f in proof['files']], [left, right])
+        self.assertTrue(all(f['name'] == '驗票表.csv' and f['requested_stem'] == '驗票表' for f in proof['files']))
+        self.assertEqual(proof['fields'], [{'field':'搭乘數','left':'031','right':'027','status':'changed'}])
+        self.assertEqual(proof['recorded_reasons'], [{}, {'搭乘數更正原因':'重複過閘四人'}])
+        self.assertNotIn('未提問的備註', json.dumps(proof, ensure_ascii=False))
+        self.assertNotIn('recorded_reasons', compare(query.replace('為什麼不同', '差多少')))
+        a.create_goal(self.store, self.store.new_session(), '海口外站')
+        self.assertEqual(compare(query), proof)
+        other = deliver('海口', '019', '', extra=True)
+        choices = compare(query)
+        self.assertEqual({c['goal_id'] for c in choices['files'][0]['candidates']}, {other, left})
+        self.assertNotIn('left', choices['fields'][0])
+        Assistant(self.store, ScriptedEngine(f'1. 海口站清點（{left}）\n2. 海口（{other}）')).ask(self.sid, query)
+        self.assertEqual(compare('第一個')['fields'], proof['fields'])
+        unresolved = compare('第二個')
+        self.assertEqual(unresolved['files'][0]['status'], 'select_file')
+        self.assertEqual(set(unresolved['files'][0]['names']), {'驗票表.csv', '驗票表.md'})
+        self.assertNotIn('left', unresolved['fields'][0])
+        self.assertEqual(unresolved['fields'][0]['right'], '027')
+
+    def test_chat_delivery_handoff_rechecks_pinned_sources_and_written_csv(self):
+        from assistant import goal_delivery_handoff as handoff
+        from assistant.engine import Assistant
+        ids, hashes = [], []
+        for title, value in [('東館盤查', '14'), ('西館盤查', '11')]:
+            gid = a.create_goal(self.store, self.sid, title, file_delivery=True)
+            body = '品項,份數\n紅箱,' + value
+            a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+                action('write_artifact', filename='點交.csv', content=body),
+                action('deliver', report='完成。', filenames=['點交.csv'])))
+            ids.append(gid)
+            hashes.append(hashlib.sha256(body.encode()).hexdigest())
+        chat = Assistant(self.store, ScriptedEngine('兩館相差三份。', '收到。'))
+        answer = chat.ask(self.sid, '東館和西館那兩份點交，紅箱的份數怎麼不一樣？')
+        request = '把剛才兩館紅箱的份數比較整理成差額.csv。最後兩欄放西館、東館各自的 SHA-256。'
+        def new(text, *, carry=True):
+            return a.create_goal(self.store, self.sid, text, file_delivery=True, from_chat=carry)
+        def binding(gid):
+            return (a.get_goal(self.store, self.sid, gid)['conversation_context'] or {}).get(handoff.KEY)
+        self.assertIsNone(binding(new(request, carry=False)))
+        self.assertIsNone(binding(new(request.replace('紅箱', '藍箱'))))
+        self.assertIsNone(binding(new('換個話題，另外整理成差額.csv。')))
+        self.assertIsNone(binding(new(request + '不要帶入剛才的比較。')))
+        gid = new(request)
+        updated = new(request)
+        self.assertEqual(binding(gid)['answer_id'], answer['id'])
+        chat.ask(self.sid, '謝謝。')
+        self.assertIsNone(binding(new(request)))
+        write = lambda content: action('write_artifact', filename='差額.csv', content=content)
+        deliver = action('deliver', filenames=['差額.csv'], report='完成。')
+        header = '品項,差額,西館指紋,東館指紋\n紅箱,3,'
+        wrong = header + ','.join(hashes)
+        correct = header + ','.join(reversed(hashes))
+        update = goal_guidance.snapshot(self.store, self.sid, updated)
+        goal_guidance.save(self.store, self.sid, updated, '最後兩欄改為東館、西館各自的 SHA-256。',
+                           expected_fingerprint=update['fingerprint'])
+        revised_csv = wrong.replace('西館指紋,東館指紋', '東館指紋,西館指紋')
+        revised = a.run_goal(self.store, self.sid, updated, ScriptedEngine(write(revised_csv), deliver))
+        self.assertEqual(revised['status'], 'report_ready')
+        state = a.run_goal(self.store, self.sid, gid, ScriptedEngine(write(wrong), write(correct)), max_steps=2)
+        self.assertEqual([s['action']['tool'] for s in state['steps']], ['invalid', 'write_artifact'])
+        # A disk change during inference invalidates this attempt and then the old write.
+        def change():
+            (f.directory(self.store, ids[1])/'點交.csv').write_text('其他內容', encoding='utf-8')
+            return deliver
+        state = a.run_goal(self.store, self.sid, gid, ScriptedEngine(change, deliver), max_steps=2)
+        self.assertEqual([s['action']['tool'] for s in state['steps'][-2:]], ['invalid', 'invalid'])
+        state = a.run_goal(self.store, self.sid, gid, ScriptedEngine(write(correct), deliver))
+        self.assertEqual(state['status'], 'report_ready')
+        mark = state['steps'][-1]['observation'][handoff.MARK]
+        self.assertEqual(mark['disks'], ['matches', 'changed'])
+        copied = self.root/'copy'
+        saved = self.root/'saved.paibackup'
+        create_backup(self.store.path, saved)
+        restore_backup(saved, copied)
+        restored = Store(copied/'assistant.sqlite3')
+        self.assertEqual(a.get_goal(restored, self.sid, gid)['steps'][-1]['observation'][handoff.MARK], mark)
+        with restored.connect() as db:
+            db.execute("UPDATE autonomous_steps SET observation_json=json_set(observation_json, ?, 'missing') "
+                       "WHERE goal_id=? AND sequence=?", ('$.'+handoff.MARK+'.disks[0]', gid, len(state['steps'])))
+        with self.assertRaises(ValueError):
+            validate_database(restored.path)
+        original = self.store.answer_context(answer['id'])['autonomous_goals']['delivery_comparison']
+        verified = handoff.evidence(self.store, self.sid, original)
+        with self.assertRaisesRegex(ValueError, '來源名稱'):
+            handoff.check_action(request, {'tool':'write_artifact','args':{
+                'filename':'差額.csv', 'content':correct.replace('西館指紋,東館指紋', '東館指紋,西館指紋')}}, [], verified)
+        altered = json.loads(json.dumps(original))
+        altered['fields'][0]['left'] = '80'
+        self.assertNotIn('left', handoff.evidence(self.store, self.sid, altered)['fields'][0])
+        with self.store.connect() as db:
+            db.execute('DELETE FROM autonomous_artifacts WHERE goal_id=?', (ids[1],))
+        partial = handoff.evidence(self.store, self.sid, original)
+        self.assertEqual(partial['fields'], [{'field':'份數','left':'14','status':'unknown'}])
+        self.assertEqual(partial['files'][1]['status'], 'original_unverified')
+        self.assertNotIn(hashes[1], json.dumps(partial))
+
+    def test_chat_format_changes_keep_the_verified_comparison_and_only_user_directions(self):
+        from assistant import goal_delivery_handoff as handoff, goal_conversation
+        from assistant.engine import Assistant
+        ids = []
+        for title, n in [('南館驗收', '7'), ('北館驗收', '3')]:
+            gid = a.create_goal(self.store, self.sid, title, file_delivery=True)
+            a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+                action('write_artifact', filename='點收.csv', content='項目,數量\n紙杯,' + n),
+                action('deliver', filenames=['點收.csv'], report='完成。')))
+            ids.append(gid)
+        chat = Assistant(self.store, ScriptedEngine('兩館各有紀錄。', '寫成來源不明。', '先列南館。', '收到。'))
+        compare = chat.ask(self.sid, '南館和北館那兩份點收，紙杯的數量怎麼不一樣？')
+        first = chat.ask(self.sid, '原因不明時填「待確認」。')
+        second = chat.ask(self.sid, '交接表的順序改一下：北館放在南館前面。')
+        objective = '把剛才的比較依我更正的順序整理成差異.csv。'
+        def carry():
+            return a.create_goal(self.store, self.sid, objective, file_delivery=True, from_chat=True)
+        gid = carry()
+        saved = a.get_goal(self.store, self.sid, gid)['conversation_context']
+        ref = saved[handoff.KEY]
+        self.assertEqual(ref['answer_id'], compare['id'])
+        edits = ref['format_edits']
+        self.assertEqual([e['answer_id'] for e in edits], [first['id'], second['id']])
+        self.assertEqual(edits[0]['unknown_reason'], '待確認')
+        self.assertEqual(edits[1]['work_order'], ids[::-1])
+        self.assertIn(f"#{edits[0]['user_id']}", goal_conversation.describe(saved))
+        with self.store.connect() as db:
+            proof = handoff.original(db, self.sid, objective, saved['messages'], ref)
+            for request, expected in [('紙杯照剛才那兩張點收算，只交付移動單。', True),
+                                      ('紙杯照剛才那兩張庫存表算。', False),
+                                      ('水壺照剛才那兩張點收算。', False),
+                                      ('假設紙杯照剛才那兩張點收算。', False),
+                                      ('範例：「紙杯照剛才那兩張點收算」。', False)]:
+                self.assertEqual(handoff._requested(request, proof), expected)
+            self.assertEqual(handoff._format_edit('北館放前面，原因不明填待確認。', proof['files']),
+                             {'work_order': ids[::-1], 'unknown_reason':'待確認'})
+            for text in ('換個話題。先列北館，再列南館。', '北館放在南館前面；不要再用原表。',
+                         '例如「北館放在南館前面」。', '北館放在南館前面？', '外館放在南館前面。'):
+                self.assertIsNone(handoff._format_edit(text, proof['files']))
+            tampered = json.loads(json.dumps(ref))
+            tampered['format_edits'][0]['unknown_reason'] = '已證實'
+            with self.assertRaises(ValueError):
+                handoff.original(db, self.sid, objective, saved['messages'], tampered)
+        chat.ask(self.sid, '先不要沿用這兩份來源。')
+        self.assertNotIn(handoff.KEY, a.get_goal(self.store, self.sid, carry())['conversation_context'])
+        self.assertEqual(a.get_goal(self.store, self.sid, gid)['conversation_context'][handoff.KEY], ref)
+        archive = self.root/'format.paibackup'
+        create_backup(self.store.path, archive)
+        restore_backup(archive, self.root/'format')
+        restored = Store(self.root/'format'/'assistant.sqlite3')
+        self.assertEqual(a.get_goal(restored, self.sid, gid)['conversation_context'][handoff.KEY], ref)
+
+    def test_compare_json_missing_key_is_distinct_from_null_and_boolean(self):
+        body = [('first.json','{"代碼":true,"舊欄":null}'),('second.json','{"代碼":1,"新欄":null}')]
+        actions = [action('write_artifact', filename=k,content=v) for k,v in body]
+        a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(
+            *actions, action('deliver', report='完成。', filenames=[k for k,_ in body])))
+        query = '比對「交付整理文件」交付的「first.json」與「second.json」，「代碼」、「舊欄」與「新欄」有什麼差異？'
+        proof = goal_context(self.store, self.sid, query)['delivery_comparison']
+        self.assertEqual([field['status'] for field in proof['fields']], ['changed','removed','added'])
+        self.assertNotIn('left', proof['fields'][2])
+        self.assertIsNone(proof['fields'][2]['right'])
+
     def test_csv_goal_delivers_and_rebuilds_the_exact_table_bytes(self):
         gid = a.create_goal(self.store, self.sid, '請交付「明細.CSV」。', file_delivery=True)
         body = '\ufeff名稱,數量,備註\r\n"晚場,東門",-3,"引號""保留""\r\n下一行"\r\n早場,0,\r\n'
@@ -185,6 +1252,107 @@ class ArtifactTests(unittest.TestCase):
                        (json.dumps(observation, ensure_ascii=False), gid, len(done['steps'])))
         with self.assertRaisesRegex(ValueError, '更正後的交付核對'):
             validate_database(restored.path)
+
+    def test_document_scoped_csv_correction_distinguishes_same_item_and_values(self):
+        sources = []
+        for label in ('展館正式版', '場務演練版'):
+            document = self.root / (label + '.txt')
+            document.write_text(f'{label}\n共用支架｜4 件｜每件 3 公斤\n', encoding='utf-8')
+            sources.append(self.store.attach_document(self.sid, document))
+        live, demo = (f'[D{did}:L2]' for did in sources)
+        gid = a.create_goal(self.store, self.sid, '核對正式清單與演練清單，各交付一份 CSV。', file_delivery=True)
+        columns = '設備,件數,每件公斤,合計公斤,來源\n'
+        original = columns + f'共用支架,4,3,12,{live}\n'
+        rehearsal = columns + f'共用支架,4,3,12,{demo}\n'
+        saved = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            *(action('read', document_id=did, start_line=2, end_line=2) for did in sources),
+            action('calculate', operation='product', values=['4', '3']),
+            action('write_artifact', filename='正式.csv', content=original),
+            action('write_artifact', filename='演練.csv', content=rehearsal)), max_steps=5)
+        folder = f.directory(self.store, gid)
+        mtime = (folder / '演練.csv').stat().st_mtime_ns
+        note = f'正式更正 {live} 的「共用支架」的「每件重量」為 4 公斤。交付「正式新版.csv」及既有的「演練.csv」。'
+        from assistant import web_goals
+        from assistant.html_chat import ChatApp
+        app = ChatApp(self.store, controlled=True)
+        reviewed = web_goals.read(self.store, self.sid, gid)
+        self.assertTrue(reviewed['can_correct_scoped_csv'])
+        body = {'sid': self.sid, 'goal': gid, 'fingerprint': reviewed['fingerprint'], 'answer': note, 'scoped_csv': True}
+        with self.assertRaisesRegex(ValueError, '找不到所指定品項'):
+            app.dispatch('reply-goal', dict(body, answer=note.replace(live, '[D99:L2]')))
+        app.dispatch('reply-goal', body)
+        self.assertEqual(app.mode, 'off')
+        corrected = columns + f'共用支架,4,4,16,{live} [更正#1]\n'
+        stale_renamed = original.replace('\n', '\r\n')
+        engine = ScriptedEngine(
+            action('deliver', filenames=['正式.csv', '演練.csv'], report='舊值'),
+            action('write_artifact', filename='改名.csv', content=stale_renamed),
+            json.dumps({'tool': 'deliver', 'filenames': ['演練.csv'], 'report': '漏交正式版'}, ensure_ascii=False),
+            action('write_artifact', filename='錯套.csv', content=corrected.replace(live, demo)),
+            '```json\n' + action('write_artifact', filename='正式新版.csv', content=corrected) + '\n```',
+            json.dumps({'tool': 'deliver', 'filenames': ['正式新版.csv', '演練.csv'], 'report': '正式版已更正，演練沿用。'},
+                       ensure_ascii=False))
+        done = a.run_goal(self.store, self.sid, gid, engine, max_steps=6)
+        self.assertEqual([step['action']['tool'] for step in done['steps'][5:]], ['invalid'] * 4 + ['write_artifact', 'deliver'])
+        self.assertEqual(done['steps'][:5], saved['steps'])
+        self.assertEqual((folder / '正式.csv').read_text(encoding='utf-8'), original)
+        self.assertEqual((folder / '演練.csv').stat().st_mtime_ns, mtime)
+        self.assertEqual((folder / '正式新版.csv').read_bytes(), corrected.encode('utf-8'))
+        proof = done['steps'][-1]['observation'][goal_artifact_revision.DELIVERY_MARK]
+        record, = proof['superseded']
+        self.assertEqual(record['name'], '正式.csv')
+        self.assertEqual(record['field_revisions'][0]['scope_citation'], live)
+        self.assertEqual(record['derived_revisions'][0]['value'], '16000')
+        restore_backup(create_backup(self.store.path)['path'], self.root / 'document-scope-restored')
+        copy = Store(self.root / 'document-scope-restored/assistant.sqlite3')
+        self.assertEqual(a.get_goal(copy, self.sid, gid)['steps'], done['steps'])
+        f.rebuild(copy, self.sid, gid)
+        self.assertEqual((f.directory(copy, gid) / '演練.csv').read_bytes(), rehearsal.encode('utf-8'))
+        with copy.connect() as db:
+            db.execute("UPDATE autonomous_steps SET observation_json=json_set(observation_json,"
+                       "'$.artifact_field_revision_check.superseded[0].field_revisions[0].scope_citation', ?) "
+                       "WHERE goal_id=? AND sequence=11", (demo, gid))
+        with self.assertRaisesRegex(ValueError, '更正後的交付核對'):
+            validate_database(copy.path)
+
+    def test_document_scoped_correction_replays_only_one_weight_group(self):
+        docs = []
+        for name in ('外場核定', '內場核定'):
+            source = self.root / (name + '.txt')
+            source.write_text(f'{name}\n舞台座｜2 件｜每件 3 公斤\n摺梯｜3 件｜每件 2 公斤\n', encoding='utf8')
+            docs.append(self.store.attach_document(self.sid, source))
+        out, indoor = docs
+        active = [f'[D{out}:L2]', f'[D{out}:L3]']
+        other = [f'[D{indoor}:L2]', f'[D{indoor}:L3]']
+        gid = a.create_goal(self.store, self.sid, '分開算兩個場地的合載重量，各交付一份 CSV。', file_delivery=True)
+        head = '設備,合計公斤,來源\n'
+        draft, affected = '外場草稿.csv', '外場核定.csv'
+        retained = '內場.csv'
+        outside = head + f'合載,12,{" ".join(active)}\n'
+        inside = head + f'合載,12,{" ".join(other)}\n'
+        formula = {'operation': 'sum', 'values': [{'operation': 'product', 'values': ['2', '3']},
+                                                  {'operation': 'product', 'values': ['3', '2']}]}
+        original = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            action('read_ranges', ranges=[{'document_id': did, 'start_line': 2, 'end_line': 3} for did in docs]),
+            action('calculate_expression', expression=formula),
+            action('write_artifact', filename=draft, content=outside),
+            action('write_artifact', filename=retained, content=inside)), max_steps=4)
+        correction = f'正式更正 {active[0]} 的「舞台座」的「每件重量」為 4 公斤。'
+        goal_guidance.save(self.store, self.sid, gid, correction,
+                           expected_fingerprint=goal_guidance.snapshot(self.store, self.sid, gid)['fingerprint'])
+        new = head + f'合載,14,{" ".join(active)} [更正#1]\n'
+        result = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+            action('deliver', filenames=[retained], report='少一份。'),
+            action('write_artifact', filename=affected, content=new),
+            action('deliver', filenames=[affected, retained], report='已交付兩份清單。')), max_steps=3)
+        self.assertEqual([step['action']['tool'] for step in result['steps'][4:]], ['invalid', 'write_artifact', 'deliver'])
+        self.assertEqual(result['steps'][:4], original['steps'])
+        receipt = result['steps'][-1]['observation'][goal_artifact_revision.DELIVERY_MARK]
+        record, = receipt['superseded']
+        group, = record['aggregate_revisions']
+        self.assertEqual((record['name'], group['value'], group['members'][1]['value']), (draft, '14000', '6000'))
+        self.assertEqual(group['input_revisions'][0]['scope_citation'], active[0])
+        validate_database(self.store.path)
 
     def test_weight_total_revision_replays_matching_product_and_keeps_equal_independent_total(self):
         source = self.root / 'lights.txt'
@@ -434,6 +1602,39 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(result['steps'][0]['action']['tool'], 'invalid')
         self.assertEqual(path.read_text(), 'changed')
 
+    def test_delivery_names_all_conflicts_before_reconstructing_any_file(self):
+        from assistant import continuous, web_goals
+
+        names = ['missing.txt', 'outside.txt', 'saved.txt', 'changed.txt']
+        for name in names:
+            f.write(self.store, self.gid, name, f'expected {name}')
+        folder = f.directory(self.store, self.gid)
+        (folder / names[0]).unlink()
+        for name in (names[1], names[3]):
+            (folder / name).write_bytes(b'external')
+        stamp = (folder / names[2]).stat().st_mtime_ns
+        finish = action('deliver', report='已核對文件。', filenames=names)
+        engine = ScriptedEngine(finish)
+        blocked = continuous.run_continuous(self.store, self.sid, self.gid, engine, max_steps=6)
+        self.assertEqual(len(engine.prompts), 1)
+        self.assertEqual(blocked['status'], 'paused')
+        self.assertEqual(blocked['continuous_runs'][0]['reason'], 'artifact_conflict')
+        self.assertEqual(blocked['steps'][-1]['observation']['artifact_conflicts'], [names[1], names[3]])
+        self.assertFalse((folder / names[0]).exists())
+        view = web_goals.read(self.store, self.sid, self.gid)
+        self.assertEqual(view['files'], [])
+        self.assertEqual(view['file_path'], str(folder))
+        for name in (names[1], names[3]):
+            self.assertIn(name, view['notice'])
+            self.assertEqual((folder / name).read_bytes(), b'external')
+            (folder / name).rename(folder / (name + '.external'))
+        ready = a.run_goal(self.store, self.sid, self.gid, ScriptedEngine(finish), max_steps=1)
+        self.assertEqual(ready['status'], 'report_ready')
+        self.assertEqual((folder / names[2]).stat().st_mtime_ns, stamp)
+        view = web_goals.read(self.store, self.sid, self.gid)
+        self.assertFalse(view['notice'])
+        self.assertEqual([row['name'] for row in view['files']], names)
+
     def test_interruption_after_intent_can_resume_without_duplicate_file(self):
         with patch('assistant.artifacts.materialize', side_effect=RuntimeError('interrupted')):
             with self.assertRaises(RuntimeError):
@@ -448,13 +1649,142 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(len(result['artifacts']), 1)
         self.assertEqual((f.directory(self.store, self.gid) / 'resume.md').read_text(), 'saved intent')
 
-    def test_flush_failure_leaves_saved_content_and_retry_verifies_existing_bytes(self):
+    def test_flush_failure_keeps_first_file_and_retry_finishes_saved_delivery(self):
+        first = '已核對.txt'
+        second = '補件.txt'
+        f.write(self.store, self.gid, first, '已核對')
+        folder = f.directory(self.store, self.gid)
+        stamp = (folder / first).stat().st_mtime_ns
         with patch('assistant.artifacts.os.fsync', side_effect=OSError('simulated')):
             with self.assertRaises(ValueError):
-                f.write(self.store, self.gid, 'resume.txt', 'recoverable')
-        self.assertEqual(a.get_goal(self.store, self.sid, self.gid)['artifacts'][0]['recorded_status'], 'uncertain')
-        receipt = f.materialize(self.store, self.gid, 'resume.txt')
-        self.assertEqual(receipt['sha256'], hashlib.sha256(b'recoverable').hexdigest())
+                f.write(self.store, self.gid, second, 'recoverable')
+        self.assertEqual([path.name for path in folder.iterdir()], [first])
+        saved = a.get_goal(self.store, self.sid, self.gid)['artifacts']
+        self.assertEqual([row['recorded_status'] for row in saved], ['verified', 'uncertain'])
+        result = a.run_goal(Store(self.store.path), self.sid, self.gid, ScriptedEngine(
+            action('deliver', report='已恢復兩份文件', filenames=[first, second])))
+        self.assertEqual(result['status'], 'report_ready')
+        receipts = result['steps'][-1]['observation']['artifacts']
+        self.assertEqual(receipts[1]['sha256'], hashlib.sha256(b'recoverable').hexdigest())
+        self.assertEqual((folder / second).read_bytes(), b'recoverable')
+        self.assertEqual((folder / first).read_bytes(), '已核對'.encode('utf-8'))
+        self.assertEqual((folder / first).stat().st_mtime_ns, stamp)
+
+    def test_interrupted_publication_replays_checked_delivery_without_model(self):
+        from assistant import web_goals
+
+        names = ['盤點.md', '空間.json']
+        data = ['# 雨棚點交\n雨棚固定帶 4 條 [D1:L1]\n', '{"訪客時段":"10:20–11:40"}']
+        note = self.root / '定案.txt'
+        note.write_text('雨棚固定帶 4 條\n', encoding='utf-8')
+        sid = self.sid
+        did = self.store.attach_document(sid, note)
+        gid = a.create_goal(self.store, sid, '核對雨棚並交付兩份檔案。', file_delivery=True)
+        engine = ScriptedEngine(action('read', document_id=did, start_line=1, end_line=1),
+                                *(action('write_artifact', filename=name, content=body)
+                                  for name, body in zip(names, data, strict=True)))
+        prepared = a.run_goal(self.store, sid, gid, engine, max_steps=3)
+        folder = f.directory(self.store, gid)
+        first_stamp = (folder / names[0]).stat().st_mtime_ns
+        (folder / names[1]).unlink()
+
+        def interrupt(*args):
+            active = web_goals.read(self.store, sid, gid)
+            self.assertEqual(active['status'], 'running')
+            self.assertIsNone(active['delivery_retry'])
+            raise SystemExit(91)
+
+        with patch.object(f, '_publish_file', side_effect=interrupt), self.assertRaises(SystemExit):
+            a.run_goal(self.store, sid, gid, ScriptedEngine(action(
+                'deliver', filenames=names, report='依 [D1:L1] 交付兩件。')), max_steps=1)
+        visible = web_goals.read(Store(self.store.path), sid, gid)
+        self.assertEqual(visible['status'], 'paused')
+        self.assertIsNotNone(visible['delivery_retry'])
+        restore_backup(create_backup(self.store.path)['path'], self.root / 'recovered')
+        recovered_store = Store(self.root / 'recovered' / 'assistant.sqlite3')
+        for store in (recovered_store, Store(self.store.path)):
+            current = web_goals.read(store, sid, gid)
+            result = a.run_goal(store, sid, gid, None, expected_fingerprint=current['fingerprint'],
+                                delivery_retry=current['delivery_retry'])
+            self.assertEqual(result['status'], 'report_ready')
+            self.assertEqual(result['steps'][:-1], prepared['steps'])
+            self.assertTrue(result['steps'][-1]['observation']['delivery_recovered'])
+            self.assertEqual([f._record(store, gid, name)['content'] for name in names], data)
+            self.assertEqual([(f.directory(store, gid) / name).read_bytes() for name in names],
+                             [body.encode('utf-8') for body in data])
+            self.assertIsNone(web_goals.read(store, sid, gid)['delivery_retry'])
+        self.assertEqual((folder / names[0]).stat().st_mtime_ns, first_stamp)
+
+    def test_restored_interrupted_delivery_accepts_correction_before_retry(self):
+        from assistant import goal_guidance, web_goals
+        from assistant.html_chat import ChatApp
+
+        sid = self.sid
+        source = self.root / '核定.txt'
+        source.write_text('核准碼已核定為 XH-73。\n獨立批號為 XH-73。\n', encoding='utf8')
+        did = self.store.attach_document(sid, source)
+        old, shared, final_name = '交件.md', '獨立.txt', '新交件.md'
+        gid = a.create_goal(self.store, sid, f'核准碼核定後才可交付。只交付「{old}」及「{shared}」。', file_delivery=True)
+        prior = a.run_goal(self.store, sid, gid, ScriptedEngine(action('read', document_id=did, start_line=1, end_line=2),
+            action('write_artifact', filename=old, content=f'核准碼：XH-73 [D{did}:L1]'),
+            action('write_artifact', filename=shared, content=f'獨立批號：XH-73 [D{did}:L2]')), max_steps=3)
+        (f.directory(self.store, gid) / old).unlink()
+
+        def stop_publication(*args):
+            active = web_goals.read(self.store, sid, gid)
+            self.assertEqual(active['status'], 'running')
+            self.assertFalse(active['can_add_guidance'])
+            self.assertFalse(active['can_edit_delivery_manifest'])
+            raise SystemExit(91)
+
+        with patch.object(f, 'materialize', side_effect=stop_publication), self.assertRaises(SystemExit):
+            a.run_goal(self.store, sid, gid, ScriptedEngine(action('deliver', filenames=[old, shared], report='舊版。')))
+        restore_backup(create_backup(self.store.path)['path'], self.root / 'correct-interrupted')
+        copy = Store(self.root / 'correct-interrupted/assistant.sqlite3')
+        asset = self.root / 'model.stub'
+        asset.touch()
+        with patch('assistant.qwen27_engine.model_assets', return_value=(asset, asset)):
+            app = ChatApp(copy, controlled=True)
+        initial = web_goals.read(copy, sid, gid)
+        self.assertEqual(initial['status'], 'paused')
+        self.assertTrue(initial['can_edit_delivery_manifest'] and initial['can_add_guidance'])
+        self.assertIsNotNone(initial['delivery_retry'])
+        body = {'sid': sid, 'goal': gid, 'fingerprint': initial['fingerprint'], 'work_guidance': True,
+                'answer': f'核准碼已正式核定為 NL-62。交付清單將「{old}」改為「{final_name}」。'}
+        with self.assertRaises(ValueError):
+            app.dispatch('reply-goal', dict(body, answer='交付清單移除「不存在.txt」。'))
+        self.assertEqual(web_goals.read(copy, sid, gid), initial)
+        revised = app.dispatch('reply-goal', body)
+        self.assertEqual(app.mode, 'off')
+        self.assertIsNone(revised['delivery_retry'])
+        self.assertEqual(revised['delivery_manifest']['files'], [{'name': final_name, 'status': 'missing'},
+                                                                 {'name': shared, 'status': 'written'}])
+        with self.assertRaises(ValueError):
+            app.dispatch('run-goal', {'sid': sid, 'goal': gid, 'fingerprint': revised['fingerprint'],
+                                      'delivery_retry': initial['delivery_retry']})
+        self.assertEqual(a.get_goal(copy, sid, gid)['steps'], prior['steps'])
+        self.assertEqual(goal_guidance.snapshot(copy, sid, gid)['goal']['guidance_sources'][-1]['content'], body['answer'])
+        done = a.run_goal(copy, sid, gid, ScriptedEngine(action('write_artifact', filename=final_name,
+            content='核准碼：NL-62 [更正#1]'), action('deliver', filenames=[final_name, shared], report='新一版。')))
+        self.assertEqual(done['status'], 'report_ready')
+        self.assertEqual(done['steps'][:3], prior['steps'])
+        self.assertEqual(f._record(copy, gid, shared)['content'], f'獨立批號：XH-73 [D{did}:L2]')
+        validate_database(copy.path)
+
+    def test_publication_preserves_file_created_after_staging(self):
+        primitive = 'rename' if os.name == 'nt' else 'link'
+        publish = getattr(os, primitive)
+
+        def insert_other_file(pending, target):
+            target.write_bytes(b'external')
+            return publish(pending, target)
+
+        with patch.object(f.os, primitive, side_effect=insert_other_file):
+            with self.assertRaisesRegex(ValueError, '未覆寫'):
+                f.write(self.store, self.gid, 'collision.txt', 'intended')
+        folder = f.directory(self.store, self.gid)
+        self.assertEqual([path.name for path in folder.iterdir()], ['collision.txt'])
+        self.assertEqual((folder / 'collision.txt').read_bytes(), b'external')
 
     def test_cancellation_keeps_executed_file_but_stops_before_delivery(self):
         cancel = threading.Event()

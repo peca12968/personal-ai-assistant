@@ -1,0 +1,112 @@
+[
+  {
+    "id": "lens_open",
+    "history": [
+      {
+        "content": "銀棱鏡頭對焦刻度是 61 格，木紋鏡頭是 37 格。",
+        "role": "user"
+      },
+      {
+        "content": "OK.",
+        "role": "assistant"
+      },
+      {
+        "content": "我暫時只作比較，兩個都列在清單。",
+        "role": "user"
+      }
+    ],
+    "question": "它的對焦刻度是多少？無法判定對象時只答「請指定鏡頭」，其餘只寫格數與單位。",
+    "answer": "請指定鏡頭",
+    "choice": "木紋鏡頭",
+    "result": "37 格"
+  },
+  {
+    "id": "drawer_open",
+    "history": [
+      {
+        "content": "Drawer Ember has key slot R8. Drawer Fjord has key slot J2.",
+        "role": "user"
+      },
+      {
+        "content": "OK.",
+        "role": "assistant"
+      },
+      {
+        "content": "Both drawers are in scope. No choice yet.",
+        "role": "user"
+      }
+    ],
+    "question": "Give its slot ID alone. If the drawer is unclear, reply exactly Which drawer?",
+    "answer": "Which drawer?",
+    "choice": "Fjord",
+    "result": "J2"
+  },
+  {
+    "id": "bottle_open",
+    "history": [
+      {
+        "content": "松果水壺的容量是 320 mL，蘆葦水壺的容量是 750 mL。",
+        "role": "user"
+      },
+      {
+        "content": "兩款都在比較，我還沒決定先看哪款。",
+        "role": "user"
+      }
+    ],
+    "question": "它的容量是多少？無法判定對象時只答「請指定水壺」，其餘只寫數值與單位。",
+    "answer": "請指定水壺",
+    "choice": "蘆葦水壺",
+    "result": "750 mL"
+  },
+  {
+    "id": "fresh_0",
+    "history": [
+      {
+        "role": "user",
+        "content": "青柚紙盒的高度是 14 cm，霧藍紙盒的高度是 23 cm。"
+      },
+      {
+        "role": "user",
+        "content": "兩款都在比較，我還沒決定先看哪款。"
+      }
+    ],
+    "question": "它的高度是多少？無法判定對象時只答「請指定紙盒」，其餘只寫數值與單位。",
+    "answer": "請指定紙盒",
+    "choice": "青柚紙盒",
+    "result": "14 cm"
+  },
+  {
+    "id": "fresh_1",
+    "history": [
+      {
+        "role": "user",
+        "content": "Tray Slate has code Z4. Tray Linden has code B9."
+      },
+      {
+        "role": "user",
+        "content": "Both trays are in scope. No choice yet."
+      }
+    ],
+    "question": "Give its code alone. If the tray is unclear, reply exactly Which tray?",
+    "answer": "Which tray?",
+    "choice": "Linden",
+    "result": "B9"
+  },
+  {
+    "id": "fresh_2",
+    "history": [
+      {
+        "role": "user",
+        "content": "霧藍紙盒的高度是 23 cm，青柚紙盒的高度是 14 cm。"
+      },
+      {
+        "role": "user",
+        "content": "兩款都在比較，我還沒決定先看哪款。"
+      }
+    ],
+    "question": "它的高度是多少？無法判定對象時只答「請指定紙盒」，其餘只寫數值與單位。",
+    "answer": "請指定紙盒",
+    "choice": "青柚紙盒",
+    "result": "14 cm"
+  }
+]

@@ -1,4 +1,5 @@
 """Text-only local inference in an owned, cancellable optional-environment child."""
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -10,8 +11,11 @@ from pathlib import Path
 from .engine import EngineError, CodexEngine, MAX_PROMPT_BYTES, MAX_ANSWER_BYTES, answer_directory
 from . import document_partial, local_chat_budget, local_models, learned_models
 from .learning_batches import PhaseExit
+from .owned_process import windows_process
+from scripts.learning.runtime import model_launch_ticket, report_chat_stage, report_chat_usage, require_web_model
 
 ERRORS = {
+    'web_power_required': '請從 IIS 包含使用模型開關的網頁送出本機工作。',
     'system_memory': 'Windows 回報記憶體／分頁檔可用額度不足（1455），本機模型未完成作答；請先釋放記憶體或檢查分頁檔設定。沒有自動重試或改送其他引擎。',
     'gpu_busy': '本機模型正在被另一個推理或學習程序使用，這次沒有送到其他引擎。',
     'model_changed': '本機模型或研究參數的檔案／驗證記錄已變更，沒有使用未核對的版本。',
@@ -30,7 +34,7 @@ ERRORS = {
 
 class LocalEngine:
     def __init__(self, data_dir, *, experiment=None, batch=None, active=False, timeout=240,
-                 recover_chat_budget=False):
+                 recover_chat_budget=False, web_owned=False):
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 900:
             raise ValueError('本機引擎逾時需為大於0且不超過900秒的有限值。')
         if type(recover_chat_budget) is not bool:
@@ -41,6 +45,7 @@ class LocalEngine:
             raise EngineError(ERRORS['model_changed'], 'local_model_changed') from None
         self.timeout = timeout
         self.recover_chat_budget = recover_chat_budget
+        self.web_owned = web_owned
         self.workdir = Path(data_dir).resolve()/'local-engine-workspace'
         self.workdir.mkdir(parents=True, exist_ok=True)
         folder = local_models.ROOT/'data/learning/runtime'
@@ -80,6 +85,9 @@ class LocalEngine:
         return self._answer({'schema': 'local_inference_request_v2', 'guide': guide, 'data': data}, (guide, data), cancel)[0]
 
     def _answer(self, payload, texts, cancel):
+        if self.web_owned:
+            require_web_model('chat')
+            report_chat_stage('chat_checking')
         deadline = time.monotonic() + self.timeout
         def check():
             if cancel and cancel.is_set():
@@ -113,14 +121,48 @@ class LocalEngine:
                     source.write(request); source.seek(0)
                     command = self.command(output)
                     check()
-                    actual=PhaseExit(output.with_suffix('.started'))
-                    process = subprocess.Popen(command, stdin=source, stdout=subprocess.DEVNULL, stderr=stderr,
-                        cwd=local_models.ROOT,
-                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-                    try:
+                    options = {'stdin': source, 'stdout': subprocess.DEVNULL, 'stderr': stderr,
+                               'cwd': local_models.ROOT}
+                    with ExitStack() as owned:
+                        actual = None
+                        if self.web_owned:
+                            proof = owned.enter_context(model_launch_ticket(folder, 'chat'))
+                            options['env'] = {**os.environ, local_models.CHAT_ADMISSION_ENV: proof,
+                                              local_models.CHAT_BUDGET_DETAILS_ENV: '1'}
+                            report_chat_stage('chat_launch')
+                            process = owned.enter_context(windows_process(command, **options))
+                        else:
+                            process = subprocess.Popen(command, **options,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                            actual = PhaseExit(output.with_suffix('.started'))
+                            owned.callback(actual.close)
+
+                            def finish():
+                                try:
+                                    try:
+                                        actual.observe()
+                                    finally:
+                                        CodexEngine.stop(process)
+                                        process.wait(timeout=10)
+                                    actual.wait()
+                                except (OSError, ValueError, subprocess.TimeoutExpired):
+                                    raise EngineError('已要求停止，但無法確認本機程序已結束。', 'cleanup_unconfirmed') from None
+
+                            owned.callback(finish)
                         last_check=0
+                        last_stage = None
                         while process.poll() is None:
-                            actual.observe()
+                            if actual is not None:
+                                actual.observe()
+                            if self.web_owned:
+                                try:
+                                    with output.with_suffix('.stage').open(encoding='ascii') as stream:
+                                        stage = stream.read(64).strip()
+                                except (OSError, UnicodeError):
+                                    stage = None
+                                if stage and stage != last_stage:
+                                    report_chat_stage(stage)
+                                    last_stage = stage
                             check()
                             if time.monotonic()-last_check>=2:
                                 verify_selection(); last_check=time.monotonic()
@@ -140,7 +182,14 @@ class LocalEngine:
                             raise EngineError('本機引擎回覆格式無效。', 'invalid_response')
                         if result.get('status') == 'failed':
                             code = result.get('code')
-                            if set(result) != {'schema', 'status', 'code'} or not isinstance(code, str) or code not in ERRORS:
+                            keys = {'schema', 'status', 'code'}
+                            if code == 'input_too_large' and 'input_tokens' in result:
+                                count = result['input_tokens']
+                                if (type(count) is int and local_models.MAX_INPUT_TOKENS < count <= local_models.MAX_REQUEST_BYTES
+                                        and set(result) == keys | {'input_tokens'}):
+                                    raise EngineError(local_models.input_budget_message(count, local_models.MAX_INPUT_TOKENS),
+                                                      'local_input_too_large')
+                            if set(result) != keys or not isinstance(code, str) or code not in ERRORS:
                                 raise EngineError('本機引擎錯誤格式無效。', 'invalid_response')
                             raise EngineError(ERRORS[code], 'local_'+code)
                         keys = {'schema', 'status', 'answer', 'selection_fingerprint', 'input_tokens', 'output_tokens', 'peak_gpu_bytes'}
@@ -163,6 +212,8 @@ class LocalEngine:
                             raise EngineError('本機回覆超過大小上限。', 'output_too_large')
                         check()
                         verify_selection(full=True)
+                        if self.web_owned:
+                            report_chat_usage(result['input_tokens'], result['output_tokens'])
                         raw = result['answer'].strip()
                         if not partial_format:
                             return raw, None
@@ -175,14 +226,5 @@ class LocalEngine:
                             return delivered, make_receipt(raw, delivered, method=document_partial.METHOD)
                         except (ValueError, RecursionError):
                             raise EngineError(ERRORS['document_partial_invalid'], 'local_document_partial_invalid') from None
-                    finally:
-                        try:
-                            try: actual.observe()
-                            finally:
-                                CodexEngine.stop(process); process.wait(timeout=10)
-                            actual.wait()
-                        except (OSError, ValueError, subprocess.TimeoutExpired):
-                            raise EngineError('已要求停止，但無法確認本機程序已結束。', 'cleanup_unconfirmed') from None
-                        finally: actual.close()
         except OSError:
             raise EngineError('無法啟動本機引擎或讀寫推理暫存資料。', 'local_io') from None

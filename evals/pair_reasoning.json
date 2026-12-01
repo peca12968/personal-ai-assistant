@@ -1,0 +1,118 @@
+{
+  "booklet-replace": {
+    "history": [
+      {
+        "role": "user",
+        "content": "這次場刊，封面印「北風」，內頁印「遠行」。"
+      },
+      {
+        "role": "assistant",
+        "content": "內頁原先寫北風。"
+      }
+    ],
+    "question": "印刷廠確認封面改印「候鳥」，裡面的字沿用我原先給的。內頁在前、封面在後，中間一個頓號，只傳兩段文字。",
+    "changed": "封面",
+    "columns": [
+      "內頁",
+      "封面"
+    ],
+    "separator": "、",
+    "answer": "遠行、候鳥"
+  },
+  "desk-withdraw": {
+    "history": [
+      {
+        "role": "user",
+        "content": "簽到找「余樂」，導覽由「商晴」負責。"
+      },
+      {
+        "role": "assistant",
+        "content": "收到。"
+      }
+    ],
+    "question": "商晴請假，位置先留給之後找的人，空位請填「招募中」。先列簽到再列導覽，用全形斜線隔開，只給我這列。",
+    "changed": "導覽",
+    "columns": [
+      "簽到",
+      "導覽"
+    ],
+    "separator": "／",
+    "answer": "余樂／招募中"
+  },
+  "temporary-suggestion": {
+    "history": [
+      {
+        "role": "user",
+        "content": "這回手冊，扉頁寫「採集」，書背寫「行旅」。"
+      },
+      {
+        "role": "assistant",
+        "content": "好。"
+      }
+    ],
+    "question": "印務問扉頁要不要換成「散步」，我還在考慮，這次仍照原稿。先給書背再給扉頁，用頓號相隔，只交印好的文字。",
+    "changed": "無",
+    "columns": [
+      "書背",
+      "扉頁"
+    ],
+    "separator": "、",
+    "answer": "行旅、採集"
+  },
+  "two-decisions": {
+    "history": [
+      {
+        "role": "user",
+        "content": "報到找「余唯」，送件由「何青」負責。"
+      },
+      {
+        "role": "assistant",
+        "content": "收到。"
+      },
+      {
+        "role": "user",
+        "content": "何青調到別的專案了，送件先記「待派」。"
+      },
+      {
+        "role": "assistant",
+        "content": "送件我暫寫何青。"
+      }
+    ],
+    "question": "余唯剛交班給「林谷」，送件還沒人接。請把送件、報到的人名排成一行，中間用全形斜線。",
+    "changed": "報到",
+    "columns": [
+      "送件",
+      "報到"
+    ],
+    "separator": "／",
+    "answer": "待派／林谷"
+  },
+  "confirmed-after-proposal": {
+    "history": [
+      {
+        "role": "user",
+        "content": "這次活動卡，正面用「拾光」，背面用「秋池」。"
+      },
+      {
+        "role": "assistant",
+        "content": "好。"
+      },
+      {
+        "role": "user",
+        "content": "有人提議把背面換成「落葉」，我還沒決定。"
+      },
+      {
+        "role": "assistant",
+        "content": "收到。"
+      }
+    ],
+    "question": "我剛看完樣張，採用前面那個背面提案。正面和背面照這順序給我，只要字樣，用頓號隔開。",
+    "changed": "背面",
+    "columns": [
+      "正面",
+      "背面"
+    ],
+    "separator": "、",
+    "answer": "拾光、落葉"
+  }
+}

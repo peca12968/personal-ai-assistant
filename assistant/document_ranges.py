@@ -21,8 +21,9 @@ STATUS_TEXT = {
     'character_limit': '指定範圍超過本次剩餘字數，請縮小範圍；過長單行可另存較小文字檔。',
 }
 NUMBER = r'([0-9]{1,12})'
+BRACKET_RANGE = r'\[D' + NUMBER + r':L' + NUMBER + r'(?:-L' + NUMBER + r')?\]'
 RANGES = re.compile(
-    r'\[D' + NUMBER + r':L' + NUMBER + r'(?:-L' + NUMBER + r')?\]'
+    BRACKET_RANGE +
     r'|(?<![A-Za-z0-9_])D' + NUMBER + r'\s*(?:的\s*)?第\s*' + NUMBER +
     r'\s*(?:[-–到至]\s*(?:第\s*)?' + NUMBER + r'\s*)?行'
     r'|(?<![A-Za-z0-9_])D' + NUMBER + r'\s+lines?\s+' + NUMBER +
@@ -47,39 +48,69 @@ def requested_ranges(question):
     return selected, False
 
 
-def select_ranges(question, documents, max_excerpts, max_chars):
+def select_ranges(question, documents, max_excerpts, max_chars, *, merge_overlaps=False):
     requests, limited = requested_ranges(question)
     by_id = {doc['id']: doc for doc in documents}
+    lines_by_id = {}
     selected, used = [], 0
-    for request in requests:
+
+    def provide(request):
+        nonlocal used
         did, start, end = (request[key] for key in ('document_id', 'start_line', 'end_line'))
         document = by_id.get(did)
         if start < 1 or end < start:
-            request['status'] = 'invalid_range'
-        elif document is None:
-            request['status'] = 'document_not_attached'
-        elif end - start + 1 > MAX_LINES:
-            request['status'] = 'range_too_large'
+            return 'invalid_range'
+        if document is None:
+            return 'document_not_attached'
+        if end - start + 1 > MAX_LINES:
+            return 'range_too_large'
+        if did not in lines_by_id:
+            lines_by_id[did] = document['content'].splitlines()
+        lines = lines_by_id[did]
+        if end > len(lines):
+            return 'line_out_of_bounds'
+        if any(row['document_id'] == did and row['start_line'] <= start and end <= row['end_line']
+               for row in selected):
+            return 'provided'
+        overlaps = [i for i, row in enumerate(selected) if row['document_id'] == did
+                    and row['start_line'] <= end and start <= row['end_line']] if merge_overlaps else []
+        if not overlaps and len(selected) >= max_excerpts:
+            return 'excerpt_limit'
+        start = min([start] + [selected[i]['start_line'] for i in overlaps])
+        end = max([end] + [selected[i]['end_line'] for i in overlaps])
+        text = '\n'.join(f'L{n}: {lines[n - 1]}' for n in range(start, end + 1))
+        size = used - sum(len(selected[i]['text']) for i in overlaps) + len(text)
+        if size > max_chars:
+            return 'character_limit'
+        excerpt = {'document_id': did, 'name': document['name'], 'sha256': document['sha256'],
+                   'start_line': start, 'end_line': end, 'text': text, 'partial_line': False,
+                   'matched_query': False, 'requested_range': True}
+        if overlaps:
+            selected[overlaps[0]] = excerpt
+            for index in reversed(overlaps[1:]):
+                del selected[index]
         else:
-            lines = document['content'].splitlines()
-            if end > len(lines):
-                request['status'] = 'line_out_of_bounds'
-            elif any(row['document_id'] == did and row['start_line'] <= start and
-                     row['end_line'] >= end for row in selected):
-                request['status'] = 'provided'
-            elif len(selected) >= max_excerpts:
-                request['status'] = 'excerpt_limit'
-            else:
-                text = '\n'.join(f'L{n}: {lines[n - 1]}' for n in range(start, end + 1))
-                if used + len(text) > max_chars:
-                    request['status'] = 'character_limit'
+            selected.append(excerpt)
+        used = size
+        return 'provided'
+
+    waiting = []
+    for request in requests:
+        request['status'] = provide(request)
+        if merge_overlaps and request['status'] == 'excerpt_limit':
+            waiting.append(request)
+        elif request['status'] == 'provided':
+            # Revisit earlier explicit requests before processing the next request.
+            # A successful retry can merge more ranges, so start again from the oldest.
+            while waiting:
+                for index, previous in enumerate(waiting):
+                    previous['status'] = provide(previous)
+                    if previous['status'] != 'excerpt_limit':
+                        waiting.pop(index)
+                        break
                 else:
-                    selected.append({'document_id': did, 'name': document['name'],
-                        'sha256': document['sha256'], 'start_line': start, 'end_line': end,
-                        'text': text, 'partial_line': False, 'matched_query': False,
-                        'requested_range': True})
-                    request['status'] = 'provided'
-                    used += len(text)
+                    break
+    for request in requests:
         request['explanation'] = STATUS_TEXT[request['status']]
     return selected, requests, limited
 

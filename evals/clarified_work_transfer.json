@@ -1,0 +1,23 @@
+{
+  "uniform": {
+    "history":[
+      {"role":"user","content":"隊服的兩個版本分開做。教練的背字用「山鷹」，隊員的用「海鷹」。"},
+      {"role":"assistant","content":"好。"},
+      {"role":"user","content":"另外，衣架要留在入口。"},
+      {"role":"assistant","content":"了解。"}
+    ],
+    "turns":[
+      ["說回隊服。兩款裡有一款要換成「飛羽」，我有講是哪款嗎？如果要我補，回「哪一款？」。","哪一款？"],
+      ["是教練那款。先隊員再教練，給工廠兩個背字就好，中間用全形斜線。","海鷹／飛羽"]
+    ]
+  },
+  "keep-both": {
+    "history":[
+      {"role":"user","content":"通知欄上，上午的標題用「開卷」，下午那欄用「拾頁」。"},
+      {"role":"assistant","content":"收到。"},
+      {"role":"user","content":"我想把其中一欄換成「書影」。"},
+      {"role":"assistant","content":"你指的是哪一欄？"}
+    ],
+    "turns":[["算了，都保留原來的。先給我上午標題，只寫那兩個字。","開卷"]]
+  }
+}

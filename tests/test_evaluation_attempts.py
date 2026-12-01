@@ -9,6 +9,7 @@ from unittest.mock import patch
 from assistant.engine import CodexEngine, EngineError
 from scripts import evaluate_understanding as ev
 from scripts import evaluation_attempts as attempts
+from scripts.learning.runtime import web_model_task
 from scripts.publish import validate_path
 
 
@@ -219,7 +220,7 @@ class EvaluationAttemptTests(unittest.TestCase):
         import sys
         engine = CodexEngine(self.root / 'child-data')
         argv = ['evaluate', '--live', '--suite', str(self.suite), '--report', str(self.report)]
-        with patch.object(engine, 'command', return_value=[sys.executable, '-c',
+        with web_model_task('chat'), patch.object(engine, 'command', return_value=[sys.executable, '-c',
                 'import sys; sys.stdin.buffer.read(); sys.exit(7)']), \
                 patch.object(ev, 'CodexEngine', return_value=engine), patch('sys.argv', argv), \
                 patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):

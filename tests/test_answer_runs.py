@@ -207,7 +207,7 @@ with lease(store,sys.argv[3]):
         code = '''import sys
 from unittest.mock import patch
 from assistant.__main__ import main
-sys.argv=['assistant','--data-dir',sys.argv[1],'--session',sys.argv[2],'--retry-answer']
+sys.argv=['assistant','--engine','codex','--data-dir',sys.argv[1],'--session',sys.argv[2],'--retry-answer']
 with patch('assistant.engine.CodexEngine.answer',return_value='CLI retry success'):
     main()
 '''

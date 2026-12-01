@@ -9,8 +9,9 @@ from .ui_layout import ScrollableForm, fit_window
 
 
 class FeedbackWindow:
-    def __init__(self, parent, store):
+    def __init__(self, parent, store, *, allow_code_changes=True):
         self.store, self.source = store, None
+        self.allow_code_changes = allow_code_changes
         self.selected_source = None
         self.window = tk.Toplevel(parent)
         self.window.title('回饋與改進例子')
@@ -40,7 +41,8 @@ class FeedbackWindow:
         self.learning_button = ttk.Button(edit_buttons, text='整理成學習例子', command=self.prepare_learning, state='disabled')
         self.learning_button.pack(side='left')
         form = ttk.Frame(body, padding=12)
-        form.pack(fill='x')
+        if allow_code_changes:
+            form.pack(fill='x')
         self.fields = {}
         for key, label, height in [('question', '可編輯的驗收問題', 2),
                                    ('history', '可編輯的前文 JSON（role / content；可移除私人資訊）', 3),
@@ -145,6 +147,9 @@ class FeedbackWindow:
                 '\n電腦記錄時間：' + source['updated_at'] + ' UTC' +
                 '\n\n當時溝通提示（不是答案品質分數）：\n' + json.dumps(context.get('communication', {}), ensure_ascii=False))
             self.preview.configure(state='disabled')
+            if not self.allow_code_changes:
+                self.notice.set('使用「整理成學習例子」核對問題與答案，再加入本機學習佇列。')
+                return
             example = example_from_source(source)
             self.source = source
             self.fields['question'].insert('1.0', example['question'])

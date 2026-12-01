@@ -3,7 +3,7 @@ import hashlib
 import json
 
 from .acceptance import strict_json
-from . import answer_feedback
+from . import answer_feedback, issued_text
 from . import sqlite_text
 from .context import is_explicit_correction, MAX_EARLIER_CORRECTIONS
 
@@ -85,7 +85,8 @@ def validate(value, sid):
     fields = {'session_id','captured_at','messages','messages_limited','earlier_corrections','earlier_corrections_limited','brief'}
     if (not isinstance(value, dict) or not fields <= set(value)
             or set(value) - fields - {'answer_feedback', 'opening_user_message', 'comparison_handoff',
-                                      'comparison_reference', 'comparison_current_fields'}
+                                      'comparison_reference', 'comparison_current_fields', 'delivery_comparison_reference',
+                                      'issued_transfer_reference', 'issued_table_reference', issued_text.KEY}
             or value['session_id'] != sid):
         raise ValueError('帶入對話的範圍或格式不符。')
     if not isinstance(value['captured_at'], str) or len(value['captured_at']) > 50:
@@ -132,10 +133,18 @@ def _comparison_messages(value):
 
 
 def save(db, sid, gid, objective=''):
-    from . import goal_comparison_current, goal_comparison_handoff
+    from . import goal_comparison_current, goal_comparison_handoff, goal_delivery_handoff, goal_transfer_handoff, issued_table
     value = validate(capture(db, sid), sid)
     messages = _comparison_messages(value)
-    if (current := goal_comparison_current.capture(db, sid, objective, messages)) is not None:
+    if revision := issued_text.capture(db, sid, gid, objective, value['messages']):
+        value[issued_text.KEY] = revision
+    elif transfer := goal_transfer_handoff.capture(db, sid, objective, value['messages']):
+        value[goal_transfer_handoff.KEY] = transfer
+    elif table := issued_table.capture(db, sid, objective, value['messages']):
+        value[issued_table.KEY] = table
+    elif delivery := goal_delivery_handoff.capture(db, sid, objective, value['messages']):
+        value[goal_delivery_handoff.KEY] = delivery
+    elif (current := goal_comparison_current.capture(db, sid, objective, messages)) is not None:
         value[goal_comparison_current.KEY] = current
     else:
         value.update(goal_comparison_handoff.capture(db, sid, objective, messages))
@@ -151,12 +160,28 @@ def read(db, gid):
     value = validate(strict_json(row[0]), row[2])
     if digest(value) != row[1]:
         raise ValueError('帶入對話的快照指紋不符。')
-    from . import goal_comparison_current, goal_comparison_handoff
+    if issued_text.KEY in value:
+        if any(k in value for k in ('comparison_reference','comparison_handoff','comparison_current_fields',
+                                    'delivery_comparison_reference','issued_transfer_reference','issued_table_reference')):
+            raise ValueError('文字修訂不能混入其他來源。')
+        issued_text.validate(db, row[2], gid, row[3], value[issued_text.KEY], value['messages'])
+    from . import goal_comparison_current, goal_comparison_handoff, goal_delivery_handoff, goal_transfer_handoff, issued_table
+    handoffs = (goal_delivery_handoff, goal_transfer_handoff, issued_table)
+    if sum(handler.KEY in value for handler in handoffs) > 1:
+        raise ValueError('單據交接與交付比較來源不能混用。')
+    for handoff in handoffs:
+        if handoff.KEY not in value:
+            continue
+        if any(key in value for key in (goal_comparison_current.KEY, goal_comparison_handoff.BASIS,
+                                        goal_comparison_handoff.REFERENCE)):
+            raise ValueError('交付比較的交接不能混入其他比較快照。')
+        handoff.original(db, row[2], row[3], value['messages'], value[handoff.KEY])
     if goal_comparison_current.KEY in value:
         if goal_comparison_handoff.REFERENCE in value or goal_comparison_handoff.BASIS in value:
             raise ValueError('比較現行欄值與其他比較快照不能同時保存。')
         goal_comparison_current.validate(db, row[2], row[3], _comparison_messages(value),
                                          value[goal_comparison_current.KEY])
+        goal_comparison_current.validate_steps(db, gid, row[3], value[goal_comparison_current.KEY])
     basis = value.get(goal_comparison_handoff.BASIS)
     if goal_comparison_handoff.REFERENCE in value:
         goal_comparison_handoff.validate_reference(
@@ -190,6 +215,22 @@ def describe(value):
                       row['content'] + ('\n[…此訊息已省略…]' if row['content_truncated'] else '')]
     if value.get('answer_feedback', {}).get('items'):
         lines += [answer_feedback.describe(value['answer_feedback'])]
+    if reference := value.get(issued_text.KEY):
+        lines.append('文字修訂原檔 · ' + reference['name'] + ' · ' + reference.get('sha256', '交付紀錄未能核對'))
+        if companion := reference.get('companion'):
+            lines.append('沿用原交付檔 · ' + companion['name'] + ' · ' + companion.get('sha256', '交付紀錄未能核對'))
+        if suggestion := reference.get('suggestion'):
+            lines.append(f"採用聊天建議 · 原答 #{suggestion['id']}")
+    if reference := value.get('issued_table_reference'):
+        lines.append(f"交付表格來源 · 回答 #{reference['answer_id']}。執行時重新核對原表。")
+    if reference := value.get('issued_transfer_reference'):
+        lines.append(f"原單來源 · 回答 #{reference['answer_id']}。執行時重新核對原單及本機副本。")
+        if edits := reference.get('report_edits'):
+            lines.append('查單後的現場回報 · 使用者訊息 ' + '、'.join(f"#{edit['user_id']}" for edit in edits))
+    if reference := value.get('delivery_comparison_reference'):
+        lines += [f"交付比較來源 · 回答 #{reference['answer_id']}。執行時分別核對兩份原始交付收據。"]
+        if edits := reference.get('format_edits'):
+            lines.append('比較後的格式更正 · 使用者訊息 ' + '、'.join(f"#{edit['user_id']}" for edit in edits))
     if 'comparison_current_fields' in value:
         from . import goal_comparison_current
         lines += [goal_comparison_current.describe(value[goal_comparison_current.KEY])]

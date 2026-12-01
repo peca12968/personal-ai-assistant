@@ -57,7 +57,7 @@ class EvolutionLifecycleTests(unittest.TestCase):
             self.assertFalse(destroy.called)
             self.assertTrue(first.cancel.is_set())
             self.assertTrue(second.cancel.is_set())
-            first.events.put(('done', {'status': 'published'}))
+            first.events.put(('done', {'status': 'committed_local'}))
             first.poll()
             self.app.close()
             self.assertFalse(destroy.called)
@@ -109,12 +109,12 @@ class EvolutionLifecycleTests(unittest.TestCase):
         view = self.view()
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()
         def work(*args, **kwargs):
-            kwargs['progress']('publishing')
+            kwargs['progress']('committing')
             entered.set()
             try:
                 if not release.wait(5):
                     raise RuntimeError('test release timeout')
-                return {'status': 'published', 'test_only': True}
+                return {'status': 'committed_local', 'test_only': True}
             finally:
                 finished.set()
         with patch('assistant.evolution_ui.improve', side_effect=work), patch.object(self.root, 'destroy') as destroy:
@@ -125,7 +125,7 @@ class EvolutionLifecycleTests(unittest.TestCase):
                 self.assertFalse(destroy.called)
                 self.assertTrue(view.cancel.is_set())
                 view.poll()
-                self.assertIn('發布中', view.output.get('1.0', 'end'))
+                self.assertIn('提交到本機 Git', view.output.get('1.0', 'end'))
             finally:
                 release.set()
                 self.assertTrue(finished.wait(3))
@@ -134,7 +134,7 @@ class EvolutionLifecycleTests(unittest.TestCase):
             self.assertEqual(item[0], 'done')
             view.events.put(item)
             view.poll()
-            self.assertIn('published', view.output.get('1.0', 'end'))
+            self.assertIn('committed_local', view.output.get('1.0', 'end'))
             self.app.close()
             destroy.assert_called_once()
 

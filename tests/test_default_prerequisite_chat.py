@@ -31,7 +31,8 @@ class DefaultPrerequisiteChatTests(unittest.TestCase):
 
     def run_cli(self, *args, entry=daily_chat.main):
         output = io.StringIO()
-        with patch('sys.argv', ['assistant', '--data-dir', str(self.path), *args]), \
+        engine_args = [] if '--engine' in args else ['--engine', 'codex']
+        with patch('sys.argv', ['assistant', '--data-dir', str(self.path), *engine_args, *args]), \
                 patch('assistant.__main__.CodexEngine', return_value=self.engine), \
                 patch.object(daily_chat, 'CodexEngine', return_value=self.engine), redirect_stdout(output):
             entry()
@@ -94,6 +95,13 @@ class DefaultPrerequisiteChatTests(unittest.TestCase):
         self.engine.answer.assert_not_called()
 
     def test_default_desktop_and_non_chat_commands_keep_distinct_paths(self):
+        with patch('sys.argv', ['assistant', '--data-dir', str(self.path)]), \
+                patch.object(daily_chat, 'LocalEngine') as local, \
+                patch.object(daily_chat, 'CodexEngine', side_effect=AssertionError('unexpected cloud call')), \
+                patch.object(daily_chat, 'run_daily_window') as window:
+            daily_chat.main()
+            local.assert_called_once_with(self.path, experiment=None, batch=None, active=True, recover_chat_budget=True)
+            self.assertIs(window.call_args.args[1].engine, local.return_value)
         with patch.object(daily_chat, 'run_daily_window') as run:
             self.run_cli()
             self.assertEqual(run.call_args.kwargs, {'default_chat': True})

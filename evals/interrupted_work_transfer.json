@@ -1,0 +1,27 @@
+{
+  "later-design": {
+    "history":[
+      {"role":"user","content":"工坊要重做門簾。我在「青禾」和「禾青」之間猶豫。"},
+      {"role":"assistant","content":"這次想用哪款？"},
+      {"role":"user","content":"就後面那款吧。桌旗另外算，桌旗已經選了「灰羽」。"},
+      {"role":"assistant","content":"了解。"},
+      {"role":"user","content":"對了，工作桌下有一箱舊布。"},
+      {"role":"assistant","content":"收到了。"}
+    ],
+    "turns":[
+      ["說回工坊的門簾，給師傅看的那一欄只收花名。幫我把選好的填上。","禾青"],
+      ["門簾還是換另外一款好了。兩個花名都要，先桌旗再門簾，請用全形斜線分隔。","灰羽／青禾"]
+    ]
+  },
+  "display-order": {
+    "history":[
+      {"role":"user","content":"快報欄名我在「晴窗」跟「林間」之間挑。"},
+      {"role":"assistant","content":"我剛列的順序是「林間」、「晴窗」。你看要哪個？"},
+      {"role":"user","content":"照你排的，就前面那個。"},
+      {"role":"assistant","content":"了解。"},
+      {"role":"user","content":"順便說一下，紙張週三到。"},
+      {"role":"assistant","content":"好。"}
+    ],
+    "turns":[["回到快報那個欄名，送印單只收原字。定下來的是什麼？","林間"]]
+  }
+}

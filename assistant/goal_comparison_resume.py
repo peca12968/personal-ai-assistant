@@ -149,9 +149,7 @@ def recorded(db, goal, originals, *, validate_evidence=False):
         indices = _recorded_indices(entry, match)
         if validate_evidence:
             evidence = entry['evidence']
-            if (not isinstance(evidence, dict) or evidence.keys() != {'rows', 'cutoffs'}
-                    or goal_comparison_handoff.evidence(
-                        db, goal['session_id'], originals, cutoffs=evidence['cutoffs']) != evidence
+            if (not goal_comparison_handoff.matches_evidence(db, goal['session_id'], originals, evidence)
                     or _confirmed(match['rows'] if 'rows' in match else indices, evidence) != indices):
                 raise ValueError('比較接續的保存來源與已確認欄位不符。')
         for index in indices:

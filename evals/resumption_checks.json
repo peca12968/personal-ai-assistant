@@ -1,0 +1,25 @@
+{
+  "return-to-banner": {
+    "history":[
+      {"role":"user","content":"碼頭的布旗，我在「潮白」與「白潮」之間選。"},
+      {"role":"assistant","content":"你想選哪個？"},
+      {"role":"user","content":"就前面那個吧。牆上的大字已經是「磯影」。"},
+      {"role":"assistant","content":"好。"},
+      {"role":"user","content":"車子下午才來。"},
+      {"role":"assistant","content":"了解。"}
+    ],
+    "turns":[
+      ["說回碼頭的布旗，請只寫當時選的花名。","潮白"],
+      ["布旗改用另一款。只給我布旗的新花名。","白潮"]
+    ]
+  },
+  "cross-topic": {
+    "history":[
+      {"role":"user","content":"海報的底色，我在「木青」和「霜藍」之間挑。"},
+      {"role":"assistant","content":"你想用哪款？"},
+      {"role":"user","content":"就後面那款。信封早就定了「霧紫」。"},
+      {"role":"assistant","content":"知道了。"}
+    ],
+    "turns":[["回到信封，給我當時選的顏色，顏色名以外都不用。","霧紫"]]
+  }
+}

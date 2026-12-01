@@ -6,10 +6,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from assistant import autonomy, companion_profile as p
+from assistant import autonomy, companion_profile as p, profile_tone_read
 from assistant.backup import create_backup, restore_backup, validate_database
-from assistant.engine import Assistant
+from assistant.engine import Assistant, IIS_CHAT_INTERFACE, render_prompt
+from assistant.local_chat_budget import recovery_prompt
+from assistant.qwen27_engine import ALIAS, Q8_ALIAS, Qwen27Engine
 from assistant.store import Store
+from scripts.learning.runtime import web_model_task
 from test_autonomy import ScriptedEngine, action
 
 
@@ -101,6 +104,171 @@ class CompanionProfileTests(unittest.TestCase):
         self.assertEqual(p.get_profile(self.store), saved)
         self.assertEqual(self.store.answer_context(result['id'])['current_request'], '以後妳叫小杉。')
         # This tests host persistence only; model claims require live review.
+
+    def test_chat_reads_full_saved_tone_across_temporary_requests_and_restore(self):
+        from scripts.daily_expenses import DailyAssistant
+
+        engine = ScriptedEngine('這次用活潑語氣。')
+        app = DailyAssistant(self.store, engine)
+        question = '我目前儲存的回覆風格是什麼？請完整照錄。'
+        missing = app.ask(self.sid, question)
+        self.assertEqual(missing['content'], '目前沒有儲存語氣偏好。')
+        self.assertEqual(profile_tone_read.read(self.store, missing['id'])['plan']['revision'], 0)
+        self.assertFalse(engine.prompts)
+
+        self.save(tone='direct')
+        app.ask(self.sid, '這一次用活潑語氣回我。')
+        result = app.ask(self.sid, question)
+        self.assertEqual(result['content'], p.OPTIONS['tone']['direct'])
+        self.assertEqual(result[profile_tone_read.FIELD]['plan']['revision'], 1)
+        self.assertEqual(len(engine.prompts), 1)
+        self.save(tone='warm')
+        newer = app.ask(self.store.new_session(), '請逐字寫出我目前儲存的說話風格。')
+        self.assertEqual(newer['content'], p.OPTIONS['tone']['warm'])
+        self.assertEqual(len(engine.prompts), 1)
+        archive = create_backup(self.store.path)['path']
+        restore_backup(archive, self.root / 'profile-read')
+        restored = Store(self.root / 'profile-read' / 'assistant.sqlite3')
+        self.assertEqual(profile_tone_read.read(restored, result['id'])['output'], p.OPTIONS['tone']['direct'])
+        with restored.connect() as db:
+            db.execute("""UPDATE answer_contexts SET payload=json_set(payload, '$.profile_tone_read.plan.revision',2)
+                          WHERE message_id=?""", (result['id'],))
+        with self.assertRaises(ValueError):
+            validate_database(restored.path)
+
+    def test_quoted_mixed_and_model_only_requests_use_the_model(self):
+        engine = ScriptedEngine('引用', '混合', '過去', '模型對照')
+        app = Assistant(self.store, engine)
+        question = '我現在儲存的語氣是哪一項？'
+        for request, expected in (('「' + question + '」是範例。', '引用'),
+                                  (question + '再寫一則公告。', '混合'),
+                                  ('我先前指定的回覆風格是什麼？', '過去')):
+            self.assertEqual(app.ask(self.sid, request)['content'], expected)
+        raw = Assistant(self.store, engine, allow_local_evidence=False)
+        self.assertEqual(raw.ask(self.sid, question)['content'], '模型對照')
+        self.assertEqual(len(engine.prompts), 4)
+
+    def test_single_turn_tone_and_restored_default_reach_both_prompt_paths(self):
+        class Local(ScriptedEngine):
+            def describe(self):
+                return {'kind': 'local_qwen', 'runs_on_this_computer': True, 'confirmed_batch': True}
+
+        self.save(tone='warm')
+        engine = Local('收到。', '登記已截止。', '研習將於週五開放。')
+        app = Assistant(self.store, engine)
+        one = app.ask(self.sid, '這次用「活潑親切」的語氣回答。請寫一句課程報名提醒。')
+        current = self.store.answer_context(one['id'])
+        self.assertEqual(current[p.TONE_SCOPE], {'kind': 'one_turn_v1', 'tone': 'lively', 'revision': 1})
+        lookup = app.ask(self.sid, '我目前儲存的回覆風格是什麼？請完整照錄。')
+        self.assertEqual(lookup['content'], p.OPTIONS['tone']['warm'])
+        self.assertEqual(len(engine.prompts), 1)
+        later = app.ask(self.sid, '請寫一句提醒大家展覽登記已截止。')
+        followup = self.store.answer_context(later['id'])
+        self.assertEqual(followup[p.TONE_SCOPE], {'kind': 'profile_after_one_turn_v1', 'tone': 'warm',
+                                                 'revision': 1, 'expired_message_id': one['user_message_id']})
+        for index, label in ((0, '只為這則回覆指定「活潑親切、適度幽默」'),
+                             (1, '本輪語氣預設為「溫柔自然、清楚直接」')):
+            prompt = engine.prompts[index]
+            self.assertIn(label, prompt)
+            recovered = recovery_prompt(prompt)
+            self.assertIsNotNone(recovered)
+            self.assertIn(label, recovered)
+            self.assertNotIn('沒有指定時，以沉穩簡潔的方式提供完整答案。', recovered)
+        third = app.ask(self.sid, '請寫一句提醒大家研習週五開放。')
+        self.assertNotIn(p.TONE_SCOPE, self.store.answer_context(third['id']))
+        self.assertEqual(p.get_profile(self.store)['settings']['tone'], 'warm')
+        self.save(tone='direct')
+        backup = create_backup(self.store.path)
+        destination = self.root / 'tone-restored'
+        restore_backup(backup['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(p.get_profile(restored)['settings']['tone'], 'direct')
+        self.assertEqual(restored.answer_context(later['id'])[p.TONE_SCOPE], followup[p.TONE_SCOPE])
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('這次用沉穩語氣回我。', one['user_message_id']))
+        with self.assertRaisesRegex(ValueError, '單次語氣與原本的回答流程不一致'):
+            validate_database(restored.path)
+
+    def test_tone_scope_does_not_treat_quotes_hypotheses_or_competing_requests_as_directives(self):
+        app = Assistant(self.store, None)
+        for question in (
+            '「這次用活潑語氣回答。」是我要你分析的一句話。',
+            '如果這次用活潑語氣回答，會更合適嗎？',
+            '這次用活潑語氣回我。這次用沉穩語氣回答。',
+            '這次用活潑語氣回我，這次用沉穩語氣回答。',
+            '這次用活潑語氣回答嗎？',
+            '從今天開始都用活潑語氣回答。',
+            '只根據這則訊息回答。這次用活潑語氣回我。',
+            '「這則的口吻活潑親切一點。」只是示例。',
+            '如果這封寫得活潑親切一些，會更好嗎？',
+            '這則不用寫得活潑。',
+            '本則口吻活潑一點嗎？',
+            '這次用沉穩語氣回答，這則的口吻活潑一點。',
+        ):
+            self.assertNotIn(p.TONE_SCOPE, app.prepare_context(self.sid, question), question)
+        raw = Assistant(self.store, None, allow_local_evidence=False)
+        question = '這次用活潑語氣回我。請寫一句話。'
+        self.assertIn(p.TONE_SCOPE, app.prepare_context(self.sid, question))
+        self.assertNotIn(p.TONE_SCOPE, raw.prepare_context(self.sid, question))
+
+    def test_message_bound_tone_expires_but_restores_saved_preferences_and_replays(self):
+        saved = self.save(tone='direct', support='action_first', assistant_name='青禾')
+        engine = ScriptedEngine('可以延後登記。', '器材請在週四歸還。')
+        app = Assistant(self.store, engine)
+        first = '本封請以「溫柔清楚」語氣回覆。請寫一封器材登記延期通知。'
+        current = app.ask(self.sid, first)
+        checked = app.ask(self.sid, '我目前儲存的語氣是什麼？只回原文。')
+        self.assertEqual(checked['content'], p.OPTIONS['tone']['direct'])
+        self.assertEqual(len(engine.prompts), 1)
+        last = app.ask(self.sid, '維持通知格式，請詳細說明器材須在週四歸還。')
+        initial = self.store.answer_context(current['id'])
+        restored = self.store.answer_context(last['id'])
+        self.assertEqual(initial[p.TONE_SCOPE], {'kind': 'one_turn_v2', 'tone': 'warm', 'revision': 1})
+        self.assertEqual(restored[p.TONE_SCOPE], {'kind': 'profile_after_one_turn_v2', 'tone': 'direct', 'revision': 1,
+                                                 'expired_message_id': current['user_message_id']})
+        self.assertIn('沿用仍適用的內容和格式', engine.prompts[-1])
+        self.assertEqual(restored['communication']['length_hint'], 'detailed')
+        self.assertEqual(restored['companion_profile'], saved)
+        self.assertEqual(p.get_profile(self.store), saved)
+        self.save(tone='lively')
+        archive = create_backup(self.store.path)['path']
+        backup = self.root / 'spoken-tone-restored'
+        restore_backup(archive, backup)
+        restored_store = Store(backup / 'assistant.sqlite3')
+        self.assertEqual(restored_store.answer_context(last['id'])[p.TONE_SCOPE], restored[p.TONE_SCOPE])
+        self.assertEqual(p.get_profile(restored_store)['settings']['tone'], 'lively')
+
+    def test_web_models_receive_tone_scope_with_compact_chat_and_keep_training_inputs(self):
+        class Web(ScriptedEngine):
+            def describe(self):
+                return {'kind': 'local_qwen', 'interface': IIS_CHAT_INTERFACE, 'runs_on_this_computer': True}
+
+        self.save(tone='direct')
+        engine = Web('快來報名吧！', '報名已截止。')
+        app = Assistant(self.store, engine)
+        first = '本輪請用「活潑親切」的口吻回覆，請寫一句報名提醒。'
+        second = '報名已截止，這次請詳細說明。'
+        with web_model_task('chat'):
+            app.ask(self.sid, first)
+            followup = app.ask(self.sid, second)
+        context = self.store.answer_context(followup['id'])
+        self.assertEqual(context['communication']['length_hint'], 'detailed')
+        self.assertEqual(context[p.TONE_SCOPE]['tone'], 'direct')
+        for alias in (ALIAS, Q8_ALIAS):
+            runner = object.__new__(Qwen27Engine)
+            runner.alias = alias
+            for index, expected in ((0, '只為這則回覆指定「活潑親切、適度幽默」'),
+                                    (1, '本輪語氣預設為「沉穩簡潔、偏重效率」')):
+                system, user = runner.messages(engine.prompts[index])
+                with self.subTest(alias=alias, index=index):
+                    self.assertIn(expected, system['content'])
+                    payload = json.loads(user['content'].split('\n', 1)[1])
+                    self.assertEqual(payload['current_request'], (first, second)[index])
+                    self.assertNotIn(p.TONE_SCOPE, payload)
+            with web_model_task('training'):
+                training = app.prepare_context(self.store.new_session(), first)
+            self.assertNotIn(p.TONE_SCOPE, training)
+            self.assertNotIn('只為這則回覆指定', runner.messages(render_prompt(training))[0]['content'])
 
     def test_backups_preserve_profile_and_missing_old_table_migrates_to_defaults(self):
         saved = self.save(assistant_name='小禾', support='listen_first')

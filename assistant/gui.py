@@ -15,6 +15,8 @@ class App:
     def __init__(self, root, store, engine):
         self.root, self.store = root, store
         self.assistant = Assistant(store, engine)
+        describe = getattr(engine, 'describe', None)
+        self.local_model = callable(describe) and describe().get('runs_on_this_computer') is True
         self.events = queue.Queue()
         self.cancel = threading.Event()
         self.busy = False
@@ -45,8 +47,8 @@ class App:
         tk.Label(header, text="個人 AI 助理", bg=BG, fg=FG,
                  font=("Microsoft JhengHei UI", 22, "bold")).pack(side="left")
         ttk.Button(header, text="工作工具", command=self.work_tools).pack(side='right', padx=(12, 0))
-        ttk.Button(header, text='自我改進（Codex）' if getattr(engine, 'display_name', None) else '自我改進',
-                   command=self.self_improve).pack(side='right', padx=(8, 0))
+        ttk.Button(header, text='本機模型學習' if self.local_model else '自我改進',
+                   command=self.learning_queue if self.local_model else self.self_improve).pack(side='right', padx=(8, 0))
         ttk.Button(header, text='自主目標', command=self.autonomous_goals).pack(side='right', padx=(8, 0))
         tk.Label(header, text=getattr(engine, 'display_name', "聊天建議  ·  本機記憶"), bg=BG, fg=ACCENT,
                  font=("Microsoft JhengHei UI", 11)).pack(side="right")
@@ -79,6 +81,8 @@ class App:
         menu.add_command(label='管理長期記憶', command=self.memories)
         menu.add_command(label='夥伴設定', command=self.companion_settings)
         menu.add_command(label='本機學習佇列', command=self.learning_queue)
+        if self.local_model:
+            menu.add_command(label='本機溝通短語改進', command=self.self_improve)
         menu.add_command(label='主動回顧提醒', command=self.reminder_settings)
         memory_menu.configure(menu=menu)
         memory_menu.pack(fill='x', pady=4)
@@ -121,14 +125,15 @@ class App:
         self.input.bind("<Control-Return>", lambda event: self.send())
         actions = tk.Frame(main, bg=BG, pady=10)
         actions.grid(row=3, column=0, sticky="ew")
-        tk.Label(actions, text="Ctrl + Enter 傳送  ·  參考內容會傳給 Codex", bg=BG, fg=MUTED).pack(side="left")
+        destination = "由本機模型回答" if self.local_model else "參考內容會傳給 Codex"
+        tk.Label(actions, text="Ctrl + Enter 傳送  ·  " + destination, bg=BG, fg=MUTED).pack(side="left")
         self.send_btn = ttk.Button(actions, text="傳送", command=self.send)
         self.send_btn.pack(side="right")
         self.stop_btn = ttk.Button(actions, text="停止", command=self.cancel.set, state="disabled")
         self.stop_btn.pack(side="right", padx=6)
         self.retry_btn = ttk.Button(actions, text='重試最後一題', command=self.retry_answer)
         self.retry_btn.pack(side='right', padx=6)
-        self.status = tk.StringVar(value="就緒 · 記憶與對話只存本機，不納入 GitHub 程式更新")
+        self.status = tk.StringVar(value="就緒 · 程式版本、記憶與對話保存在本機")
         tk.Label(root, textvariable=self.status, bg=BG, fg=MUTED, anchor="w", padx=24, pady=10).grid(row=3, column=0, sticky="ew")
         self.reminder_frame = tk.Frame(root, bg=PANEL, padx=18, pady=8)
         self.reminder_frame.grid(row=2, column=0, sticky='ew')
@@ -161,16 +166,25 @@ class App:
 
     def self_improve(self):
         from .evolution_ui import EvolutionWindow
-        EvolutionWindow(self.root)
+        if self.local_model:
+            return EvolutionWindow(self.root, local_engine=self.assistant.engine)
+        return EvolutionWindow(self.root)
 
     def goal_from_chat(self):
         if self.busy:
             return
         from .autonomy_ui import AutonomousWindow
-        draft = self.input.get('1.0', 'end').strip() or '依照本對話已確認的需求，完成可處理的工作並提供可核對的成果。'
+        draft = self.input.get('1.0', 'end').strip()
+        recent = None
+        if not draft:
+            from .issued_text import chat_request
+            with self.store.connect() as db:
+                recent = chat_request(db, self.sid)
+            draft = recent[0] if recent else '依照本對話已確認的需求，完成可處理的工作並提供可核對的成果。'
         # A new draft must not overwrite another goal window's unsaved objective.
         view = AutonomousWindow(self.root, self.store, self.sid, self.assistant.engine,
-                                from_chat=True, initial_objective=draft, discuss_report=self.discuss_goal_report)
+                                from_chat=True, initial_objective=draft, discuss_report=self.discuss_goal_report,
+                                revision_preview=recent)
         self.autonomous_windows.append(view)
 
     def autonomous_goals(self, sid=None, gid=None):
@@ -543,7 +557,7 @@ class App:
         if self.closing:
             return
         from .task_ui import TaskWindow
-        TaskWindow(self.root, self.store, self.sid)
+        TaskWindow(self.root, self.store, self.sid, engine=self.assistant.engine)
 
     def inspect_context(self):
         from .context_ui import show_context
@@ -551,7 +565,7 @@ class App:
 
     def feedback_report(self):
         from .feedback_ui import FeedbackWindow
-        FeedbackWindow(self.root, self.store)
+        FeedbackWindow(self.root, self.store, allow_code_changes=not self.local_model)
 
     def learning_queue(self):
         from .learning_ui import LearningWindow
@@ -588,7 +602,7 @@ class App:
             window.request_shutdown()
         data_active = any(window.active() for window in data_windows)
         if self.busy or data_active or any(window.busy for window in self.autonomous_windows + self.memory_draft_windows + evolution_windows):
-            self.status.set('正在等候自我改進停止；已開始的套用／發布會完成後再關閉。'
+            self.status.set('正在等候自我改進停止；已開始的套用／提交會完成後再關閉。'
                             if any(window.busy for window in evolution_windows) else '正在停止工作並等候資料處理收尾…'
                             if data_active else '正在停止推理引擎…')
             self.root.after(200, self.close)

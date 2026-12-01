@@ -50,6 +50,14 @@ class CommunicationTests(unittest.TestCase):
 
 
 class EvolutionTests(unittest.TestCase):
+    def test_default_cli_rollback_uses_no_proposal_engine(self):
+        from assistant.__main__ import main
+        with patch.object(sys, 'argv', ['assistant', '--rollback-improvement', 'saved-run']), \
+                patch.object(ev, 'rollback', return_value={'status': 'committed_local'}) as rollback, \
+                patch.object(ev, 'CodexEngine', side_effect=AssertionError('Unexpected proposal engine')):
+            main()
+        rollback.assert_called_once_with('saved-run')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -216,29 +224,27 @@ class EvolutionTests(unittest.TestCase):
         with patch.object(ev, 'CHECKS', []), patch.object(ev, 'run_checked', side_effect=ValueError('offline')):
             with self.assertRaises(ValueError):
                 ev.improve('goal', [self.name], root=self.root, engine=self.engine())
-        self.assertEqual(self.reports()[0]['status'], 'applied_unpublished')
+        self.assertEqual(self.reports()[0]['status'], 'applied_unverified')
         self.assertEqual((self.root / self.name).read_text(), 'VALUE = 2\n')
 
     def test_real_candidate_and_local_git_publish_keep_private_data_out(self):
-        remote = self.root / 'data/remote.git'
-        remote.parent.mkdir(exist_ok=True)
-        (remote.parent / 'private.txt').write_text('private-marker-DO-NOT-SEND', encoding='utf-8')
-        subprocess.run(['git', 'init', '--bare', '-q', str(remote)], check=True)
-        self.command('remote', 'add', 'origin', str(remote))
+        private = self.root / 'data/private.txt'
+        private.parent.mkdir(exist_ok=True)
+        private.write_text('private-marker-DO-NOT-SEND', encoding='utf-8')
         original_run = ev.run_checked
         def run(command, cwd, log, cancel=None, timeout=180):
             if 'publish.py' in str(command[1]):
-                if ev.git(self.root, 'status', '--porcelain'):
-                    self.command('add', self.name)
-                    self.command('commit', '-qm', 'verified test')
-                self.command('push', '-q', 'origin', 'HEAD')
+                with patch.object(publish, 'ROOT', self.root), patch.object(sys, 'argv', command[1:]), \
+                        patch.object(publish, 'validate_project'):
+                    publish.main()
             else:
                 original_run(command, cwd, log, cancel, timeout)
         with patch.object(ev, 'CHECKS', [('-m', 'py_compile', self.name)]), patch.object(ev, 'run_checked', side_effect=run):
             result = ev.improve('goal', [self.name], root=self.root, engine=self.engine())
-        self.assertEqual(result['status'], 'published')
+        self.assertEqual(result['status'], 'committed_local')
         self.assertNotEqual(result['commit'], self.base)
         self.assertNotIn('private-marker', self.prompt)
+        self.assertNotIn('data/', ev.git(self.root, 'ls-tree', '-r', '--name-only', 'HEAD'))
         self.assertFalse((Path(result['directory']) / 'candidate/data/private.txt').exists())
         self.assertEqual(ev.clean_head(self.root), result['commit'])
         context = improvement_context(self.root, '你是不是改了程式？')
@@ -249,7 +255,7 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(improvement_context(self.root, 'hello'), [])
         with patch.object(ev, 'run_checked', side_effect=run):
             reverted = ev.rollback(result['id'], root=self.root)
-        self.assertEqual(reverted['status'], 'published')
+        self.assertEqual(reverted['status'], 'committed_local')
         self.assertEqual((self.root / self.name).read_text(), 'VALUE = 1\n')
         context = improvement_context(self.root, '自我改進')
         self.assertTrue(context[0]['rollback_recorded'])

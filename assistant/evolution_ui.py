@@ -12,8 +12,9 @@ from .ui_layout import ScrollableForm, fit_window
 
 
 class EvolutionWindow:
-    def __init__(self, parent, initial_draft=None, source_check=None):
+    def __init__(self, parent, initial_draft=None, source_check=None, *, local_engine=None):
         self.source_check = source_check
+        self.local_engine = local_engine
         # A feedback dialog may close while this worker is still publishing.
         # Keep the window owned by the application, not that temporary dialog.
         self.root = parent._root()
@@ -30,13 +31,13 @@ class EvolutionWindow:
         self.goal = tk.Text(body, height=5, wrap='word')
         self.goal.pack(fill='x', padx=16)
         self.targets = {}
-        for name in EDITABLE:
+        for name in EDITABLE if local_engine is None else EDITABLE[:1]:
             value = tk.BooleanVar(value=name in (EDITABLE[0], EDITABLE[3]))
             self.targets[name] = value
             ttk.Checkbutton(body, text=name, variable=value).pack(anchor='w', padx=16)
         self.imported_suite = None
         self.holdout_suite = None
-        frame = ttk.LabelFrame(body, text='驗收例子（選填；未提供時僅驗證既有功能）', padding=8)
+        frame = ttk.LabelFrame(body, text='回答長度驗收例子' if local_engine is not None else '驗收例子（選填；未提供時僅驗證既有功能）', padding=8)
         frame.pack(fill='x', padx=16, pady=8)
         ttk.Label(frame, text='輸入一句話，指定溝通模組應如何辨識：').pack(anchor='w')
         self.example = ttk.Entry(frame)
@@ -60,13 +61,19 @@ class EvolutionWindow:
         self.holdout_import=ttk.Button(holdout_controls,text='匯入保留案例 JSON',command=self.import_holdout);self.holdout_import.pack(side='left')
         self.holdout_clear=ttk.Button(holdout_controls,text='清除保留案例',command=self.clear_holdout);self.holdout_clear.pack(side='left',padx=8)
         self.holdout_show=ttk.Button(holdout_frame,text='查看完整保留案例',command=lambda:self.show_cases(held_out=True));self.holdout_show.pack(anchor='w',pady=4)
-        self.layout.wrapped_label(body, wraplength=700, text=(
-            '每次按下開始，只執行一輪：AI 改碼 → 副本測試 → 套用 → 私人 GitHub。'
+        self.preview = tk.BooleanVar(value=local_engine is not None)
+        if local_engine is not None:
+            ttk.Checkbutton(body, variable=self.preview, text='僅在副本試跑').pack(anchor='w', padx=16)
+        description = ('使用目前的本機模型，從例句選出一個表示簡短或詳細的中文短語。'
+                       '取消勾選試跑後，程式會在完整驗證通過時套用並提交。' if local_engine is not None else
+            '每次按下開始，只執行一輪：AI 改碼 → 副本測試 → 套用 → 本機 Git 提交。'
             '測試會以目前帳號執行候選 Python 程式；副本是版本隔離，不是作業系統沙箱。'
-            '發布成功後重新開啟助理，讓所有變更生效。')).pack(fill='x', padx=16, pady=10)
+            '提交成功後重新開啟助理，讓所有變更生效。')
+        self.layout.wrapped_label(body, wraplength=700, text=description).pack(fill='x', padx=16, pady=10)
         buttons = ttk.Frame(body)
         buttons.pack(fill='x', padx=16)
-        self.start = ttk.Button(buttons, text='開始改進並發布', command=self.begin)
+        self.start = ttk.Button(buttons, text='開始本機短語改進' if local_engine is not None else '開始改進並存到本機',
+                                command=self.begin)
         self.start.pack(side='left')
         self.stop = ttk.Button(buttons, text='停止（套用前）', command=self.cancel.set, state='disabled')
         self.stop.pack(side='left', padx=8)
@@ -169,6 +176,8 @@ class EvolutionWindow:
         from .acceptance import validate_suite
         try:
             suite=validate_suite(suite,selected) if suite is not None else None
+            if self.local_engine is not None and not suite:
+                raise ValueError('請填一個需要改進的例句及預期回答長度，或匯入驗收案例。')
             withheld=validate_suite(self.holdout_suite) if self.holdout_suite is not None else None
             if withheld is not None and suite is None:
                 raise ValueError('保留驗收需搭配提供給模型的驗收案例或單一例子。')
@@ -179,11 +188,13 @@ class EvolutionWindow:
         self.cancel.clear()
         self.start.configure(state='disabled')
         self.stop.configure(state='normal')
+        options = ({'engine': self.local_engine, 'local_style': True, 'preview': self.preview.get()}
+                   if self.local_engine is not None else {})
 
         def work():
             try:
                 result = improve(goal, selected, cancel=self.cancel, acceptance=suite, holdout=withheld,
-                                 progress=lambda state: self.events.put(('progress', state)))
+                                 progress=lambda state: self.events.put(('progress', state)), **options)
                 self.events.put(('done', result))
             except Exception as exc:
                 self.events.put(('error', str(exc)))
@@ -192,11 +203,15 @@ class EvolutionWindow:
     def poll(self):
         labels = {'preparing': '準備程式副本', 'generating': 'AI 正在產生程式變更',
                   'baseline_testing': '先量測改版前的驗收結果', 'acceptance_testing': '核對改前與改後的案例結果',
+                  'repairing_proposal': '模型正從原例句重新選取短語',
                   'holdout_baseline_testing': '量測原版的保留案例（不加入提案提示）',
                   'holdout_testing': '檢查候選的保留案例；未全數通過就不套用',
                   'needs_reproduction': '提供的案例原已通過，但保留案例有失敗；未改碼，請補上能重現問題的提供案例',
-                  'no_change_needed': '指定案例目前已全數通過；沒有改碼或發布，請補上能重現問題的案例',
+                  'no_change_needed': '指定案例目前已全數通過；沒有改碼或提交，請補上能重現問題的案例',
                   'testing': '檢查候選程式', 'applying': '測試通過，套用變更',
+                  'preview_verified': '副本已通過指定案例，程式保存在本次試跑目錄',
+                  'committing': '正在核對並提交到本機 Git', 'committed_local': '已存到本機 Git，重新開啟助理生效',
+                  'applied_unverified': '改動已套用，本機提交尚待核對，請查看執行紀錄',
                   'publishing': '發布中，請等候完成', 'published': '已發布，重新開啟助理生效',
                   'not_applied': '未套用，原版本保留',
                   'applied_unpublished': '已套用但發布未確認；請查看紀錄並重試 Publish.cmd'}
@@ -221,7 +236,7 @@ class EvolutionWindow:
     def close(self):
         if self.busy:
             self.cancel.set()
-            self.append('已要求停止；若已開始套用／發布，請等候完成再關閉。')
+            self.append('已要求停止；若已開始套用／提交，請等候完成再關閉。')
         else:
             self.window.after_cancel(self.poll_timer)
             self.root._assistant_evolution_windows.remove(self)

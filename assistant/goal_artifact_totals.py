@@ -112,6 +112,10 @@ def _row_revision(goal, step, row, column, cell, entity, old_total, current, pri
     if len(candidates) != 1:
         return None
     (count, weight), source = candidates[0]
+    current = fields._for_source(current, source['citation'])
+    prior = fields._for_source(prior, source['citation'])
+    if (entity, ('mass', '總')) in (current.keys() | prior.keys()):
+        return None
     count_key, weight_key = (entity, ('count', '')), (entity, ('mass', weight[1]))
     # The count correction grammar refers to pieces; bags, boxes and portions
     # still use their own original count and can each have a weight correction.
@@ -139,7 +143,7 @@ def _row_revision(goal, step, row, column, cell, entity, old_total, current, pri
     if calculation is None:
         return None
     updated = {key: Fraction(correction['value']) for key, correction in changes}
-    return {
+    result = {
         'entity': entity, 'field': '總重量', 'csv_column': column, 'previous_value': str(old_total),
         'value': str(updated.get(count_key, count[0]) * updated.get(weight_key, weight[0])),
         'value_unit': '公克', 'previous_sources': [source, *(proof for proof in (count_source, weight_source) if proof != source)],
@@ -147,14 +151,17 @@ def _row_revision(goal, step, row, column, cell, entity, old_total, current, pri
         'required_corrections': sorted({*(correction['citation'] for _, correction in changes), *count_notes, *weight_notes}
                                        - {prior[key]['citation'] for key in updated if key in prior}),
     }
+    if any(correction.get('scope_citation') for _, correction in changes):
+        result['scope_citation'] = source['citation']
+    return result
 
 
-def provenance(goal, writes):
+def provenance(goal, writes, *, scoped=True):
     notes = goal.get('guidance_sources', ())
-    latest = fields._latest(notes)
+    latest = fields._latest(notes, scoped=scoped)
     if not latest:
         return {}
-    total_rows = {(entity, ('mass', '總')): True for entity, scope in latest
+    total_rows = {(entity, ('mass', '總')): True for entity, scope, _ in latest
                   if scope == ('count', '') or scope[0] == 'mass' and scope[1].startswith('每')}
     result = {}
     for key, step in writes.items():
@@ -165,9 +172,9 @@ def provenance(goal, writes):
         current = {key: correction for key, correction in latest.items() if correction['steps_seen'] >= sequence}
         if not current:
             continue
-        prior = fields._latest(note for note in notes if note['steps_seen'] < sequence)
+        prior = fields._latest((note for note in notes if note['steps_seen'] < sequence), scoped=scoped)
         for key_scope, column, row, value, _, cell in fields._csv_cells(action['content'], total_rows):
-            if key_scope in latest or value is None:
+            if value is None:
                 continue
             if proof := _row_revision(goal, step, row, column, cell, key_scope[0], value, current, prior):
                 result.setdefault(key, []).append(proof)

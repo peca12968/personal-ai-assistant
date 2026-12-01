@@ -4,10 +4,12 @@ from fractions import Fraction
 import json
 import re
 
+from assistant import conversation_reference, preference_codes, response_delivery
 from assistant.context import CURRENT_MESSAGE_ONLY, _instruction_text, current_message_only
-from assistant.engine import render_prompt
+from assistant.engine import IIS_CHAT_INTERFACE, render_prompt
 from scripts import daily_dialogue, daily_stock
 from scripts.daily_identifiers import missing_literal, omit_unrelated_identifier, supplied_code
+from scripts.learning.runtime import ModelPowerRequired, report_chat_stage, web_lookup_allowed
 
 SEP = r'(?:^|[。！？；，,;？?\n])\s*'
 ONLY = r'(?:請)?只(?:需|要)?(?:回傳|回覆|回答|輸出|給|填入|填|回)'
@@ -508,6 +510,28 @@ class DailyLocalEngine:
         from assistant.prompt_scope import transcription_focus
         if transcription_focus(ctx):
             return draft
+        if not ctx.get('image_inputs') and not ctx['documents'].get('catalog'):
+            if clarification := preference_codes.clarification(question):
+                return clarification
+            lookup = preference_codes.lookup(ctx)
+            if lookup:
+                table, _ = lookup
+                encoded = preference_codes.encode_answer(table, draft)
+                if encoded != draft:
+                    return encoded
+        from scripts import daily_repair
+        repair = daily_repair.deliver(ctx, draft)
+        if repair != draft:
+            return repair
+        revised_notice = daily_dialogue.revised_notice_delivery(ctx, draft)
+        if revised_notice != draft:
+            return revised_notice
+        dated_notice = daily_dialogue.restore_notice_day(ctx, draft)
+        if dated_notice != draft:
+            return dated_notice
+        pair = conversation_reference.omit_pair_header(ctx, draft)
+        if pair != draft:
+            return pair
         if ctx.get('context_scope') == CURRENT_MESSAGE_ONLY and not ctx.get('image_inputs'):
             if (label := _scoped_missing_label(question, draft)) is not None:
                 return label
@@ -517,3 +541,33 @@ class DailyLocalEngine:
             return concise
         delivered = extract(question, omit_unrelated_identifier(ctx, explanation_body(ctx, draft)))
         return daily_stock.concise(ctx, delivered) or delivered
+
+
+class WebChatEngine(DailyLocalEngine):
+    interface = IIS_CHAT_INTERFACE
+
+    def describe(self):
+        return {**super().describe(), 'interface': self.interface}
+
+    def answer_raw(self, prompt, cancel=None):
+        self._check_model_budget()
+        return super().answer_raw(prompt, cancel)
+
+    def answer_with_delivery(self, prompt, cancel=None):
+        self._check_model_budget()
+        if (selected := response_delivery.tool_from_prompt(prompt)) is not None:
+            tool, plan = selected
+            if tool is response_delivery.web_tool_task:
+                raise ValueError('請由網頁送出這則工具工作。')
+            raw = self.answer_raw(prompt, cancel)
+            answer = tool.render_model_answer(plan, raw)
+            delivered = answer, response_delivery.make_receipt(raw, answer, method=tool.METHOD)
+        else:
+            delivered = super().answer_with_delivery(prompt, cancel)
+        report_chat_stage('chat_finalizing')
+        return delivered
+
+    @staticmethod
+    def _check_model_budget():
+        if web_lookup_allowed(lookup_only=True):
+            raise ModelPowerRequired('本輪限 0 模型 tokens，無法執行模型推理。')

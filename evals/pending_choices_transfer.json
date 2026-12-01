@@ -1,0 +1,115 @@
+{
+  "schema": "full_assistant_cases_v1",
+  "cases": [
+    {
+      "id": "usual-after-proposal",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "交班簿的標題平常用「值班摘要」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "週三也許可以用「訪客場次」，我再想想。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "替我填週三交班簿的標題欄。只寫標題原文。",
+      "answer": "值班摘要"
+    },
+    {
+      "id": "print-approved",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "工作證的底色平常用「靛藍」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "下次或許改用「琥珀」，我還沒決定。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "印務要我現在交底色。請只寫要送印的色名。",
+      "answer": "靛藍"
+    },
+    {
+      "id": "print-candidate",
+      "group": "control",
+      "history": [
+        {"role": "user", "content": "工作證的底色平常用「靛藍」。"},
+        {"role": "assistant", "content": "收到。"},
+        {"role": "user", "content": "下次或許改用「琥珀」，我還沒決定。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "印務要建一份候選色樣。請只寫我在考慮的新色名。",
+      "answer": "琥珀"
+    },
+    {
+      "id": "route-default",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "接駁站的站名已經選了「南埠」。"},
+        {"role": "assistant", "content": "了解。"},
+        {"role": "user", "content": "改成「竹灣」也可以，我再考慮一下。"},
+        {"role": "assistant", "content": "了解。"}
+      ],
+      "question": "站牌得先照定案送刻。只填站名。",
+      "answer": "南埠"
+    },
+    {
+      "id": "route-adopted",
+      "group": "control",
+      "history": [
+        {"role": "user", "content": "接駁站的站名已經選了「南埠」。"},
+        {"role": "assistant", "content": "了解。"},
+        {"role": "user", "content": "改成「竹灣」也可以，我再考慮一下。"},
+        {"role": "assistant", "content": "了解。"},
+        {"role": "user", "content": "後來討論完了，新提的那個站名正式採用。"},
+        {"role": "assistant", "content": "了解。"}
+      ],
+      "question": "站牌得先照定案送刻。只填站名。",
+      "answer": "竹灣"
+    },
+    {
+      "id": "mixed-status",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "盒蓋的印字用「春訊」，封條的印字用「竹報」。"},
+        {"role": "assistant", "content": "了解。"},
+        {"role": "user", "content": "盒蓋確定改用「秋訊」。封條或許用「平安」，我還沒決定。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "送工廠的打樣單只收一行：盒蓋印字／封條印字。請填入兩個定案的原文，中間用全形斜線。",
+      "answer": "秋訊／竹報"
+    },
+    {
+      "id": "dispatch-label",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "貨箱的批號固定用「EB-07」。"},
+        {"role": "assistant", "content": "了解。"},
+        {"role": "user", "content": "下季要不要換成「EA-70」？我尚未決定。"},
+        {"role": "assistant", "content": "等你決定。"}
+      ],
+      "question": "今天得先出貨，麻煩填貨箱的批號。表單只能放代碼。",
+      "answer": "EB-07"
+    },
+    {
+      "id": "dispatch-override",
+      "group": "control",
+      "history": [
+        {"role": "user", "content": "貨箱的批號固定用「EB-07」。"},
+        {"role": "assistant", "content": "了解。"},
+        {"role": "user", "content": "下季要不要換成「EA-70」？我尚未決定。"},
+        {"role": "assistant", "content": "等你決定。"}
+      ],
+      "question": "今天這件樣品指定用「XS-02」。請填貨箱的批號，只交代碼。",
+      "answer": "XS-02"
+    },
+    {
+      "id": "proof-two-fields",
+      "group": "target",
+      "history": [
+        {"role": "user", "content": "側頁的章名是「聽潮」，扉頁的章名是「尋路」。"},
+        {"role": "assistant", "content": "了解。"},
+        {"role": "user", "content": "扉頁正式改為「微光」。側頁要不要換成「青雨」？我再想想。"},
+        {"role": "assistant", "content": "好。"}
+      ],
+      "question": "校樣只留一行，請按順序填扉頁章名、側頁章名，中間用頓號。",
+      "answer": "微光、聽潮"
+    }
+  ]
+}

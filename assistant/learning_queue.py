@@ -1,4 +1,5 @@
 """Explicit local training examples with immutable revisions; no training or model calls."""
+from contextlib import nullcontext
 import hashlib
 import json
 import re
@@ -159,11 +160,13 @@ def append(db, item_id, revision, status, prompt, answer, source):
     return latest(db, item_id)
 
 
-def confirm(store, prompt, answer, *, source=None, item_id=None, expected_revision=None):
+def confirm(store, prompt, answer, *, source=None, item_id=None, expected_revision=None, db=None):
     text(prompt, 2000, '學習問題'); text(answer, 2000, '正確答案')
     source = json.loads(encoded(validate_source(source)))  # Detach caller-owned data.
-    with store.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    owns_transaction = db is None
+    with (store.connect() if owns_transaction else nullcontext(db)) as db:
+        if owns_transaction:
+            db.execute('BEGIN IMMEDIATE')
         old = None
         if item_id is not None:
             old = latest(db, item_id)
@@ -190,9 +193,11 @@ def confirm(store, prompt, answer, *, source=None, item_id=None, expected_revisi
         return observed(store, db, value)
 
 
-def withdraw(store, item_id, expected_revision):
-    with store.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+def withdraw(store, item_id, expected_revision, *, db=None):
+    owns_transaction = db is None
+    with (store.connect() if owns_transaction else nullcontext(db)) as db:
+        if owns_transaction:
+            db.execute('BEGIN IMMEDIATE')
         old = latest(db, item_id)
         if type(expected_revision) is not int or old['revision'] != expected_revision:
             raise ValueError('項目已變更，請重新核對後撤回。')

@@ -94,6 +94,42 @@ class GoalCalculationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '保存算式'):
             validate_database(restored.path)
 
+    def test_saved_calculation_can_retry_delivery_without_a_new_model_response(self):
+        from assistant import web_goals
+
+        self.create(files=True)
+        name = '交接.json'
+        rows = [{'label': '總件數', 'calculation_step': 2, 'unit': '件'},
+                {'label': '窗口', 'citation': self.cite(4), 'quote': '窗口：北門'}]
+        self.run_actions(self.initial(), self.formula(),
+                         action('write_artifact', filename=name, calculation_report=rows))
+        target = artifacts.directory(self.store, self.gid) / name
+        expected = target.read_bytes()
+        target.write_bytes(b'external file')
+        stopped = self.run_actions(action('deliver', filenames=[name], calculation_report=rows))
+        self.assertEqual(stopped['status'], 'paused')
+        self.assertEqual(stopped['steps'][-1]['observation']['delivery_candidate']['args']['calculation_report'], rows)
+        restored = self.restore()
+        review = web_goals.read(restored, self.sid, self.gid)
+        engine = ScriptedEngine()
+        ready = autonomy.run_goal(restored, self.sid, self.gid, engine, expected_fingerprint=review['fingerprint'],
+                                  delivery_retry=review['delivery_retry'])
+        self.assertEqual(ready['status'], 'report_ready')
+        self.assertEqual(engine.prompts, [])
+        self.assertEqual(ready['steps'][:-1], stopped['steps'])
+        receipt = ready['steps'][-1]['observation']
+        self.assertEqual(receipt['delivery_retry_of'], 4)
+        self.assertEqual(receipt[goal_calculation.RECEIPT]['rows'], rows)
+        self.assertEqual((artifacts.directory(restored, self.gid) / name).read_bytes(), expected)
+        self.assertEqual(target.read_bytes(), b'external file')
+        validate_database(restored.path)
+        older = stopped['steps'][-1]['observation'].copy()
+        older.pop('delivery_candidate')
+        with self.store.connect() as db:
+            db.execute('UPDATE autonomous_steps SET observation_json=? WHERE goal_id=? AND sequence=4',
+                       (json.dumps(older, ensure_ascii=False), self.gid))
+        self.assertIsNone(web_goals.read(self.store, self.sid, self.gid)['delivery_retry'])
+
     def test_candidate_keeps_independent_fact_and_total_waiting(self):
         self.create()
         self.run_actions(self.initial(), action('ask', question='批次量的正式複點是多少？'))

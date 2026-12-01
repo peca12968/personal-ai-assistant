@@ -3,6 +3,27 @@ import re
 import unicodedata
 
 
+CONCISE_CUES = ('簡短', '精簡', '簡潔', '直接給答案', '不要長篇', '長話短說')
+DETAILED_CUES = ('詳細說明', '逐步解釋', '完整解釋', '鉅細靡遺')
+_CONCISE_PATTERN = '|'.join(map(re.escape, CONCISE_CUES))
+_DETAILED_PATTERN = '|'.join(map(re.escape, DETAILED_CUES))
+
+_REPORTED_STYLE = re.compile(
+    r'(?:他們?|她們?|對方|主持人|講者|同事|老師)(?:昨天|剛才|上次|當時)(?:也|就)?$'
+    r'|(?P<document>手冊|報告|文件|文章|筆記|紀錄)(?:已經|原本)?(?:寫|整理|記錄)得(?:很|相當|非常)?$'
+)
+
+
+def _describes_existing_style(prefix):
+    match = _REPORTED_STYLE.search(prefix.rstrip())
+    if not match:
+        return False
+    if not match['document']:
+        return True
+    clause = re.split(r'[。，、！？；：\n,.!?;:]', prefix[:match.start()])[-1]
+    return not re.search(r'(?:^|請|麻煩|幫我|希望你)\s*(?:把|將)(?:這|那)?(?:本|份|篇|張)?$', clause)
+
+
 def _has_positive_cue(pattern, text):
     """Ignore locally negated cues using bounded verb and object phrases.
 
@@ -29,7 +50,7 @@ def _has_positive_cue(pattern, text):
         r')$'
     )
     return any(
-        not re.search(negation, text[:match.start()], re.I)
+        not re.search(negation, text[:match.start()], re.I) and not _describes_existing_style(text[:match.start()])
         for match in re.finditer(pattern, text, re.I)
     )
 
@@ -178,7 +199,7 @@ def _current_length_request(text):
         r'(?:請\s*)?(?:先\s*)?'
         r'(?:(?:不要|不用|不需要|無需|无需|不必|別|别|不是|並非|并非|不)\s*(?:要\s*)?)?'
         r'(?:改為\s*|改成\s*)?'
-        r'(?:簡短|精簡|簡潔|直接給答案|不要長篇|詳細說明|逐步解釋|完整解釋'
+        rf'(?:{_CONCISE_PATTERN}|{_DETAILED_PATTERN}'
         r'|(?:用)?[一二兩两三四五六七八九十\d]+句(?:話回答|就好|話?說明))'
     )
     english_object = (
@@ -210,14 +231,14 @@ def conversation_style(question, history):
     normalized_text = unicodedata.normalize('NFKC', text)
     request_text = _current_length_request(_length_request_text(normalized_text))
     concise = _has_positive_cue(
-        r'簡短|精簡|簡潔|直接給答案|不要長篇|\bbrief\b|\bconcise\b'
+        rf'{_CONCISE_PATTERN}|\bbrief\b|\bconcise\b'
         r'|[一二兩两三四五六七八九十\d]+句(?:話回答|就好)'
         r'|用[一二兩两三四五六七八九十\d]+句(?:話)?說明'
         r'|\b(?:in|within)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+sentences?\b',
         request_text,
     )
     detailed = _has_positive_cue(
-        r'詳細說明|逐步解釋|完整解釋|\bin detail\b|step.by.step',
+        rf'{_DETAILED_PATTERN}|\bin detail\b|step.by.step',
         request_text,
     )
     correction = bool(re.search(r'不是這個意思|你誤會|我指的是|更正|\bi meant\b|misunderstood', text, re.I))

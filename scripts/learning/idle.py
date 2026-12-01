@@ -10,7 +10,9 @@ def main():
     parser.add_argument('--data-dir',type=Path,default=idle.ROOT/'data')
     parser.add_argument('--batch'); parser.add_argument('--suite',type=Path); parser.add_argument('--id')
     parser.add_argument('--idle-seconds',type=int); parser.add_argument('--wait-seconds',type=int); parser.add_argument('--work-seconds',type=int)
+    parser.add_argument('--compact-text', action='store_true', help='以精簡靜態指引驗收一般文字題')
     args=parser.parse_args()
+    if args.compact_text and args.command != 'prepare': parser.error('--compact-text 只適用於 prepare。')
     if hasattr(sys.stdout,'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
     if args.command=='prepare' and (args.batch is None or args.suite is None): parser.error('prepare需要--batch與--suite。')
     if args.command in ('run','report') and args.id is None: parser.error('run/report需要--id。')
@@ -24,7 +26,7 @@ def main():
         elif args.command=='prepare':
             suite=idle.models.local_models.read_json(args.suite,1024*1024)
             options={k:getattr(args,k) for k in ('idle_seconds','wait_seconds','work_seconds') if getattr(args,k) is not None}
-            result={'id':idle.prepare(args.data_dir,args.batch,suite,**options),'status':'prepared'}
+            result={'id':idle.prepare(args.data_dir,args.batch,suite,compact_text=args.compact_text,**options),'status':'prepared'}
         elif args.command=='run':
             cancel=threading.Event(); old=signal.signal(signal.SIGINT,lambda *_:cancel.set())
             try: result=idle.run(args.data_dir,args.id,cancel=cancel)

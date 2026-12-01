@@ -35,6 +35,8 @@ def _source_tokens(row):
 def _member(source, row, write, prior, current):
     entity = re.split(r'[｜|\t]', source['line'], maxsplit=1)[0].strip()
     recipe = totals._recipe(source['line'], entity)
+    prior = fields._for_source(prior, source['citation'])
+    current = fields._for_source(current, source['citation'])
     if not entity or not recipe or (entity, _TOTAL) in (prior.keys() | current.keys()):
         return None
     count, weight = recipe
@@ -219,11 +221,11 @@ def _group_revision(goal, write, entity, column, row, old, unit, current, prior)
     }
 
 
-def provenance(goal, writes):
+def provenance(goal, writes, *, scoped=True):
     notes = goal.get('guidance_sources', ())
-    latest = fields._latest(notes)
+    latest = fields._latest(notes, scoped=scoped)
     if not any(scope == ('count', '') or scope[0] == 'mass' and scope[1].startswith('每')
-               for _, scope in latest):
+               for _, scope, _ in latest):
         return {}
     result = {}
     for key, write in writes.items():
@@ -234,9 +236,9 @@ def provenance(goal, writes):
         current = {key: note for key, note in latest.items() if note['steps_seen'] >= sequence}
         if not current:
             continue
-        prior = fields._latest(note for note in notes if note['steps_seen'] < sequence)
+        prior = fields._latest((note for note in notes if note['steps_seen'] < sequence), scoped=scoped)
         for entity, column, row, value, unit in _rows(args['content']):
-            if (entity, _TOTAL) not in latest and (
+            if (entity, _TOTAL, None) not in latest and (
                     proof := _group_revision(goal, write, entity, column, row, value, unit, current, prior)):
                 result.setdefault(key, []).append(proof)
     return result
@@ -248,9 +250,20 @@ def has_wrong_current_value(content, revisions):
         relevant = [record for record in revisions if record['entity'] == entity
                     and (not offered or offered <= set(record['member_citations'])
                          or set(record['member_citations']) <= offered)]
-        if relevant and not any(
-                offered == set(record['member_citations']) and str(value) == record['value']
-                and all(any(token in cell for cell in row) for token in record['required_corrections'])
-                for record in relevant):
+        if relevant and not any(_matches_row(offered, row, value, record) for record in relevant):
             return True
     return False
+
+
+def _matches_row(offered, row, value, record):
+    return (offered == set(record['member_citations']) and str(value) == record['value']
+            and all(any(token in cell for cell in row) for token in record['required_corrections']))
+
+
+def checked_current_rows(content, revisions):
+    checked = set()
+    for entity, _, row, value, _ in _rows(content):
+        offered = _source_tokens(row)
+        checked.update(index for index, record in enumerate(revisions)
+                       if record['entity'] == entity and _matches_row(offered, row, value, record))
+    return checked

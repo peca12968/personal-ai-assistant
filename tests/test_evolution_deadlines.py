@@ -100,7 +100,7 @@ class EvolutionDeadlineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'publication boundary'):
                 ev.improve('synthetic deadline case',[fixture.name],root=fixture.root,
                            engine=fixture.engine('def conversation_style(question, history):\n    return {"length_hint":"detailed"}\n'),acceptance=suite)
-        report=fixture.reports()[0];self.assertEqual(report['status'],'applied_unpublished')
+        report=fixture.reports()[0];self.assertEqual(report['status'],'applied_unverified')
         self.assertEqual(report['execution_limits'],ev.execution_limits())
         self.assertEqual([r['timeout_seconds'] for r in report['checks']],[600,180])
         self.assertEqual(report['acceptance']['status'],'verified_improvement')
@@ -118,12 +118,12 @@ class EvolutionDeadlineTests(unittest.TestCase):
                 if args==('rev-parse',commit+'^'):return base
                 if args[0]=='diff-tree':return 'assistant/context.py'
                 if args==('rev-parse','HEAD'):return reverted
-                if args==('branch','--show-current'):return 'main'
-                if args[0]=='ls-remote':return reverted+'\trefs/heads/main'
+                if args==('rev-parse',reverted+'^'):return commit
+                if args in [('rev-parse', value+'^{tree}') for value in (base,reverted)]:return 'a'*40
                 raise AssertionError(args)
-            with patch.object(ev,'clean_head',return_value=commit),patch.object(ev,'git',side_effect=git),patch.object(ev,'run_checked') as run:
+            with patch.object(ev,'clean_head',side_effect=[commit,reverted]),patch.object(ev,'git',side_effect=git),patch.object(ev,'run_checked') as run:
                 result=ev.rollback(run_id,root=root)
-            self.assertEqual(result['status'],'published');self.assertEqual(result['publication_timeout_seconds'],900)
+            self.assertEqual(result['status'],'committed_local');self.assertEqual(result['publication_timeout_seconds'],900)
             self.assertEqual(run.call_args_list[-1].kwargs['timeout'],900)
             saved=json.loads(path.read_text('utf-8'));self.assertNotIn('execution_limits',saved)
             self.assertEqual({k:v for k,v in saved.items() if k!='rollback'},report)

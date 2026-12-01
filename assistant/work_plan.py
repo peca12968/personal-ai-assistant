@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 
-from . import document_lines, document_ranges, expression_math, goal_guidance_sources, goal_reply_sources, goal_sources, operand_evidence
+from . import document_lines, document_ranges, expression_math, goal_csv_rows, goal_guidance_sources, goal_reply_sources, goal_sources, operand_evidence
 from .documents import check_citations
 
 STATES = {'pending': '待處理', 'working': '處理中', 'done': '助理回報完成',
@@ -818,6 +818,19 @@ def supplement_targets(steps):
                     for request in row.get('ranges', ()) for observed in missing)]
 
 
+def missing_supplement_ranges(steps, line_counts):
+    observed = _observed_missing_ranges(steps)
+    ranges = set()
+    for spec in supplement_targets(steps):
+        for did, low, high in map(_range_key, spec['ranges']):
+            for doc, first, last in observed:
+                if doc == did and did in line_counts:
+                    start, end = max(low, first, line_counts[did] + 1), min(high, last)
+                    if start <= end:
+                        ranges.add((did, start, end))
+    return sorted(ranges)
+
+
 def are_missing_document_questions(steps, parts):
     targets = {row['id']: row['ranges'] for row in supplement_targets(steps)}
     missing = _observed_missing_ranges(steps)
@@ -1111,10 +1124,14 @@ def _pending_revision_fields(plan):
     return [row['field'] for row in proof.get('language', {}).get('pending_revisions', ())]
 
 
-def check_delivery(plan, scope, action, steps):
+def check_delivery(plan, scope, action, steps, *, csv_layout=None):
+    if csv_layout and action['tool'] == 'finish':
+        csv_layout = None  # The user can explicitly change a file goal to text delivery.
     if plan and plan['goal_conditions_sha256'] == scope and (pending_fields := _pending_revision_fields(plan)):
         raise ValueError('交付前請確認「' + '、'.join(pending_fields) + '」的待選更正。')
     if plan is None or not plan.get('verify_delivery'):
+        if csv_layout:
+            raise ValueError('CSV 逐列核對須先保存開啟交付核對的工作清單。')
         return None
     if plan['goal_conditions_sha256'] != scope:
         raise ValueError('交付核對發現工作清單仍依舊條件。請按目前資料更新清單及受影響的完成證據。')
@@ -1126,6 +1143,8 @@ def check_delivery(plan, scope, action, steps):
     confirmations = [row['confirmation'] for row in plan.get('evidence_matches', ())
                      if 'confirmation' in row and confirmation_changed(steps, row['confirmation'])]
     texts = [action['args'].get('report', '')] if action['tool'] == 'finish' else []
+    if csv_layout and action['tool'] == 'write_artifact':
+        goal_csv_rows.check(csv_layout, plan, action['args']['filename'], action['args']['content'])
     if action['tool'] == 'deliver':
         checked_files = {step['action']['args']['filename'].casefold(): step['action']['args']['content'] for step in steps
                          if step['action']['tool'] == 'write_artifact'
@@ -1133,6 +1152,11 @@ def check_delivery(plan, scope, action, steps):
                          and type(step['observation'].get('plan_check_step')) is int}
         if any(name.casefold() not in checked_files for name in action['args']['filenames']):
             raise ValueError('交付文件缺少目前條件下的清單核對，請按目前條件重新產檔。')
+        if csv_layout:
+            if len(action['args']['filenames']) != 1:
+                raise ValueError('此目標的逐列核對須交付一份 CSV。')
+            name, = action['args']['filenames']
+            goal_csv_rows.check(csv_layout, plan, name, checked_files[name.casefold()])
         if confirmations:
             texts = [json.dumps(json.loads(checked_files[name.casefold()]), ensure_ascii=False) if name.lower().endswith('.json')
                      else checked_files[name.casefold()] for name in action['args']['filenames']]
@@ -1203,16 +1227,17 @@ def describe(value):
 
 
 def validate_saved(db, *, replies_present=False, guidance_present=False):
-    from . import artifact_names, conversation_history, goal_sources, work_plan_scope
+    from . import artifact_names, conversation_history, goal_report_format, goal_sources, work_plan_scope
 
     available = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     delivery_present = {'autonomous_delivery', 'autonomous_delivery_changes'} <= available
-    goals = db.execute("SELECT DISTINCT g.id,g.session_id,g.sources_json,g.objective,g.notes,g.status,g.question FROM autonomous_goals g JOIN autonomous_steps s "
+    goals = db.execute("SELECT DISTINCT g.id,g.session_id,g.sources_json,g.objective,g.notes,g.status,g.question,g.result FROM autonomous_goals g JOIN autonomous_steps s "
                        "ON s.goal_id=g.id WHERE s.action_json LIKE '%update_plan%' "
                        "OR s.observation_json LIKE '%\"plan_check_step\"%' OR s.action_json LIKE '%\"artifact_filename_question\"%' "
                        "OR s.observation_json LIKE '%\"artifact_filename_question\"%' "
                        "OR json_extract(s.action_json, '$.tool')=?", (goal_sources.PLAN_SUPPLEMENT,))
-    for gid, sid, source_json, objective, notes, status, question in goals:
+    for gid, sid, source_json, objective, notes, status, question, report in goals:
+        csv_layout = goal_csv_rows.requested(objective)
         sources = json.loads(source_json)
         rows = db.execute('SELECT sequence,action_json,observation_json FROM autonomous_steps WHERE goal_id=? '
                           'ORDER BY sequence', (gid,)).fetchall()
@@ -1289,10 +1314,15 @@ def validate_saved(db, *, replies_present=False, guidance_present=False):
                                                 pending=artifact_names.awaiting_confirmation(prior, active_name))
             if action['tool'] in DELIVERY_TOOLS or 'plan_check_step' in observation:
                 scope = observation.get('goal_conditions_sha256')
-                check = check_delivery(latest(prior), scope, action, prior) if action['tool'] in DELIVERY_TOOLS else None
+                check = (check_delivery(latest(prior), scope, action, prior, csv_layout=csv_layout)
+                         if action['tool'] in DELIVERY_TOOLS else None)
                 if ('plan_check_step' in observation or check is not None) and (
                         type(observation.get('plan_check_step')) is not int or observation['plan_check_step'] != check):
                     raise ValueError('交付步驟與保存的清單核對不一致。')
+            if goal_report_format.MARK in observation:
+                goal_report_format.verify_saved(scope_goal, prior, action, observation, replies, guidance)
+                if status == 'report_ready' and index + 1 == len(steps) and report != observation['report']:
+                    raise ValueError('目前的 JSON 成果與最後已核對的交付不符。')
             prior.append(step)
 
 

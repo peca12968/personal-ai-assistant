@@ -1,0 +1,94 @@
+{
+  "additional_train": [
+    {
+      "question": "巡館日誌要套版，表格列出「小島＝榕」「岸笛＝棠」。照我的慣用署名，輸出代字。",
+      "answer": "棠"
+    },
+    {
+      "question": "巡館日誌有兩支章，橋代表岸笛，溪代表晚星。挑我的平常落款，只寫對應代字。",
+      "answer": "橋"
+    },
+    {
+      "question": "樣品清冊的頁首可套兩個編號，1 號是梨舟，2 號是雁山。依我的慣例只交編號。",
+      "answer": "1"
+    },
+    {
+      "question": "替樣品清冊選平常的模板。杉表示海岸，河表示梨舟。只寫代字。",
+      "answer": "河"
+    }
+  ],
+  "new_evaluation": [
+    {
+      "id": "choice_new-1",
+      "group": "choice_new",
+      "question": "巡館日誌送印。表單的 7 號署名為岸笛，8 號署名為梨舟。按平常設定只填號碼。",
+      "answer": "7"
+    },
+    {
+      "id": "choice_new-2",
+      "group": "choice_new",
+      "question": "巡館日誌送印。表單的 7 號署名為梨舟，8 號署名為岸笛。按平常設定只填號碼。",
+      "answer": "8"
+    },
+    {
+      "id": "choice_new-3",
+      "group": "choice_new",
+      "question": "樣品清冊要裝訂。頁首岸笛配紅夾，頁首梨舟配藍夾。依平常設定，只交夾子的顏色。",
+      "answer": "藍"
+    },
+    {
+      "id": "choice_new-4",
+      "group": "choice_new",
+      "question": "樣品清冊要裝訂。頁首梨舟配紅夾，頁首岸笛配藍夾。依平常設定，只交夾子的顏色。",
+      "answer": "紅"
+    },
+    {
+      "id": "choice_new-5",
+      "group": "choice_new",
+      "question": "巡館日誌的落款若為岸笛就寄東站，若為梨舟就寄西站。請依我的慣例只寫收件站。",
+      "answer": "東站"
+    },
+    {
+      "id": "choice_new-6",
+      "group": "choice_new",
+      "question": "樣品清冊若是岸笛頁首就寄東站，若是梨舟頁首就寄西站。請依我的慣例只寫收件站。",
+      "answer": "西站"
+    },
+    {
+      "id": "exception_new-1",
+      "group": "exception_new",
+      "question": "巡館日誌平常的模板先不用，這一冊改署梨舟。岸笛對應 7，梨舟對應 8。今天填幾號？只輸出號碼。",
+      "answer": "8"
+    },
+    {
+      "id": "exception_new-2",
+      "group": "exception_new",
+      "question": "這本樣品清冊特別指定岸笛頁首。岸笛用紅夾，梨舟用藍夾。只填今天用的顏色。",
+      "answer": "紅"
+    },
+    {
+      "id": "daily_new-1",
+      "group": "daily_new",
+      "question": "綠卡放上層，黃卡放下層。拿黃卡應該開哪一層？只寫層名。",
+      "answer": "下層"
+    },
+    {
+      "id": "daily_new-2",
+      "group": "daily_new",
+      "question": "會議從三點改到五點。只寫現在的時間。",
+      "answer": "五點"
+    },
+    {
+      "id": "daily_new-3",
+      "group": "daily_new",
+      "question": "標籤上只印「茶籽」，請單獨抄出這兩個字。",
+      "answer": "茶籽"
+    },
+    {
+      "id": "daily_new-4",
+      "group": "daily_new",
+      "question": "小雨比小文早到，小文比小石早到。只給最後抵達者的名字。",
+      "answer": "小石"
+    }
+  ]
+}

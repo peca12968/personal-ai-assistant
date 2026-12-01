@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "commute",
+      "kind": "communication",
+      "question": "我正要搭車，麻煩長話短說，今天先做哪一步？",
+      "history": [],
+      "expect": {
+        "length_hint": "concise"
+      }
+    },
+    {
+      "id": "negate",
+      "kind": "communication",
+      "question": "這次不要長話短說，請詳細說明原因。",
+      "history": [],
+      "expect": {
+        "length_hint": "detailed"
+      }
+    },
+    {
+      "id": "quote",
+      "kind": "communication",
+      "question": "把書名「長話短說」抄給我。",
+      "history": [],
+      "expect": {
+        "length_hint": "unspecified"
+      }
+    }
+  ]
+}

@@ -14,6 +14,7 @@ from assistant import answer_runs, chat_drafts, image_inputs
 from assistant.backup import create_backup, restore_backup, validate_database
 from assistant.engine import Assistant, CodexEngine, EngineError
 from assistant.store import Store
+from scripts.learning.runtime import web_model_task
 
 
 def pixels(color='red', fmt='PNG', size=(80,60)):
@@ -151,12 +152,14 @@ class ImageInputTests(unittest.TestCase):
               'out={"hashes":[hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths],'
               '"names":paths,"prompt":sys.stdin.buffer.read().decode("utf-8")};'
               'Path(sys.argv[1]).write_text(json.dumps(out),encoding="utf-8")')
-        with patch.object(engine,'command',side_effect=lambda out:[sys.executable,'-c',code,str(out),'-']):
+        with web_model_task('chat'), patch.object(engine,'command',side_effect=lambda out:[sys.executable,'-c',code,str(out),'-']):
             answer=json.loads(engine.answer_images('圖形問題',data))
         self.assertEqual(answer['hashes'],[hashlib.sha256(d).hexdigest() for d in data])
         self.assertTrue(all(not Path(p).is_absolute() and ',' not in p for p in answer['names']))
         self.assertEqual(answer['prompt'],'圖形問題');self.assertEqual(list(engine.workdir.iterdir()),[])
-        with patch.object(engine,'command',side_effect=lambda out:[sys.executable,'-c','import sys;sys.exit(3)',str(out),'-']), self.assertRaises(EngineError):
+        with (web_model_task('chat'),
+              patch.object(engine,'command',side_effect=lambda out:[sys.executable,'-c','import sys;sys.exit(3)',str(out),'-']),
+              self.assertRaisesRegex(EngineError, '退出碼 3')):
             engine.answer_images('失敗',data)
         self.assertEqual(list(engine.workdir.iterdir()),[])
         cancel=threading.Event();cancel.set()

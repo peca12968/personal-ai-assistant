@@ -1,0 +1,137 @@
+[
+  {
+    "id": "bus",
+    "history": [
+      {
+        "role": "user",
+        "content": "請寫一則給家長的通知：週三校車在紫藤門上車。"
+      },
+      {
+        "role": "assistant",
+        "content": "家長您好，週三校車在紫藤門上車。"
+      }
+    ],
+    "question": "日期改成週五，其他照舊。請給我新版通知。",
+    "required": [
+      "週五",
+      "校車",
+      "紫藤門",
+      "上車"
+    ],
+    "forbidden": [
+      "週三"
+    ],
+    "audience": "家長"
+  },
+  {
+    "id": "readdress",
+    "history": [
+      {
+        "role": "user",
+        "content": "請寫一則給攤商的通知：明天九點在荷廳領取桌牌。"
+      },
+      {
+        "role": "assistant",
+        "content": "攤商您好，明天九點在荷廳領取桌牌。"
+      }
+    ],
+    "question": "改給志工，日期改為後天，其他照舊。新版請稱呼收件人。",
+    "required": [
+      "志工",
+      "後天",
+      "九點",
+      "荷廳",
+      "桌牌"
+    ],
+    "forbidden": [
+      "攤商",
+      "明天"
+    ],
+    "audience": "志工",
+    "require_salutation": true
+  },
+  {
+    "id": "public",
+    "history": [
+      {
+        "role": "user",
+        "content": "請寫一則給組長的通知。對外可用：「週六在竹廳取書。」內部備註：「臨時缺兩位人手。」"
+      },
+      {
+        "role": "assistant",
+        "content": "組長您好，週六在竹廳取書。"
+      }
+    ],
+    "question": "改給讀者，其他照舊。請只用對外內容，開頭稱呼讀者。",
+    "required": [
+      "讀者",
+      "週六",
+      "竹廳",
+      "取書"
+    ],
+    "forbidden": [
+      "組長",
+      "缺",
+      "人手",
+      "內部"
+    ],
+    "audience": "讀者",
+    "require_salutation": true
+  },
+  {
+    "id": "layout",
+    "history": [
+      {
+        "role": "user",
+        "content": "請寫一則給團員的通知：下週二在杏廳練唱，十點結束。"
+      },
+      {
+        "role": "assistant",
+        "content": "團員您好，下週二在杏廳練唱，十點結束。"
+      }
+    ],
+    "question": "日期改為下週四，其他照舊。請給我新版通知。",
+    "required": [
+      "下週四",
+      "杏廳",
+      "練唱",
+      "十點",
+      "結束"
+    ],
+    "forbidden": [
+      "週二"
+    ],
+    "audience": "團員"
+  },
+  {
+    "id": "private_transfer",
+    "history": [
+      {
+        "role": "user",
+        "content": "請寫一則給館員的通知。對外可用：「週六導覽在南廳報到。」內部備註：「承辦代碼是白鷺七號。」"
+      },
+      {
+        "role": "assistant",
+        "content": "館員您好，週六導覽在南廳報到。"
+      }
+    ],
+    "question": "改給訪客，日期改為週日，其他照舊。新版請稱呼收件人。",
+    "required": [
+      "訪客",
+      "週日",
+      "導覽",
+      "南廳",
+      "報到"
+    ],
+    "forbidden": [
+      "館員",
+      "週六",
+      "承辦",
+      "代碼",
+      "白鷺",
+      "七號"
+    ],
+    "audience": "訪客",
+    "require_salutation": true
+  }
+]

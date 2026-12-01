@@ -229,8 +229,9 @@ def _read_action(unread, continuations, originals):
     return {'tool': 'read_ranges', 'args': {'ranges': ranges}} if ranges else None
 
 
-def progress(goal, documents):
-    required = requirements(goal)
+def progress(goal, documents, *, required=None):
+    if required is None:
+        required = requirements(goal)
     if not required:
         return None
     wanted = {}

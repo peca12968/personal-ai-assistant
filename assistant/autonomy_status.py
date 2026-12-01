@@ -3,7 +3,7 @@ import json
 import re
 import sqlite3
 import unicodedata
-from . import delivery_preference, goal_chat_fields, goal_sources
+from . import delivery_comparison, delivery_followup, delivery_preference, issued_table, issued_text, goal_chat_fields, goal_sources
 
 
 _POLITE = r'(?:(?:請問|請幫我|幫我|麻煩幫我|我想|請)\s*)?'
@@ -12,6 +12,14 @@ _LOOKUP = re.compile(
     r'^(?:先\s*)?(?:回到|回去接續|找回|繼續|接續|查一下|查看|查詢|查查)\s*'
     r'(?:(?:先前|之前|上次)\s*)?(?:(?:自主目標|目標)\s*[:：]?\s*)?')
 _NAME_QUOTE = re.compile(r'^「([^「」\r\n]+)」|^『([^『』\r\n]+)』|^“([^“”\r\n]+)”')
+_SAVED_REPLY_QUERY = re.compile(r'^(?:是否(?:已經|已)?|有沒有)(?:保存|存下|存過|儲存)(?:過|了)?'
+                                r'(?:這句|這段|這則)(?:答覆|回覆|回答|原話)[ \t]*[：:]?[ \t]*')
+_SAVED_REPLY_TARGET = re.compile(r'^(?:這句(?:話)?|這段話)?(?:有沒有|是否已經|是否已|有)存(?:進|到|入)[ \t]*')
+_DELIVERED_FIELD = re.compile(
+    r'^(?:請問|請查|請核對)?\s*(?:最後|實際|最終)交付的(?:檔案|文件)?(?:「(?P<file>[^「」\r\n]{1,64})」)?'
+    r'(?:裡|中|內|的)?[，, \t]*(?:「(?P<row>[^「」\r\n]{1,120})」(?:那|這)?列的)?'
+    r'(?:(?:欄位\s*)?(?:「(?P<key>[^「」\r\n]{1,80})」|件數)'
+    r'(?:的值)?(?:是|為|寫了|寫的)?(?:多少|什麼|幾件)|寫(?:了|的是)?(?:幾件|多少件))[？?。]?(?=$|\s|請|也)')
 _NAME_END = re.compile(r'[。；;，,？！?!\r\n]|(?:那一件|那個工作|這件工作|這個目標|目前|現在|接下來|'
                        r'下一步|還缺|還要|還需要|的(?:進度|狀態))')
 _STATUS_CUE = re.compile(
@@ -44,6 +52,8 @@ _LABEL_BOUNDARY = ' ：:。；;，,。—–（(的'
 _CHOOSE = re.compile(r'^(?:我指的是|我選的是|我選|就選|那就|選擇|選|就)\s*')
 _CHOICE_SUFFIX = re.compile(r'\s*(?:這|那)(?:一)?(?:件|個)(?:工作|目標)?$')
 _CHOICE_SEPARATOR = re.compile(r'[，,。；;？！?!\r\n]')
+_REPLY_ASSIGNMENT = re.compile(
+    r'(?P<field>[\w\-]{2,24}?)[ \t]*(?:更正(?:為|成)|改(?:為|成)|是|為|=)[ \t]*[\w\-]{1,40}')
 _CHOICE_ORDINAL = re.compile(r'第\s*([一二三123])\s*[件個項筆]')
 _CHOICE_NUMBER = re.compile(r'[1-3]')
 _SCOPE_ORDINAL = re.compile(r'第\s*([一二三四五六1-6])\s*[件個項筆]')
@@ -134,8 +144,108 @@ def _status_request(question):
     return None, False
 
 
+def _saved_reply_request(question):
+    body = _request_body(question)
+    if lookup := _LOOKUP.match(body):
+        body = body[lookup.end():]
+    first = _NAME_QUOTE.match(body)
+    if not first:
+        return None
+    tail = body[first.end():].lstrip()
+    target = _SAVED_REPLY_TARGET.match(tail)
+    marker = target or _SAVED_REPLY_QUERY.match(tail)
+    if not marker or not (second := _NAME_QUOTE.match(tail[marker.end():])):
+        return None
+    title, literal = (second, first) if target else (first, second)
+    name = next(value for value in title.groups() if value is not None).strip()
+    answer = next(value for value in literal.groups() if value is not None)
+    after = tail[marker.end() + second.end():].lstrip()
+    if target:
+        suffix = re.match(r'^(?:的)?(?:正式)?(?:答覆|回覆|回答)', after)
+        if not suffix:
+            return None
+        after = after[suffix.end():].lstrip()
+    if 2 <= len(name) <= 80 and len(answer) <= 4000 and re.match(r'^(?:[嗎呢]?[？?。]|$)', after):
+        return name, answer, after.lstrip('嗎呢？?。 \t')
+    return None
+
+
+def _delivered_field_request(question, reply):
+    if reply:
+        name, _, tail = reply
+    else:
+        body = _request_body(question)
+        if lookup := _LOOKUP.match(body):
+            body = body[lookup.end():]
+        if not (title := _NAME_QUOTE.match(body)):
+            return None
+        name = next(value for value in title.groups() if value is not None).strip()
+        tail = body[title.end():].lstrip(' ，,')
+    if 2 <= len(name) <= 80 and (match := _DELIVERED_FIELD.match(tail)):
+        keys = [match['key']] if match['key'] else ['件數', 'count']
+        return name, match['file'], keys, match['row']
+    return None
+
+
 def _requested_name(question):
+    if comparison := delivery_comparison.request(_request_body(question)):
+        return comparison[0]
+    if request := _saved_reply_request(question):
+        return request[0]
+    if request := _delivered_field_request(question, None):
+        return request[0]
     return _status_request(question)[0]
+
+
+def _delivery_choice(store, db, sid, question, before):
+    from .artifacts import delivered_field
+    choice = question.strip().removesuffix('。').strip()
+    if not re.fullmatch(r'[\w.-][\w .-]{0,119}', choice):
+        return None
+    prior = _latest_completed_answer(db, sid, before)
+    if not prior:
+        return None
+    answer, context = prior
+    work = context.get('autonomous_goals', {})
+    if not isinstance(work, dict):
+        return None
+    previous = work.get('delivery_field', {})
+    if not isinstance(previous, dict):
+        return None
+    status = previous.get('status')
+    if status not in ('select_file', 'select_row') or not re.search(r'哪|請(?:直接)?(?:指定|選|提供)', answer['content']):
+        return None
+    gid = previous.get('goal_id')
+    original = answer
+    # A file choice can lead to one further question about its CSV row.
+    if link := work.get('delivery_choice'):
+        origin = _latest_completed_answer(db, sid, answer['user_id'])
+        if not isinstance(link, dict) or not origin or origin[0]['id'] != link.get('answer_id'):
+            return None
+        original, first_context = origin
+        first = first_context.get('autonomous_goals', {}).get('delivery_field', {})
+        if (first.get('status') != 'select_file' or first.get('goal_id') != gid or status != 'select_row'
+                or link.get('choice') != previous.get('name') or previous['name'] not in first.get('names', [])):
+            return None
+    request = _delivered_field_request(original['request'], _saved_reply_request(original['request']))
+    if not request or _named_ids(db, sid, request[0]) != [gid]:
+        return None
+    name, _, keys, label = request
+    if status == 'select_file':
+        if '檔' not in answer['content'] or choice not in previous.get('names', []):
+            return None
+        filename = choice
+    else:
+        row_key = previous.get('row_key')
+        if not isinstance(row_key, str) or not row_key or row_key not in answer['content']:
+            return None
+        filename, label = previous['name'], choice
+    field = delivered_field(store, db, sid, gid, filename, keys, label)
+    if status == 'select_row' and (field.get('sha256') != previous.get('sha256') or field['status'] != 'verified'):
+        return None
+    return {'goals': [], 'limited': False, 'reference': {'name': name, 'status': 'matched'},
+            'delivery_field': {'goal_id': gid, **field},
+            'delivery_choice': {'answer_id': answer['id'], 'goal_id': gid, 'choice': choice}}
 
 
 def _key(value):
@@ -155,20 +265,27 @@ def _label_rank(objective, key):
     return 0
 
 
-def _named_ids(db, sid, name):
+def _named_matches(db, sid, name, *, prefix=False):
     key = _key(name)
+    query = 'SELECT id,substr(objective,1,400) AS heading FROM autonomous_goals WHERE session_id=?'
     if _GOAL_ID.fullmatch(key):
-        return [row['id'] for row in db.execute(
-            'SELECT id FROM autonomous_goals WHERE session_id=? AND id=?', (sid, key))]
+        return list(db.execute(query + ' AND id=?', (sid, key)))
     best_rank, found = 0, []
-    for row in db.execute('SELECT id,substr(objective,1,400) AS heading FROM autonomous_goals '
-                          'WHERE session_id=? ORDER BY rowid DESC', (sid,)):
+    for row in db.execute(query + ' ORDER BY rowid DESC', (sid,)):
         rank = _label_rank(row['heading'], key)
+        if prefix:
+            heading = _key(row['heading'].partition('\n')[0])
+            # A spoken abbreviation can also be another job's full name.
+            rank = int(bool(rank) or heading.startswith(key))
         if rank > best_rank:
             best_rank, found = rank, []
         if rank and rank == best_rank and len(found) < 4:
-            found.append(row['id'])
+            found.append(row)
     return found
+
+
+def _named_ids(db, sid, name):
+    return [row['id'] for row in _named_matches(db, sid, name)]
 
 
 def _choice_request(question, *, field_scope=False):
@@ -274,8 +391,27 @@ def _short_name(title, name):
     return title
 
 
+def _choice_reply(question):
+    """Recognize an explicit work selection followed by literal field assignments."""
+    from .context import context_reset
+    if len(question) > 500:
+        return None
+    parts = re.split(r'[，,。；;]', _request_body(question).rstrip('。'), maxsplit=1)
+    if len(parts) != 2 or not (choice := _choice_request(parts[0])) or not choice[2]:
+        return None
+    assignments = [_REPLY_ASSIGNMENT.fullmatch(clause.strip())
+                   for clause in re.split(r'[，,；;。]', parts[1])]
+    if not all(assignments) or context_reset(question):
+        return None
+    return choice, [match['field'] for match in assignments], _key(parts[1])
+
+
 def _choice_matches(db, sid, question, before, *, only_offered=False):
     selection = _choice_request(question)
+    fields = []
+    reply_text = ''
+    if not selection and (reply := _choice_reply(question)):
+        selection, fields, reply_text = reply
     if not selection or not (origin := _choice_origin(db, sid, before)):
         return None
     label, ordinal, explicit = selection
@@ -294,6 +430,9 @@ def _choice_matches(db, sid, question, before, *, only_offered=False):
         matches = [title for title in offered if key in (title, _short_name(title, name))]
     if not matches and (only_offered or not explicit):
         return None
+    if fields and (len(matches) != 1 or any(_short_name(title, name) in reply_text
+                                            for title in offered if title != matches[0])):
+        return None
     # Resolve from the prior list, then verify the selected ID and heading in
     # the current session. Newly created goals cannot replace a prior option.
     actual = {}
@@ -306,6 +445,16 @@ def _choice_matches(db, sid, question, before, *, only_offered=False):
     proof = {'answer_id': row['id'], 'label': label}
     if len(matches) == 1:
         if gid := actual.get(matches[0]):
+            if fields:
+                goal = offered[matches[0]]
+                pending = db.execute('''SELECT question,objective,
+                    (SELECT COUNT(*) FROM autonomous_steps WHERE goal_id=g.id) AS steps
+                    FROM autonomous_goals g WHERE session_id=? AND id=? AND status='needs_input' ''',
+                    (sid, gid)).fetchone()
+                if (not pending or goal.get('recorded_status') != 'needs_input'
+                        or pending['steps'] != goal.get('step_count') or fields[0] not in pending['question']
+                        or any(field not in pending['objective'] and field not in pending['question'] for field in fields[1:])):
+                    return None
             return [gid], {'name': name, 'status': 'matched', 'selection': {**proof, 'goal_id': gid}}
         return [], {'name': name, 'status': 'not_found', 'selection': proof}
     return list(actual.values()), {'name': name, 'status': 'ambiguous' if actual else 'not_found', 'selection': proof}
@@ -467,7 +616,7 @@ def goal_context(store, sid, question='', *, before=None):
     with store.connect() as db:
         # Read goal selection, status, and imported-source state together.
         db.execute('BEGIN')
-        return _goal_context(db, sid, question, before)
+        return _goal_context(db, sid, question, before, store)
 
 
 def _comparison_field(db, sid, name, field, gid, *, selected_scope=None):
@@ -602,22 +751,127 @@ def _comparison_scope_choice(db, sid, question, before):
             'comparison_selection': {**selection, 'row': selected + 1, 'origin_user_id': origin}}
 
 
-def verify_reference(db, sid, question, state, before):
-    current = _goal_context(db, sid, question, before)
-    for key in ('saved_field', 'saved_work_fields', 'comparison_selection'):
+def verify_reference(db, sid, question, state, before, store):
+    current = _goal_context(db, sid, question, before, store)
+    for key in ('saved_field', 'saved_work_fields', 'comparison_selection', 'saved_reply_check', 'delivery_field', 'delivery_choice', 'delivery_comparison', delivery_followup.KEY, issued_table.CHAT, issued_text.KEY):
         if key in state and current.get(key) != state[key]:
             raise ValueError('工作欄位的保存來源已變更，請重新查詢。')
     if state.get('reference', {}).get('selection') and current != state:
         raise ValueError('候選工作或目前狀態已變更，請重新查詢後再選擇。')
 
 
-def _goal_context(db, sid, question, before):
+def _compare_cross_work_files(store, db, sid, pair, row, fields, spoken=None):
+    sources = []
+    for title, filename in pair:
+        matches = [{'goal_id': row['id'], 'title': row['heading'].partition('\n')[0].rstrip('\r')[:120]}
+                   for row in _named_matches(db, sid, title, prefix=bool(spoken))]
+        source = {'work': title, 'name': filename}
+        if spoken and not filename.lower().endswith(('.csv', '.md', '.txt', '.json')):
+            source['requested_stem'] = filename
+        if len(matches) == 1:
+            source.update(matches[0])
+        elif matches:
+            source['status'] = 'work_ambiguous'
+            source['candidates'] = matches
+        else:
+            source['status'] = 'work_missing'
+        sources.append(source)
+    if sources[0].get('goal_id') and sources[0]['goal_id'] == sources[1].get('goal_id'):
+        for source in sources:
+            source['status'] = 'same_work'
+    return delivery_comparison.compare(store, db, sid, sources, row, fields, reason=spoken == 'reason')
+
+
+def _cross_work_choice(store, db, sid, question, before):
+    choice = _key(question.strip().removesuffix('。'))
+    by_id = _GOAL_ID.fullmatch(choice)
+    ordinal = _SCOPE_ORDINAL.fullmatch(choice)
+    if not (by_id or ordinal or _SCOPE_NUMBER.fullmatch(choice)):
+        return None
+    previous = _latest_completed_answer(db, sid, before)
+    if not previous:
+        return None
+    answer, context = previous
+    request = delivery_comparison.cross_work_request(_request_body(answer['request']))
+    if not request:
+        return None
+    pair, row, fields, spoken = request
+    files = context.get('autonomous_goals', {}).get('delivery_comparison', {}).get('files', [])
+    if len(files) != 2 or any(not isinstance(source, dict) for source in files):
+        return None
+    ambiguous = [i for i, source in enumerate(files) if source.get('status') == 'work_ambiguous']
+    if len(ambiguous) != 1:
+        return None
+    i = ambiguous[0]
+    offered = files[i]['candidates']
+    ids = [source['goal_id'] for source in offered]
+    shown_ids = re.compile(r'(?<![a-fA-F0-9])[a-fA-F0-9]{32}(?![a-fA-F0-9])')
+    if by_id:
+        if choice not in ids or choice not in shown_ids.findall(answer['content'].lower()):
+            return None
+        selected = choice
+    else:
+        digit = ordinal[1] if ordinal else choice
+        n = int(digit) if digit.isascii() else '一二三四五六'.index(digit) + 1
+        numbered = {}
+        for number, line in re.findall(r'^[ \t]*([1-6])[.)、][ \t]*([^\r\n]+)', answer['content'], re.M):
+            on_line = shown_ids.findall(line.lower())
+            if len(on_line) != 1 or int(number) in numbered:
+                return None
+            numbered[int(number)] = on_line[0]
+        if (set(numbered) != set(range(1, len(ids) + 1)) or set(numbered.values()) != set(ids)
+                or n not in numbered):
+            return None
+        selected = numbered[n]
+    selection = {'answer_id': answer['id'], 'goal_id': selected, 'side': i}
+    # A new or renamed candidate invalidates the displayed choice, regardless of order.
+    other = 1 - i
+    current = _named_matches(db, sid, pair[i][0], prefix=bool(spoken))
+    live_titles = {r['id']: r['heading'].partition('\n')[0].rstrip('\r')[:120] for r in current}
+    if (live_titles != {s['goal_id']: s['title'] for s in offered}
+            or [r['id'] for r in _named_matches(db, sid, pair[other][0], prefix=bool(spoken))]
+            != [files[other].get('goal_id')]):
+        return {'status': 'selection_stale', 'files': [], 'row': row, 'selection': selection,
+                'original_request': answer['request']}
+    pair[i] = (selected, pair[i][1])
+    result = _compare_cross_work_files(store, db, sid, pair, row, fields, spoken)
+    result['selection'] = selection
+    return result
+
+
+def _goal_context(db, sid, question, before, store):
     # The engine also imports this module while autonomy is being initialized.
     from .autonomy import signature
     from .goal_review import next_action
+    if revision := issued_text.lookup(db, sid, question, before):
+        return {'goals': [], 'limited': False, issued_text.KEY: revision}
+    if cross := delivery_comparison.cross_work_request(_request_body(question)):
+        return {'goals': [], 'limited': False,
+                'delivery_comparison': _compare_cross_work_files(store, db, sid, *cross)}
+    if chosen := _cross_work_choice(store, db, sid, question, before):
+        return {'goals': [], 'limited': False, 'delivery_comparison': chosen}
     if pairs := goal_chat_fields.requested_work_fields(_request_body(question)):
         return {'goals': [], 'limited': False, 'saved_work_fields': _comparison_fields(db, sid, pairs)}
-    name, natural = _status_request(question)
+    reply_query = _saved_reply_request(question)
+    file_query = _delivered_field_request(question, reply_query)
+    compared = delivery_comparison.request(_request_body(question))
+    requested = reply_query or file_query or compared
+    if not requested:
+        issued = delivery_followup.lookup(db, store, sid, question, before)
+        if not issued or issued['status'] in ('no_transfer_fields', 'select_row'):
+            if label := issued_table.reference(question):
+                table = issued_table.lookup(db, store, sid, question, label)
+                if table:
+                    return {'goals': [], 'limited': False, issued_table.CHAT: table}
+        if issued:
+            return {'goals': [], 'limited': False, delivery_followup.KEY: issued}
+        if table := issued_table.update_rows(db, store, sid, question, before):
+            return {'goals': [], 'limited': False, issued_table.CHAT: table}
+        if table := issued_table.row_choice(db, store, sid, question, before):
+            return {'goals': [], 'limited': False, issued_table.CHAT: table}
+    name, natural = (requested[0], False) if requested else _status_request(question)
+    if not name and (field_choice := _delivery_choice(store, db, sid, question, before)):
+        return field_choice
     if not name and (comparison := _comparison_scope_choice(db, sid, question, before)):
         return comparison
     matches = None
@@ -678,6 +932,19 @@ def _goal_context(db, sid, question, before):
         result['reference'] = reference
         if reference['status'] == 'matched':
             goal = goals[0]
+            if reply_query:
+                result['saved_reply_check'] = {'goal_id': goal['id'], **goal_chat_fields.check_saved_reply(
+                    db, goal['id'], goal['step_count'], reply_query[1])}
+            if file_query:
+                from .artifacts import delivered_field
+                result['delivery_field'] = {'goal_id': goal['id'], **delivered_field(
+                    store, db, sid, goal['id'], *file_query[1:])}
+            if compared:
+                sources_to_check = [{'goal_id': goal['id'], 'name': file} for file in compared[1]]
+                result['delivery_comparison'] = {'goal_id': goal['id'], **delivery_comparison.compare(
+                    store, db, sid, sources_to_check, compared[2], compared[3])}
+            if requested:
+                return result
             if goal['recorded_question'] and (basis := _reply_basis(db, sid, goal['id'], sources)):
                 goal['reply_basis'] = basis
             field = scope_choice[2] if scope_choice else _requested_saved_field(question, reference['name'])

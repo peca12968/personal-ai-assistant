@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from assistant import artifacts, autonomy, continuous, goal_conversation, goal_guidance, goal_replies
+from assistant import goal_comparison_handoff
 from assistant.autonomy_ui import AutonomousWindow
 from assistant.backup import create_backup, restore_backup, validate_database
 from assistant.engine import Assistant
@@ -43,6 +44,49 @@ class ComparisonResumeTests(unittest.TestCase):
             action('ask', question=question, partial_result='底片交換的取交櫃為枇翠櫃。')))
         self.assertEqual(state['status'], 'needs_input')
         return gid, state
+
+    def test_withdrawn_scope_waits_until_another_compound_note_confirms_it(self):
+        work = self.titles[1]
+        self.save_reply(self.pending, '連君')
+        autonomy.run_goal(self.store, self.sid, self.pending, ScriptedEngine(
+            action('ask', question='請提供南側使用的驗收人。')))
+        self.save_reply(self.pending, '李桃')
+        query = f'比較「{work}」的「北側的驗收人」和「{work}」的「南側的驗收人」最後已確認的欄值。每件一行。'
+        Assistant(self.store, ScriptedEngine('連君\n李桃')).ask(self.sid, query)
+        objective = ('沿用剛才的比較表。交付 JSON 陣列，每列只包含'
+                     '「工作」、「欄位」、「範圍」、「確認值」、「來源種類」、「來源編號」。')
+        goal = autonomy.create_goal(self.store, self.sid, objective, from_chat=True, file_delivery=True)
+
+        def note(text):
+            view = goal_guidance.snapshot(self.store, self.sid, self.pending)
+            goal_guidance.save(self.store, self.sid, self.pending, text, expected_fingerprint=view['fingerprint'])
+
+        note('北側的驗收人正式改為葉光。撤回南側的驗收人的正式確認。')
+        question = f'請問「{work}」的「南側的驗收人」目前正式確認的值是什麼？'
+        ask = ScriptedEngine(action('ask', question=question, partial_result='北側驗收人已確認。'))
+        waiting = autonomy.run_goal(self.store, self.sid, goal, ask)
+        self.assertEqual(waiting['comparison_waiting'], {'ask_sequence': 1, 'row': 1})
+        context = json.loads(ask.prompts[0].rsplit('\n目標與已觀察資料：\n', 1)[1])
+        self.assertEqual([row.get('value') for row in context['verified_work_fields']], ['葉光', None])
+        note('提議：南側的驗收人改為孟沙。')
+        self.assertEqual(autonomy.run_goal(self.store, self.sid, goal, ScriptedEngine()), waiting)
+        note('南側的驗收人正式改為莊昀。抽查位正式改為牆邊。')
+        checkpoint = create_backup(self.store.path)
+        restore_backup(checkpoint['path'], self.root / 'compound-ready')
+        copy = Store(self.root / 'compound-ready' / 'assistant.sqlite3')
+        rows = [
+            {'工作': work, '欄位': '北側的驗收人', '範圍': '北側', '確認值': '葉光', '來源種類': '更正', '來源編號': 1},
+            {'工作': work, '欄位': '南側的驗收人', '範圍': '南側', '確認值': '莊昀', '來源種類': '更正', '來源編號': 3},
+        ]
+        file = json.dumps(rows, ensure_ascii=False)
+        finished = autonomy.run_goal(copy, self.sid, goal, ScriptedEngine(
+            action('write_artifact', filename='驗收.json', content=file),
+            action('deliver', filenames=['驗收.json'], report='已核對交付。')))
+        self.assertEqual(finished['status'], 'report_ready')
+        self.assertEqual(finished['comparison_resolved_questions'][0]['scope'], '南側')
+        self.assertEqual(finished['steps'][-1]['observation'][goal_comparison_handoff.RECEIPT]['version'], 2)
+        self.assertEqual((artifacts.directory(copy, goal) / '驗收.json').read_bytes(), file.encode())
+        validate_database(copy.path)
 
     def test_waiting_button_rechecks_only_bound_source_and_delivers_after_restore(self):
         gid, waiting = self.waiting(self.request, files=True)

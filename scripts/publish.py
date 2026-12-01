@@ -1,4 +1,4 @@
-"""Test, inspect, commit and push approved project source to the configured origin."""
+"""Validate project updates and commit approved source to the local Git repository."""
 import argparse
 import hashlib
 import os
@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = "peca12968/personal-ai-assistant"
 ALLOWED_DIRS = {"assistant", "prompts", "tests", "scripts", "evals", "docs", ".github"}
 ALLOWED_ROOT = {".gitignore", ".gitattributes", "README.md", "AGENTS.md", "Start.cmd", "Publish.cmd", "requirements.txt"}
 SECRET = re.compile(rb"(?:sk-[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{24,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
@@ -30,28 +29,22 @@ def validate_path(name):
     ) and path.suffix.lower() not in {".db", ".sqlite3", ".paibackup", ".ics", ".log", ".pem", ".key", ".pyc"}
 
 
-def check_destination(visibility, public_base, expected_head):
-    if public_base is None:
-        if visibility != "PRIVATE":
-            raise RuntimeError("Upload stopped: destination must be PRIVATE.")
-        return
-    if visibility != "PUBLIC" or not expected_head or public_base != expected_head:
-        raise RuntimeError("Upload stopped: public release requires the approved base and file manifest.")
-    if (run("git", "branch", "--show-current", capture=True) != "main"
-            or run("git", "ls-remote", "--heads", "origin", "refs/heads/main", capture=True)
-            != f"{public_base}\trefs/heads/main"):
-        raise RuntimeError("Upload stopped: approved base must be the current remote main.")
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--message", default="Update personal assistant with verified changes")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument('--expected-head', help='Self-improvement base commit; reject concurrent revisions')
+    parser.add_argument('--verify-head', help='Validate an existing clean local commit without staging files')
     parser.add_argument('--expected-file', action='append', help='Exact allowed changed file for a self-improvement release')
     parser.add_argument('--expected-sha256', action='append', help='path=sha256 of each tested self-improvement file')
-    parser.add_argument('--approved-public-base', help='Explicit one-release public approval for this base and exact file manifest')
     args = parser.parse_args()
+    if args.verify_head and (args.expected_head or args.expected_file or args.expected_sha256):
+        parser.error('--verify-head validates an existing revision.')
+    validate_project()
+    commit_verified(args)
+
+
+def validate_project():
     run(sys.executable, "scripts/check_workflow.py")
     run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v")
     run(sys.executable, "scripts/evaluate_chat_calculation.py")
@@ -214,6 +207,7 @@ def main():
     run(sys.executable, "scripts/evaluate_multiturn_pair.py", "--suite", "evals/goal_multiturn_rubric_calibration.json")
     run(sys.executable, "scripts/evaluate_multiturn_pair.py", "--suite", "evals/goal_multiturn_current_scope_chain.json")
     run(sys.executable, "scripts/evaluate_multiturn_pair.py", "--suite", "evals/goal_multiturn_prior_reply_citations.json")
+    run(sys.executable, "scripts/evaluate_multiturn_pair.py", "--suite", "evals/goal_multiturn_greenhouse_handoff.json")
     run(sys.executable, "scripts/evaluate_plan_scope_cancellation.py")
     run(sys.executable, "scripts/evaluate_plan_scope_reply.py")
     run(sys.executable, "scripts/evaluate_plan_scope_reply.py", "--suite", "evals/goal_plan_reply_clarification.json")
@@ -261,55 +255,67 @@ def main():
     run(sys.executable, "scripts/evaluate_workflows.py")
     run(sys.executable, "scripts/evaluate_memory_commands.py")
     run(sys.executable, "scripts/evaluate_answer_runs.py")
+
+
+def commit_verified(args):
+    if args.verify_head:
+        if (not run('git', 'branch', '--show-current', capture=True)
+                or run('git', 'rev-parse', 'HEAD', capture=True) != args.verify_head
+                or run('git', 'status', '--porcelain', capture=True)):
+            raise RuntimeError('Local revision or working tree changed during validation.')
+        print('Verified local revision ' + args.verify_head)
+        return
+    changed = set(filter(None, run('git', 'diff', 'HEAD', '--no-renames', '--name-only', '-z', capture=True).split('\0')))
+    untracked = set(filter(None, run('git', 'ls-files', '--others', '--exclude-standard', '-z', capture=True).split('\0')))
     if args.expected_head:
         if run('git', 'rev-parse', 'HEAD', capture=True) != args.expected_head:
-            raise RuntimeError('Upload stopped: base commit changed during validation.')
+            raise RuntimeError('Local commit stopped: base commit changed during validation.')
         if not args.expected_file:
-            raise RuntimeError('Upload stopped: expected files are required.')
-        changed = set(filter(None, run('git', 'diff', 'HEAD', '--name-only', '-z', capture=True).split('\0')))
-        untracked = set(filter(None, run('git', 'ls-files', '--others', '--exclude-standard', '-z', capture=True).split('\0')))
+            raise RuntimeError('Local commit stopped: expected files are required.')
         if not changed or changed | untracked != set(args.expected_file):
-            raise RuntimeError('Upload stopped: changes differ from the verified self-improvement files.')
+            raise RuntimeError('Local commit stopped: changes differ from the verified self-improvement files.')
         expected = dict(item.rsplit('=', 1) for item in (args.expected_sha256 or []))
         if set(expected) != set(args.expected_file) or any(
             hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != sha for name, sha in expected.items()
         ):
-            raise RuntimeError('Upload stopped: source content differs from the tested self-improvement.')
-    remote = run("git", "remote", "get-url", "--push", "--all", "origin", capture=True)
-    if remote not in {f"https://github.com/{REPO}.git", f"https://github.com/{REPO}", f"git@github.com:{REPO}.git"}:
-        raise RuntimeError("Upload stopped: origin is not the configured repository.")
-    visibility = run("gh", "repo", "view", REPO, "--json", "visibility", "--jq", ".visibility", capture=True)
-    check_destination(visibility, args.approved_public_base, args.expected_head)
+            raise RuntimeError('Local commit stopped: source content differs from the tested self-improvement.')
+    if not run("git", "branch", "--show-current", capture=True):
+        raise RuntimeError("Select a local branch before saving updates.")
     tracked = run("git", "ls-files", "-z", capture=True).split("\0")
     if any(name and not validate_path(name) for name in tracked):
-        raise RuntimeError("Upload stopped: tracked files outside approved source directories.")
-    run("git", "add", "--", *sorted(ALLOWED_ROOT), *sorted(ALLOWED_DIRS))
-    if args.approved_public_base:
+        raise RuntimeError("Local commit stopped: tracked files outside approved source directories.")
+    indexed = set(filter(None, run('git', 'diff', '--cached', '--no-renames', '--name-only', '-z', capture=True).split('\0')))
+    if args.expected_head and indexed - set(expected):
+        raise RuntimeError("Local commit stopped: staged files differ from the tested manifest.")
+    paths = sorted(name for name in changed | untracked | indexed
+                   if name in ALLOWED_ROOT or Path(name).parts[0] in ALLOWED_DIRS)
+    if any(not validate_path(name) for name in paths):
+        raise RuntimeError("Local commit stopped: unapproved source path.")
+    if paths:
+        subprocess.run(['git', '--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'],
+                       input=b'\0'.join(os.fsencode(name) for name in paths) + b'\0', cwd=ROOT, check=True)
+    if args.expected_head:
         staged_files = set(run("git", "diff", "--cached", "--name-only", "-z", capture=True).split("\0"))
         if staged_files - {""} != set(expected):
-            raise RuntimeError("Upload stopped: staged public release differs from the approved manifest.")
+            raise RuntimeError("Local commit stopped: staged files differ from the tested manifest.")
         for name, sha in expected.items():
             if (hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != sha
                     or run("git", "hash-object", "--path", name, "--", name, capture=True)
                     != run("git", "rev-parse", ":" + name, capture=True)):
-                raise RuntimeError("Upload stopped: staged content differs from the approved file.")
+                raise RuntimeError("Local commit stopped: staged content differs from the approved file.")
     staged = run("git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z", capture=True).split("\0")
     for name in filter(None, staged):
         if not validate_path(name):
-            raise RuntimeError(f"Upload stopped: unexpected file {name}")
+            raise RuntimeError(f"Local commit stopped: unexpected file {name}")
         content = subprocess.check_output(["git", "show", ":" + name], cwd=ROOT)
         if len(content) > 2_000_000 or SECRET.search(content):
-            raise RuntimeError(f"Upload stopped: large file or possible credential in {name}")
+            raise RuntimeError(f"Local commit stopped: large file or possible credential in {name}")
     if args.check_only:
-        print("Validation passed; changes are staged, not committed or pushed.")
+        print("Validation passed. Changes are staged for a local commit.")
         return
     if run("git", "diff", "--cached", "--name-only", capture=True):
         run("git", "commit", "-m", args.message)
-    branch = run("git", "branch", "--show-current", capture=True)
-    if not branch:
-        raise RuntimeError("Detached HEAD: select a branch before publishing.")
-    run("git", "-c", "push.followTags=false", "push", "-u", "origin", branch)
-    print(f"Verified update uploaded to {visibility.lower()} GitHub repository.")
+    print("Verified local revision " + run("git", "rev-parse", "--short", "HEAD", capture=True))
 
 
 if __name__ == "__main__":

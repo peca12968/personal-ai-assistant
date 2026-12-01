@@ -1,16 +1,20 @@
 import json
+import os
+import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from assistant import answer_runs, local_chat_budget, local_models
-from assistant.context import make_context
+from assistant import answer_runs, local_chat_budget, local_models, local_worker
+from assistant.context import BRIEF_MESSAGE_PREFIX, CURRENT_MESSAGE_ONLY, current_message_only, make_context
 from assistant.engine import Assistant, EngineError, render_prompt
 from assistant.local_worker import Failure, encode_request, request_messages
 from assistant.store import Store
 from scripts.daily_expenses import DailyAssistant
+from scripts.learning.runtime import web_model_task
 
 
 class FramingTokenizer:
@@ -40,6 +44,202 @@ class LocalChatBudgetTests(unittest.TestCase):
         context['notes'] = {'quoted': '「a, : b」\nline\tA \\n e\u0301🙂', 'order': [True, None, 0, '']}
         return {'schema': schema, 'prompt': render_prompt(context), 'selection': self.selection}
 
+    def test_verified_single_message_can_use_the_measured_compact_layout(self):
+        body = '依本段空格與縮排編排：\n  甲\t乙\n    丙'
+
+        def request_for(question, **fields):
+            context = make_context(question, [], [])
+            context.update(engine_selection={'interface': 'local_iis_chat', 'kind': 'local_qwen'},
+                           documents={'catalog': [], 'excerpts': []}, **fields)
+            if current_message_only(question):
+                context['context_scope'] = CURRENT_MESSAGE_ONLY
+            return {'schema': local_chat_budget.REQUEST_SCHEMA, 'prompt': render_prompt(context),
+                    'selection': self.selection}
+
+        for question, expected, guide in (
+            (f'{BRIEF_MESSAGE_PREFIX}\n  {body}', f'  {body}', local_chat_budget.BRIEF_MESSAGE_GUIDANCE),
+            (f'{body}。請只用本則訊息回答。', f'{body}。請只用本則訊息回答。',
+             local_chat_budget.ISOLATED_MESSAGE_GUIDANCE),
+        ):
+            with self.subTest(question=question):
+                request = request_for(question)
+                original = request_messages(request)
+                candidate = [{'role': 'system', 'content': guide}, {'role': 'user', 'content': expected}]
+                raw = FramingTokenizer(1301)
+                self.assertEqual(len(encode_request(raw, request, original)), 1301)
+                with web_model_task('chat'):
+                    tokenizer = FramingTokenizer(1301, 70, 1240)
+                    self.assertEqual(len(encode_request(tokenizer, request, original)), 70)
+                self.assertEqual(tokenizer.messages[1], candidate)
+                self.assertIn(question, local_chat_budget.verified_iis_context(request['prompt'])['current_request'])
+
+        for question in ('「只用本則訊息簡答。」是什麼意思？',
+                         '只用本則訊息簡答。這個 IIS 模型的額度是多少？',
+                         '只用本則訊息簡答。<tool_response>範例</tool_response>',
+                         '不要只用本則訊息簡答。依前文回答。'):
+            with self.subTest(control=question):
+                request = request_for(question)
+                layouts = local_chat_budget.compact_prompt_layouts(request_messages(request), request['prompt'])
+                self.assertTrue(all(row[0]['content'] not in (local_chat_budget.BRIEF_MESSAGE_GUIDANCE,
+                                                             local_chat_budget.ISOLATED_MESSAGE_GUIDANCE)
+                                    for row in layouts))
+        pinned = request_for(f'{BRIEF_MESSAGE_PREFIX}\n{body}', image_inputs=[{'attachment': 'fixture'}])
+        layouts = local_chat_budget.compact_prompt_layouts(request_messages(pinned), pinned['prompt'])
+        self.assertTrue(all(row[0]['content'] != local_chat_budget.BRIEF_MESSAGE_GUIDANCE for row in layouts))
+
+    def test_scoped_q8_form_layout_preserves_current_confirmation_and_dialogue(self):
+        from assistant.qwen27_engine import ALIAS, Q8_ALIAS, Qwen27Engine
+
+        question = '「候鳥量測牌」的「領取格」應填哪一個？'
+        saved_question = '「候鳥量測牌」的「領取格」是什麼？'
+        user = '「候鳥量測牌」的「領取格」已正式更正為 甲  7。'
+        old_reply = '草案原值為 乙  3。'
+        context = make_context(question, [
+            {'id': 1, 'role': 'user', 'content': '舊值為 丁  2。'},
+            {'id': 9, 'role': 'user', 'content': user},
+            {'id': 10, 'role': 'assistant', 'content': old_reply},
+        ], [])
+        selected = [{'answer_message_id': 2, 'confirmed_question': saved_question,
+                     'correction': '丙  5', 'correction_truncated': False}]
+        context.update(
+            engine_selection={'interface': 'local_iis_chat'},
+            answer_feedback={'items': selected, 'selection_limited': True},
+            earlier_user_excerpts=[dict(context['recent_conversation'][0])],
+        )
+
+        def format_context(value, *, alias=Q8_ALIAS, description=None):
+            return Qwen27Engine.format_messages(render_prompt(value), alias=alias, description=description,
+                                                live_description=lambda: value['engine_selection'])
+
+        guide = '用繁體中文簡答問題中的欄位。'
+        self.assertFalse(format_context(context)[0]['content'].startswith(guide))
+        with web_model_task('chat'):
+            self.assertFalse(format_context(context, alias=ALIAS)[0]['content'].startswith(guide))
+            self.assertFalse(format_context(context, description={'precision': 'Q8_0'})[0]['content'].startswith(guide))
+            messages = format_context(context)
+            self.assertTrue(messages[0]['content'].startswith(guide))
+            self.assertEqual(json.loads(messages[1]['content']), {
+                '更正原值': '丙  5', '較早背景': [[1, 'user', '舊值為 丁  2。']],
+                '對話摘錄': [[9, 'user', user], [10, 'assistant', old_reply]], '問題': question,
+            })
+
+            withdrawn = {**context, 'answer_feedback': {
+                'items': [], 'scope_withdrawn': True, 'scope_withdrawn_through': 2,
+            }}
+            packet = json.loads(format_context(withdrawn)[1]['content'])
+            self.assertEqual(packet['欄位狀態'], '已撤回')
+            self.assertNotIn('更正原值', packet)
+            self.assertEqual(packet['對話摘錄'][0][-1], user)
+            self.assertEqual(packet['較早背景'][0][-1], '舊值為 丁  2。')
+            action = {'answer_message_id': 2, 'update_revision': 5, 'through_message_id': 9}
+            settled = {**withdrawn, 'answer_feedback': {**withdrawn['answer_feedback'], 'form_action': action}}
+            packet = json.loads(format_context(settled)[1]['content'])
+            self.assertEqual(packet, {'欄位狀態': '已撤回', '問題': question})
+            newer = {**settled, 'recent_conversation': [
+                *context['recent_conversation'], {'message_id': 11, 'role': 'user',
+                                                   'content': '重新確認為 戊 6。', 'truncated': False},
+            ]}
+            packet = json.loads(format_context(newer)[1]['content'])
+            self.assertNotIn('較早背景', packet)
+            self.assertEqual(packet['對話摘錄'][-1], [11, 'user', '重新確認為 戊 6。'])
+            newer['recent_conversation'][-1]['content'] = '我確定改回剛才那個值。'
+            packet = json.loads(format_context(newer)[1]['content'])
+            self.assertEqual(packet['較早背景'][-1], [9, 'user', user])
+            controls = (
+                {**withdrawn, 'answer_feedback': {'items': [], 'scope_withdrawn': True}},
+                {**context, 'current_request': question + '請列出兩個選項。'},
+                {**context, 'current_request': question.replace('領取格', '保管人')},
+                {**context, 'answer_feedback': {'items': [*selected, {'correction': '另有說法'}]}},
+                {**context, 'answer_feedback': {'items': selected, 'scope_needs_review': True}},
+                {**context, 'documents': {'catalog': [{'id': 2}], 'excerpts': []}},
+                {**context, 'earlier_user_excerpts': [{**context['recent_conversation'][0], 'truncated': True}]},
+            )
+            for control in controls:
+                with self.subTest(control=control):
+                    self.assertFalse(format_context(control)[0]['content'].startswith(guide))
+
+    def test_oversized_input_fails_before_gpu_and_full_weight_verification(self):
+        measured = local_models.MAX_INPUT_TOKENS + 123
+        tokenizer = FramingTokenizer(measured)
+        tf = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer))
+        request = self.request('請核對文件。', schema='local_inference_request_v1')
+        with (
+            patch.object(os, 'environ', dict(os.environ)),
+            patch.dict(sys.modules, {'transformers': tf, 'torch': None, 'peft': None}),
+            patch.object(local_worker.importlib.metadata, 'version',
+                         side_effect=lambda name: local_worker.EXPECTED_VERSIONS[name]),
+            patch.object(local_models, 'verify_base_assets', return_value=Path('fixture')) as assets,
+            patch.object(local_worker.learned_models, 'verify_assets') as weights,
+            patch.object(local_worker, 'gpu_lease') as gpu,
+            web_model_task('chat'),
+            self.assertRaises(Failure) as caught,
+        ):
+            local_worker.infer(request)
+        self.assertEqual(caught.exception.code, 'input_too_large')
+        self.assertEqual(caught.exception.input_tokens, measured)
+        assets.assert_called_once_with(tokenizer_only=True)
+        weights.assert_not_called()
+        gpu.assert_not_called()
+
+    def test_resumed_work_keeps_all_dialogue_and_the_current_question(self):
+        from assistant import conversation_reference
+        from scripts.learning.compare_scoped_turns import reference_condition
+        from tests.test_pending_choices import LocalDescription
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / 'assistant.sqlite3')
+            sid = store.new_session()
+            for role, text in [('user', '圍巾先用「松青」。'), ('assistant', '收到。'),
+                               ('user', '其中一款改成「青松」。'), ('assistant', '哪一款？')]:
+                store.add_message(sid, role, text)
+            assistant = Assistant(store, LocalDescription())
+            ctx = assistant.prepare_context(sid, '是圍巾。只寫顏色。')
+            with reference_condition(True):
+                baseline = assistant.prepare_context(sid, ctx['current_request'])
+            self.assertEqual(baseline, {k:v for k,v in ctx.items() if k != '本輪接續'})
+            self.assertEqual(ctx['本輪接續']['現在使用者說'], ctx['current_request'])
+            self.assertIn('其中一款改成「青松」。', ctx['本輪接續']['先前對話'])
+            original = render_prompt(ctx)
+            packed = local_chat_budget.recovery_prompt(original)
+            self.assertIn(conversation_reference.GUIDANCE, packed)
+            self.assertEqual(packed.rpartition(local_chat_budget.DATA_BOUNDARY)[2],
+                             original.rpartition(local_chat_budget.DATA_BOUNDARY)[2])
+            for change in ({'current_request': '請介紹藍色。'}, {'image_inputs': [{'id':1}]},
+                           {'session_brief': {'objective':'既有來源' * 1000}},
+                           {'documents': {'catalog':[1]}}, {'calculation_mode':'model_only_evaluation'}):
+                with self.subTest(change=change):
+                    self.assertIsNone(conversation_reference.for_request({**ctx, **change}))
+            ctx['recent_conversation'][0]['truncated'] = True
+            self.assertIsNone(conversation_reference.for_request(ctx))
+
+    def test_resumed_pair_uses_actual_display_and_declines_conflicting_order(self):
+        from assistant import conversation_reference
+
+        history = [
+            ('user', '短箋的花款，我在「甲、乙」和「乙甲」之間挑。'),
+            ('assistant', '依序是「乙甲」、「甲、乙」。你想選哪個？'),
+            ('user', '照你排的，就後面那款吧。'), ('assistant', '了解。'),
+            ('user', '紙送到了。'), ('assistant', '好。')]
+        ctx = make_context('說回短箋，請給我當時選的。', [
+            {'id':i, 'role':role, 'content':text} for i,(role,text) in enumerate(history,1)], [])
+        ref = conversation_reference.for_request(ctx)
+        self.assertEqual(ref['該項原文'], '甲、乙')
+        self.assertEqual([ref[k] for k in ('選項訊息','顯示訊息','選擇訊息')], [1,2,3])
+        for change in ('說回布標，請給我當時選的。', '回到短箋，我想比較兩款。',
+                       '回到短箋。不是要換成另一款，只問當時選的。'):
+            self.assertIsNone(conversation_reference.for_request({**ctx, 'current_request':change}))
+        ctx['recent_conversation'][4]['content'] = '剛才的選擇撤回。'
+        self.assertIsNone(conversation_reference.for_request(ctx))
+        ctx['recent_conversation'][4]['content'] = history[4][1]
+        repeated = [*history[:4], *history]
+        extra = {**ctx, 'recent_conversation': [
+            {'message_id':i, 'role':role, 'content':text, 'truncated':False}
+            for i,(role,text) in enumerate(repeated, 1)]}
+        self.assertIsNone(conversation_reference.for_request(extra))
+        for text in ('你要哪個？', '依序是「乙」、「甲、乙」。你想選哪個？'):
+            ctx['recent_conversation'][1]['content'] = text
+            self.assertIsNone(conversation_reference.for_request(ctx))
+
     def test_already_fitting_chat_encodes_exact_original_once(self):
         current = self.request('請整理條件。')
         original = request_messages({**current, 'schema': 'local_inference_request_v1'})
@@ -47,6 +247,50 @@ class LocalChatBudgetTests(unittest.TestCase):
         with patch.object(local_chat_budget, 'recovery_plan', side_effect=AssertionError):
             self.assertEqual(encode_request(tokenizer, current, request_messages(current)), list(range(8)))
         self.assertEqual(tokenizer.messages, [original])
+
+    def test_saved_local_model_can_answer_an_ordinary_conversation_on_overflow(self):
+        question = '請用一句繁體中文向剛開始學游泳的人解釋為什麼要練習吐氣。'
+        context = make_context(question, [], [])
+        self.assertIsNone(local_chat_budget.recovery_prompt(render_prompt(context)))
+        context['engine_selection'] = {**local_models.description(self.selection), 'saved_choice_revision': 0}
+        prompt = render_prompt(context)
+        plan = local_chat_budget.recovery_prompt(prompt)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.split(local_chat_budget.DATA_BOUNDARY)[-1], prompt.split(local_chat_budget.DATA_BOUNDARY)[-1])
+        context['engine_selection'].update(saved_choice_revision=None, confirmed_batch=True)
+        self.assertIsNotNone(local_chat_budget.recovery_prompt(render_prompt(context)))
+        context['image_inputs'] = [{'id': 1}]
+        self.assertIsNone(local_chat_budget.recovery_prompt(render_prompt(context)))
+
+    def test_personal_model_recalls_a_past_choice_without_dropping_current_or_prior_data(self):
+        question = '我之前選定的備份方式是哪一種？只回原文。'
+        context = make_context(question, [], [])
+        context['engine_selection'] = {**local_models.description(self.selection), 'confirmed_batch': True}
+        original = render_prompt(context)
+        packed = local_chat_budget.recovery_prompt(original)
+        self.assertIsNotNone(packed)
+        self.assertEqual(packed.rpartition(local_chat_budget.DATA_BOUNDARY)[2],
+                         original.rpartition(local_chat_budget.DATA_BOUNDARY)[2])
+        for other in ('我之前選定的備份方式是哪一種？幫我執行。', '這個模型如何備份？',
+                      '我之前選定的備份方式已完成了嗎？'):
+            with self.subTest(other=other):
+                self.assertIsNone(local_chat_budget.recovery_prompt(render_prompt(dict(context, current_request=other))))
+        context['session_brief'] = {'goal': '請檢查備份進度。'}
+        self.assertIsNone(local_chat_budget.recovery_prompt(render_prompt(context)))
+
+    def test_generic_model_terms_in_labeled_choices_keep_every_option(self):
+        question = '甲：使用開放權重。乙：從隨機參數出發。請只寫甲或乙。'
+        context = make_context(question, [], [])
+        context['engine_selection'] = {**local_models.description(self.selection), 'confirmed_batch': True}
+        original = render_prompt(context)
+        packed = local_chat_budget.recovery_prompt(original)
+        self.assertIsNotNone(packed)
+        self.assertEqual(packed.rpartition(local_chat_budget.DATA_BOUNDARY)[2],
+                         original.rpartition(local_chat_budget.DATA_BOUNDARY)[2])
+        for other in ('要使用開放權重嗎？只寫甲或乙。', question.replace('隨機參數', '我的助理資料庫'),
+                      question.replace('請只寫甲或乙。', '請教我設定。')):
+            with self.subTest(other=other):
+                self.assertIsNone(local_chat_budget.recovery_prompt(render_prompt(dict(context, current_request=other))))
 
     def test_overflow_preserves_the_complete_json_and_engine_information(self):
         boundary = local_chat_budget.DATA_BOUNDARY
@@ -124,6 +368,53 @@ class LocalChatBudgetTests(unittest.TestCase):
                          '這個助理的備份在哪裡？', '上傳到哪個資料夾？', '哪種格式？只答名稱，再聯絡窗口。'):
             with self.subTest(question=question):
                 self.assertIsNone(local_chat_budget.recovery_prompt(self.request(question)['prompt']))
+
+    def test_short_reference_lookup_keeps_both_candidates_and_the_original_format(self):
+        for facts, choice, question in (
+                ('甲牌是 80 克，乙牌是 62 克。', '我選定甲牌。', '它的重量是多少？無法判定對象時只答「請指定牌」，其餘只寫數值與單位。'),
+                ('兩件樣品依序叫甲牌和乙牌，重量分別是 80 克和 62 克。', '原先選後者，現在改選前者。', '我最後選的那件有多重？只寫數字與單位。'),
+                ('Tag Cedar is H9. Tag Slate is P4.', 'I choose Slate.', 'What is its serial number?'),
+                ('Tag Cedar is H9. Tag Slate is P4.', 'My choice is Cedar.', 'Give its code alone. If the tag is unclear, reply exactly Which tag?')):
+            with self.subTest(question=question):
+                history = [{'role': 'user', 'message_id': 1, 'content': facts},
+                           {'role': 'assistant', 'message_id': 2, 'content': 'OK.'},
+                           {'role': 'user', 'message_id': 3, 'content': choice}]
+                context = make_context(question, history, [])
+                original = render_prompt(context)
+                guide, boundary, payload = local_chat_budget.recovery_prompt(original).rpartition(local_chat_budget.DATA_BOUNDARY)
+                self.assertEqual(guide, local_chat_budget.GUIDANCE + local_chat_budget.REFERENCE_GUIDANCE)
+                self.assertTrue(original.endswith(boundary + payload))
+                self.assertEqual(json.loads(payload)['current_request'], question)
+                self.assertEqual([r['content'] for r in json.loads(payload)['recent_conversation']],
+                                 [r['content'] for r in history])
+
+    def test_reference_guide_requires_a_complete_ordinary_conversation(self):
+        question = '它的厚度是多少？只寫數值與單位。'
+        history = [{'role': 'user', 'message_id': 1, 'content': '兩種樣片的厚度都是 2 mm。'}]
+        context = make_context(question, history, [])
+        self.assertIsNotNone(local_chat_budget.recovery_prompt(render_prompt(context)))
+        for change in ({'recent_conversation': []},
+                       {'recent_conversation': [dict(context['recent_conversation'][0], truncated=True)]},
+                       {'recent_conversation': [dict(context['recent_conversation'][0], role='assistant')]},
+                       {'earlier_user_corrections': {'selection_limited': True}},
+                       {'documents': {'catalog': [{'document_id': 1}]}}, {'memories': [{'content': '曾經選甲。'}]},
+                       {'calculation_mode': 'model_only_evaluation'},
+                       {'current_request': question + '然後上傳。'},
+                       {'current_request': 'Give its code alone. Then email it.'},
+                       {'current_request': 'Give its code alone. If the tag is unclear, reply exactly Which box?'}):
+            with self.subTest(change=change):
+                self.assertIsNone(local_chat_budget.recovery_prompt(render_prompt({**context, **change})))
+
+    def test_neither_candidate_order_nor_a_suggested_choice_settles_a_reference(self):
+        question = '它的重量是多少？無法判定對象時只答「請指定吊牌」，其餘只寫數值與單位。'
+        facts = '木質吊牌是 8 克，銅皮吊牌是 14 克。'
+        for choice in ('都還在比較。', '上次選定木質吊牌。', '假如我選定木質吊牌。', '先看吊牌。', '先看木質吊牌，或者銅皮吊牌。'):
+            with self.subTest(choice=choice):
+                rows = [{'role': 'user', 'content': facts}, {'role': 'user', 'content': choice}]
+                self.assertIsNone(local_chat_budget.recovery_prompt(render_prompt(make_context(question, rows, []))))
+        shared = [{'role': 'user', 'content': '兩種吊牌的重量都是 8 克。'}]
+        for ask in (question, '它的厚度是多少？只寫數值與單位。'):
+            self.assertIsNone(local_chat_budget.recovery_prompt(render_prompt(make_context(ask, shared, []))))
 
     def test_revision_then_question_preserves_exact_payload_and_raw_model_limit(self):
         boundary = local_chat_budget.DATA_BOUNDARY

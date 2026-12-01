@@ -391,6 +391,37 @@ class GoalChatStatusTests(unittest.TestCase):
         other = self.store.new_session()
         self.assertNotIn('reference', goal_context(self.store, other, short))
 
+    def test_short_choice_and_field_reply_bind_one_pending_work_after_restore(self):
+        titles = ['風廊：上午', '風廊：下午']
+        jobs = [a.create_goal(self.store, self.sid, title + '\n登記貨架與包數。') for title in titles]
+        for gid in jobs:
+            a.run_goal(self.store, self.sid, gid, ScriptedEngine(action('ask', question='本班貨架是哪一個？')))
+        listing = '\n'.join(f'{i}. 「{title}」' for i, title in enumerate(reversed(titles), 1))
+        Assistant(self.store, ScriptedEngine(listing)).ask(self.sid, '查看「風廊」目前等我回答哪個問題？')
+        backup = create_backup(self.store.path, self.root / 'choices.paibackup')
+        restored = self.root / 'restored'
+        restore_backup(backup['path'], restored)
+        store = Store(restored / 'assistant.sqlite3')
+        for request in ('下午那件。班車是 C5。', '下午那件。貨架是 B3，上午包數改成 6。',
+                        '下午那件。貨架是 B3，批號改成 6。', '如果是下午那件。貨架是 B3。',
+                        '下午那件。貨架是 B3 嗎？', '下午那件。貨架是 B3。先換個話題。'):
+            with self.subTest(request=request):
+                self.assertNotIn('reference', goal_context(store, self.sid, request))
+        reply = '貨架是 B3，包數改成 6。'
+        for choice in ('下午那件。', '1，'):
+            selected = goal_context(store, self.sid, choice + reply)
+            self.assertEqual(selected['reference']['selection']['goal_id'], jobs[1])
+        request = '下午那件。' + reply
+        answer = Assistant(store, ScriptedEngine('收到這次補充。')).ask(self.sid, request)
+        draft = chat_reply_draft(store, self.sid, answer['id'], answer['user_message_id'], request.index(reply), reply)
+        self.assertEqual((draft['goal_id'], draft['text']), (jobs[1], reply))
+        other = a.get_goal(store, self.sid, jobs[0])
+        goal_replies.save(store, self.sid, jobs[1], reply, expected_fingerprint=draft['fingerprint'])
+        a.run_goal(store, self.sid, jobs[1], ScriptedEngine(action('ask', question='本班貨架是哪一個？')))
+        with self.assertRaises(ValueError):
+            chat_reply_draft(store, self.sid, answer['id'], answer['user_message_id'], request.index(reply), reply)
+        self.assertEqual(a.get_goal(store, self.sid, jobs[0]), other)
+
     def test_chat_draft_requires_exact_user_span_and_original_question_generation(self):
         gid = a.create_goal(self.store, self.sid, '北橋 K8 的交接')
         question = '封條顏色是什麼？'
@@ -785,6 +816,54 @@ class GoalChatStatusTests(unittest.TestCase):
                          prior_summary['comparison_selection']['origin_user_id'])
         self.assertEqual(final['saved_work_fields'][:2], prior_summary['saved_work_fields'][:2])
         self.assertEqual([item['value'] for item in final['saved_work_fields']], ['宋秋', 'AM-1', 'PM-2'])
+
+    def test_saved_reply_lookup_checks_exact_text_and_one_work_across_restore(self):
+        title = '雲岸：早場'
+        gid = a.create_goal(self.store, self.sid, title)
+        other = a.create_goal(self.store, self.sid, '雲岸：晚場')
+        for goal in (gid, other):
+            a.run_goal(self.store, self.sid, goal, ScriptedEngine(action('ask', question='箱號是什麼？')))
+        quote = '箱號是 M7。'
+        query = f'查一下「{title}」是否已保存這句答覆：「{quote}」？我說錯場次，先只查狀態。'
+        app = Assistant(self.store, ScriptedEngine('核對完成。'))
+        goal_replies.save(self.store, self.sid, other, quote,
+                          expected_fingerprint=goal_replies.snapshot(self.store, self.sid, other)['fingerprint'])
+        self.assertNotIn('saved_reply_check', goal_context(self.store, self.sid, query.replace(title, '雲岸')))
+        self.assertNotIn('saved_reply_check', goal_context(self.store, self.store.new_session(), query))
+        prepared = app.prepare_context(self.sid, query)
+        self.assertEqual(prepared['autonomous_goals']['saved_reply_check'], {'goal_id': gid, 'status': 'no_exact_match'})
+        goal_replies.save(self.store, self.sid, gid, quote,
+                          expected_fingerprint=goal_replies.snapshot(self.store, self.sid, gid)['fingerprint'])
+        with self.assertRaisesRegex(ValueError, '保存來源已變更'):
+            answer_runs.begin(self.store, self.sid, 'a' * 32, query, prepared)
+        secret = '另一份內部備註'
+        goal_guidance.save(self.store, self.sid, gid, secret,
+                           expected_fingerprint=goal_guidance.snapshot(self.store, self.sid, gid)['fingerprint'])
+        reply = app.ask(self.sid, query)
+        ctx = self.store.answer_context(reply['id'])['autonomous_goals']
+        source, = a.get_goal(self.store, self.sid, gid)['reply_sources']
+        self.assertEqual(ctx['saved_reply_check'], {'goal_id': gid, 'status': 'saved',
+                         'sha256': source['sha256'], 'citation': source['citation']})
+        self.assertNotIn(secret, json.dumps(ctx, ensure_ascii=False))
+        self.assertNotIn('reply_basis', ctx['goals'][0])
+        backup = create_backup(self.store.path, self.root / 'query.paibackup')
+        restore_backup(backup['path'], self.root / 'copy')
+        restored = Store(self.root / 'copy' / 'assistant.sqlite3')
+        self.assertEqual(goal_context(restored, self.sid, query)['saved_reply_check'], ctx['saved_reply_check'])
+        reversed_query = f'『{quote}』這句有存進「{title}」的正式答覆嗎？'
+        self.assertEqual(goal_context(restored, self.sid, reversed_query)['saved_reply_check'], ctx['saved_reply_check'])
+        for text in ('如果' + reversed_query, reversed_query.replace('正式答覆', '草稿'),
+                     f'查一下「{title}」是否已保存這句答覆：「{quote}」或「其他版本」？'):
+            self.assertNotIn('saved_reply_check', goal_context(restored, self.sid, text))
+        for fragment in ('M7', '箱號是M7。', secret):
+            lookup = goal_context(restored, self.sid, query.replace(quote, fragment))
+            self.assertEqual(lookup['saved_reply_check']['status'], 'no_exact_match')
+        with restored.connect() as db:
+            db.execute('UPDATE autonomous_goals SET notes=notes||? WHERE id=?', ('舊版無來源文字', gid))
+        self.assertEqual(goal_context(restored, self.sid, query.replace(quote, 'M8'))['saved_reply_check']['status'], 'unverified')
+        with restored.connect() as db:
+            db.execute('UPDATE autonomous_reply_sources SET answer=? WHERE goal_id=?', ('損壞的索引', gid))
+        self.assertEqual(goal_context(restored, self.sid, query)['saved_reply_check']['status'], 'unverified')
 
     def test_saved_field_rechecks_its_source_before_recording_chat(self):
         title = '月台送件'

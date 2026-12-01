@@ -1,0 +1,14 @@
+{
+  "clarify-and-deliver": {
+    "history":[
+      {"role":"user","content":"燈箱的字樣候選依序是「日、和」和「和日」，我再想想。"},
+      {"role":"assistant","content":"收到。"},
+      {"role":"user","content":"剛才那個正式採用。"},
+      {"role":"assistant","content":"好。"}
+    ],
+    "turns":[
+      ["請填燈箱的字樣，只寫原文。","你指的是「日、和」還是「和日」？"],
+      ["就第一個。","日、和"]
+    ]
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "setup",
+      "kind": "communication",
+      "question": "麻煩鉅細靡遺地說明備料過程。",
+      "history": [],
+      "expect": {
+        "length_hint": "detailed"
+      }
+    },
+    {
+      "id": "untouched",
+      "kind": "communication",
+      "question": "請簡短告訴我第一步。",
+      "history": [],
+      "expect": {
+        "length_hint": "concise"
+      }
+    }
+  ]
+}

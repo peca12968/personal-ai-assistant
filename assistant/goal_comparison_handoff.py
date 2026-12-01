@@ -1,5 +1,6 @@
 """Carry the original source of a saved chat comparison into an explicit new goal."""
 import hashlib
+import json
 import re
 from contextlib import ExitStack, contextmanager
 
@@ -47,6 +48,7 @@ _SOURCE = re.compile(r'\[(補充|更正)#([1-9][0-9]?)\]')
 _HEX = re.compile(r'[0-9a-f]{64}')
 _GOAL_ID = re.compile(r'[0-9a-f]{32}')
 _JSON_KEYS = ('工作', '欄位', '範圍', '確認值', '來源種類', '來源編號')
+_JSON_LAYOUT = re.compile(r'(?:請\s*)?(?:交付|輸出)\s*JSON\s*陣列[，,]\s*每列只包含(?P<fields>.+)', re.I)
 _REQUIRED_OUTPUT = {'finish', 'write_artifact', 'deliver'}
 
 _CURRENT = re.compile(r'^(?:請\s*)?(?:交付|整理|比較|對照|列出|保留|提供|使用|採用|輸出|以|只(?:交付|整理|使用|採用))\s*'
@@ -435,7 +437,7 @@ def _note_hash(notes):
     return hashlib.sha256(notes.encode('utf-8')).hexdigest()
 
 
-def evidence(db, sid, original, *, cutoffs=None):
+def evidence(db, sid, original, *, cutoffs=None, version=goal_chat_fields.PROJECTION_VERSION):
     if cutoffs is not None and (not isinstance(cutoffs, list) or len(cutoffs) != len(original)):
         raise ValueError('比較來源的保存數量不符。')
     rows, used = [], []
@@ -465,12 +467,28 @@ def evidence(db, sid, original, *, cutoffs=None):
         selection = entry.get('scope_selection') or {}
         projected = goal_chat_fields.project(db, owner, objective, step_count, field,
                                              selected_scope=selection.get('scope'),
-                                             through=checkpoint[:2])
+                                             through=checkpoint[:2], version=version)
         if initial['scope'] and initial['scope'] != projected.get('scope'):
             projected = {'goal_id': owner, 'status': 'unverified'}
         rows.append({**initial, **projected})
         used.append(checkpoint)
-    return {'rows': rows, 'cutoffs': used}
+    result = {'rows': rows, 'cutoffs': used}
+    if version != 1:
+        result['version'] = version
+    return result
+
+
+def matches_evidence(db, sid, originals, saved):
+    if not isinstance(saved, dict) or not isinstance(saved.get('cutoffs'), list):
+        return False
+    keys = {'rows', 'cutoffs'}
+    if saved.keys() == keys:
+        version = 1
+    elif saved.keys() == keys | {'version'} and type(saved['version']) is int and saved['version'] == 2:
+        version = saved['version']
+    else:
+        return False
+    return evidence(db, sid, originals, cutoffs=saved['cutoffs'], version=version) == saved
 
 
 @contextmanager
@@ -483,6 +501,56 @@ def locked(store, originals):
         except LeaseBusy:
             raise ValueError('原工作正在執行，稍後才能核對比較來源。') from None
         yield
+
+
+def json_rows(current):
+    rows = []
+    for row in current['rows']:
+        source = _SOURCE.fullmatch(row.get('citation', ''))
+        if source is None or row['status'] != 'confirmed':
+            return None
+        values = row['work'], row['field'], row['scope'], row['value'], source[1], int(source[2])
+        rows.append(dict(zip(_JSON_KEYS, values, strict=True)))
+    return rows
+
+
+def automatic_json(objective, current, steps, requirement, inventory):
+    """Assemble an explicitly named six-field export from verified work rows."""
+    if (not requirement or requirement.get('citation') != '[目標]'
+            or current.get('version') != goal_chat_fields.PROJECTION_VERSION
+            or not requirement['filename'].casefold().endswith('.json')):
+        return None
+    clauses = goal_guidance_sources.standalone_clauses(objective)
+    if len(clauses) != 3 or any(inquiry for _, _, inquiry in clauses):
+        return None
+    carry, output, name = (clause for _, clause, _ in clauses)
+    if not (_INTENT.fullmatch(carry) or _PINNED.fullmatch(carry)) or name != requirement['quote']:
+        return None
+    layout = _JSON_LAYOUT.fullmatch(output)
+    if layout is None:
+        return None
+    fields = re.findall(r'「([^」]+)」', layout['fields'])
+    if (len(fields) != len(_JSON_KEYS) or set(fields) != set(_JSON_KEYS)
+            or '、'.join(f'「{field}」' for field in fields) != layout['fields']):
+        return None
+    if not (rows := json_rows(current)):
+        return None
+    content = json.dumps([{key: row[key] for key in fields} for row in rows], ensure_ascii=False, indent=2) + '\n'
+    filename = requirement['filename']
+    note = '依各原工作的現行欄值與來源核對比較。'
+    if not inventory:
+        return {'tool': 'write_artifact', 'args': {'filename': filename, 'content': content}, 'note': note}
+    if set(inventory) != {filename.casefold()}:
+        return None
+    for step in reversed(steps):
+        action = step['action']
+        if action['tool'] == 'write_artifact' and action['args']['filename'] == filename:
+            prior_rows = step['observation'].get(RECEIPT, {}).get('rows')
+            if prior_rows == current['rows'] and action['args']['content'] == content:
+                return {'tool': 'deliver', 'args': {'filenames': [filename],
+                        'report': f'已核對原工作欄值並交付「{filename}」。'}, 'note': note}
+            break
+    return None
 
 
 def check_action(objective, action, current, steps):
@@ -500,12 +568,9 @@ def check_action(objective, action, current, steps):
     if (tool == 'write_artifact' and args['filename'].casefold().endswith('.json')
             and re.search(r'JSON\s*陣列', objective, re.I)
             and all(f'「{key}」' in objective for key in _JSON_KEYS)):
-        expected = []
-        for row in current['rows']:
-            if not (source := _SOURCE.fullmatch(row.get('citation', ''))):
-                raise ValueError('仍有比較欄位未正式確認，只追問缺少的來源或範圍。')
-            expected.append(dict(zip(_JSON_KEYS, (row['work'], row['field'], row['scope'],
-                                                  row['value'], source[1], int(source[2])))))
+        expected = json_rows(current)
+        if expected is None:
+            raise ValueError('仍有比較欄位未正式確認，只追問缺少的來源或範圍。')
         output = strict_json(args['content'])
         if (output != expected or any(type(row['來源編號']) is not int for row in output)):
             raise ValueError('比較 JSON 欄位或來源與原工作現行欄值不一致，請按已核對列重建。')
@@ -519,8 +584,7 @@ def validate_steps(db, gid, sid, objective, originals):
         action, observation = strict_json(raw_action), strict_json(raw_observation)
         checked = observation.get(RECEIPT)
         if action['tool'] in _REQUIRED_OUTPUT:
-            if (not isinstance(checked, dict) or checked.keys() != {'rows', 'cutoffs'}
-                    or evidence(db, sid, originals, cutoffs=checked['cutoffs']) != checked):
+            if not matches_evidence(db, sid, originals, checked):
                 raise ValueError('比較來源的歷史欄列與保存紀錄不符。')
             expected = check_action(objective, action, checked, prior)
             if action['tool'] == 'write_artifact':
