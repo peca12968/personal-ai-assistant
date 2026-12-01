@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AspNetCoreHostingModel>InProcess</AspNetCoreHostingModel>
+    <DefaultItemExcludes>$(DefaultItemExcludes);runtime/**;deploy/**;appsettings.Local.json</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Remove="chrome-extension/**" />
+    <EmbeddedResource Include="../assistant/web_chat/game-player.js" LogicalName="game-player.js" />
+    <EmbeddedResource Include="../assistant/web_chat/snake-player.js" LogicalName="snake-player.js" />
+    <EmbeddedResource Include="chrome-extension/manifest.json;chrome-extension/popup.html;chrome-extension/popup.js"
+                      LogicalName="chrome-extension.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

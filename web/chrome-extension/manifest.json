@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "個人 AI 助理：附加分頁",
+  "version": "1.0.0",
+  "description": "把目前 Chrome 分頁的選取文字帶到本機助理預覽。",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1:18765/*"],
+  "action": {
+    "default_title": "附加到個人 AI 助理",
+    "default_popup": "popup.html"
+  }
+}

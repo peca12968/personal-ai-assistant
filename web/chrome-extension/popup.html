@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <title>附加到個人 AI 助理</title>
+  <style>
+    :root{color-scheme:dark;font:14px/1.55 system-ui;background:#14201d;color:#f0f6f2}
+    body{min-width:260px;margin:16px}
+    h1{font-size:16px;margin:0}
+    p{margin:8px 0;color:#b5c9c0}
+    button{margin-top:6px;padding:8px 11px;border:1px solid #89ddba;border-radius:8px;background:#89ddba;color:#122b23;font:inherit}
+    button:disabled{opacity:.65}
+    #status:empty{display:none}
+  </style>
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <h1>附加到個人 AI 助理</h1>
+  <p>先在助理的「＋」選單按「附加 Chrome」，再選取這個分頁的文字。</p>
+  <button id="share" type="button">把選取文字帶入預覽</button>
+  <p id="status" role="status"></p>
+</body>
+</html>

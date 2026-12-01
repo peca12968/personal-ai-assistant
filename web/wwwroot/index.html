@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>個人 AI 助理</title>
+  <link rel="stylesheet" href="/chat.css?v=revision-types-v1">
+  <script src="/game-player.js?v=1" defer></script>
+  <script src="/snake-player.js?v=1" defer></script>
+  <script src="/chat.js?v=adjacent-formal-confirmation-v1" defer></script>
+</head>
+<body>
+  <aside class="sidebar" id="sidebar">
+    <div class="brand"><span aria-hidden="true">◆</span> 個人 AI 助理</div>
+    <button class="primary" id="new-chat" type="button">＋ 新對話</button>
+    <nav id="sessions" aria-label="對話紀錄"></nav>
+    <button class="rail-button" id="profile-settings" type="button">夥伴設定</button>
+    <button class="rail-button" id="learning" type="button">本機模型學習</button>
+    <button class="rail-button" id="improvement-open" type="button">自我改進</button>
+    <button class="rail-button" id="trash-list" type="button">歷史回收筒</button>
+  </aside>
+  <main>
+    <header>
+      <button class="menu-button" id="open-sidebar" type="button" aria-label="對話清單">☰</button>
+      <div class="conversation"><h1 id="title">新對話</h1></div>
+      <div class="model-settings">
+        <label class="sr-only" for="model-select">聊天模型</label>
+        <select id="model-select" aria-describedby="model-quota" disabled><option>正在取得本機模型</option></select>
+        <p id="model-quota" aria-live="polite"></p>
+      </div>
+      <div class="power-panel" role="group" aria-label="模型運作模式">
+        <div class="power">
+          <label class="toggle"><input id="chat-power" type="checkbox" role="switch" aria-describedby="mode-status power-progress" disabled>使用模型</label>
+          <label class="toggle"><input id="training-power" type="checkbox" role="switch" aria-describedby="mode-status power-progress" disabled>訓練</label>
+          <button id="force-off" type="button" hidden>再次強制關閉</button>
+        </div>
+        <p id="mode-status" role="status"></p>
+        <p id="power-progress" hidden></p>
+      </div>
+      <div class="conversation-actions">
+        <button id="document-list" type="button" disabled>文件清單</button>
+        <button id="trash-current" type="button">移到回收筒</button>
+      </div>
+    </header>
+    <section class="history" id="history" tabindex="-1" aria-label="對話">
+      <button id="older-messages" type="button" aria-controls="messages" hidden>載入更早訊息</button>
+      <div id="messages" aria-live="polite"></div>
+    </section>
+    <section class="composer">
+      <p id="connect-notice" role="status">正在核對桌面連線。</p>
+      <p id="status" role="status"></p>
+      <p id="stage-time" class="stage-time" hidden></p>
+      <details id="confirmation-options" open hidden>
+        <summary>選擇確認紀錄</summary>
+        <div id="confirmation-records"></div>
+      </details>
+      <form id="chat-form">
+        <label class="sr-only" for="question">輸入訊息</label>
+        <textarea id="question" rows="3" maxlength="64000" placeholder="輸入訊息…" required></textarea>
+        <div class="draft-actions">
+          <button type="button" id="plan-indicator" aria-pressed="true" hidden>規劃模式 ×</button>
+          <button type="button" id="tool-capabilities" title="將可用工具問題加入空白草稿" disabled>可用工具</button>
+          <button type="button" id="brief-message" aria-pressed="false" title="只使用這次輸入，略過前文與附件" hidden>單則簡答</button>
+          <button type="button" id="message-lines" hidden>指定行號</button>
+          <button type="button" id="message-diff" hidden>逐行差異</button>
+          <label title="可查閱本機 Git、已確認的答案及文件，做精確計算，或問「你現在能做什麼？」"><input type="checkbox" id="zero-model-tokens" autocomplete="off">本輪 0 模型 tokens</label>
+          <span id="draft-status" role="status"></span>
+          <button type="button" id="draft-review" hidden>核對草稿</button>
+        </div>
+        <div class="compose-actions">
+          <button type="button" id="workspace-open" class="workspace-trigger" aria-label="新增內容或連接服務" aria-haspopup="dialog" disabled>＋</button>
+          <button type="button" id="retry" hidden>重試上輪</button>
+          <span class="shortcut">Ctrl + Enter 送出</span>
+          <button type="button" id="stop" hidden>停止</button>
+          <button class="primary" id="send" type="submit">送出</button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <dialog id="workspace-dialog" class="workspace-dialog" aria-labelledby="workspace-title">
+    <div class="dialog-title"><h2 id="workspace-title">新增到這個對話</h2><button type="button" data-close="workspace-dialog" aria-label="關閉">×</button></div>
+    <div class="workspace-grid">
+      <section aria-labelledby="workspace-content-title">
+        <h3 id="workspace-content-title">內容與工作模式</h3>
+        <button type="button" id="workspace-files" class="workspace-choice"><span>檔案與資料夾</span><small>把檔案加入目前對話</small></button>
+        <button type="button" id="workspace-chrome" class="workspace-choice"><span>附加 Chrome</span><small>從目前分頁帶入選取文字</small></button>
+        <button type="button" id="workspace-goals" class="workspace-choice"><span>目標</span><small>保存這個對話要持續追蹤的工作</small></button>
+        <button type="button" id="workspace-plan" class="workspace-choice"><span>規劃模式</span><small>本輪只擬定步驟與驗收方式</small></button>
+        <button type="button" id="workspace-sketch" class="workspace-choice"><span>繪圖</span><small>開啟本機畫布並下載 PNG</small></button>
+      </section>
+      <section aria-labelledby="workspace-services-title">
+        <h3 id="workspace-services-title">外部服務</h3>
+        <button type="button" id="workspace-github" class="workspace-choice"><span>GitHub</span><small>已可使用 · 指定公開庫唯讀</small></button>
+        <ul class="workspace-unavailable" aria-label="尚未接入的服務">
+          <li><span>Gmail</span><small>尚未接入</small></li>
+          <li><span>Google Calendar</span><small>尚未接入</small></li>
+          <li><span>Google Contacts</span><small>尚未接入</small></li>
+        </ul>
+      </section>
+    </div>
+    <p id="workspace-status" class="dialog-status" role="status"></p>
+  </dialog>
+  <dialog id="page-attachment-dialog" aria-labelledby="page-attachment-title">
+    <div class="dialog-title"><h2 id="page-attachment-title">附加瀏覽器頁面文字</h2><button type="button" data-close="page-attachment-dialog" aria-label="關閉">×</button></div>
+    <div id="chrome-attachment-setup" class="chrome-attachment-setup" hidden>
+      <p>到來源分頁選取文字，點 Chrome 工具列的「附加到個人 AI 助理」。</p>
+      <a href="/chrome-attachment.zip" download>下載 Chrome 附加工具</a>
+      <button id="chrome-attachment-receive" type="button">等待接收</button>
+      <button id="workspace-page" type="button">手動貼上</button>
+    </div>
+    <form id="page-attachment-form">
+      <label for="page-attachment-url">分頁網址</label>
+      <input id="page-attachment-url" type="url" maxlength="2048" placeholder="https://…" required>
+      <label for="page-attachment-text">要帶進對話的文字</label>
+      <textarea id="page-attachment-text" rows="7" maxlength="32000" required></textarea>
+      <p id="page-attachment-status" class="dialog-status" role="status"></p>
+      <div class="dialog-actions"><button id="page-attachment-save" class="primary" type="submit">保存到文件清單</button></div>
+    </form>
+  </dialog>
+  <dialog id="work-goals-dialog" aria-labelledby="work-goals-title">
+    <div class="dialog-title"><h2 id="work-goals-title">對話目標</h2><button type="button" data-close="work-goals-dialog" aria-label="關閉">×</button></div>
+    <form id="work-goal-form">
+      <div id="work-goal-parent" class="document-example" hidden>
+        <span id="work-goal-parent-label" aria-live="polite"></span>
+        <button type="button" id="work-goal-parent-clear">移除上一階段</button>
+      </div>
+      <label for="work-goal-objective">要追蹤的成果</label>
+      <textarea id="work-goal-objective" rows="3" maxlength="4000" required></textarea>
+      <label><input id="work-goal-file-delivery" type="checkbox" autocomplete="off">交付檔案（TXT、Markdown、JSON 或 CSV）</label>
+      <details class="document-example"><summary>CSV 逐列核對</summary>
+        <p>在目標文字另起一行，寫明三個欄名。</p>
+        <code>CSV 逐列核對：列名欄「區域」、答覆欄「值勤人員」、來源欄「來源」。</code>
+      </details>
+      <div class="dialog-actions"><button type="submit" id="work-goal-save" class="primary">保存目標</button></div>
+    </form>
+    <ul id="work-goals-items" class="documents-items"></ul>
+    <section id="work-goal-detail" aria-labelledby="work-goal-detail-title" hidden>
+      <h3 id="work-goal-detail-title"></h3>
+      <p id="work-goal-detail-state" role="status"></p>
+      <p id="work-goal-detail-parent" class="document-example" hidden></p>
+      <section id="work-goal-parent-files" class="work-goal-evidence" aria-labelledby="work-goal-parent-files-title" hidden>
+        <h4 id="work-goal-parent-files-title">上一階段已交付的檔案</h4>
+        <ul id="work-goal-parent-files-list"></ul>
+      </section>
+      <section id="work-goal-stage-confirmation" class="work-goal-evidence" aria-labelledby="work-goal-stage-confirmation-title" hidden>
+        <h4 id="work-goal-stage-confirmation-title">本階段核定</h4>
+        <dl id="work-goal-stage-confirmation-list"></dl>
+      </section>
+      <button type="button" id="work-goal-next-stage" hidden>帶入作為上一階段</button>
+      <section class="work-goal-evidence" id="work-goal-confirmed" aria-labelledby="work-goal-confirmed-title" hidden>
+        <h4 id="work-goal-confirmed-title">已核對的答覆</h4>
+        <dl id="work-goal-confirmed-list"></dl>
+      </section>
+      <section class="work-goal-evidence" id="work-goal-stage-sources" aria-labelledby="work-goal-stage-sources-title" hidden>
+        <h4 id="work-goal-stage-sources-title">已選定的欄位來源</h4>
+        <dl id="work-goal-stage-sources-list"></dl>
+      </section>
+      <section class="work-goal-evidence" id="work-goal-reconfirmations" aria-labelledby="work-goal-reconfirmations-title" hidden>
+        <h4 id="work-goal-reconfirmations-title">待重新確認</h4>
+        <ul id="work-goal-reconfirmations-list"></ul>
+      </section>
+      <pre id="work-goal-result" hidden></pre>
+      <p id="work-goal-file-path" class="document-example" hidden></p>
+      <section id="work-goal-delivery-recovery" class="work-goal-evidence" aria-labelledby="work-goal-delivery-recovery-title" hidden>
+        <h4 id="work-goal-delivery-recovery-title">成果檔案的磁碟狀態</h4>
+        <dl id="work-goal-delivery-recovery-list"></dl>
+      </section>
+      <ul id="work-goal-files" class="documents-items" aria-label="成果檔案" hidden></ul>
+      <section id="work-goal-delivery-manifest" class="work-goal-evidence" aria-labelledby="work-goal-delivery-manifest-title" hidden>
+        <h4 id="work-goal-delivery-manifest-title">交付清單</h4>
+        <dl id="work-goal-delivery-manifest-list"></dl>
+        <details id="work-goal-delivery-manifest-edit" hidden>
+          <summary>修改交付清單</summary>
+          <form id="work-goal-delivery-manifest-form">
+            <label for="work-goal-delivery-manifest-input">清單變更</label>
+            <textarea id="work-goal-delivery-manifest-input" rows="2" maxlength="4000" required
+              placeholder="交付清單將「原檔.csv」改為「新版.csv」。"></textarea>
+            <div class="dialog-actions"><button id="work-goal-delivery-manifest-save" type="submit">保存清單變更</button></div>
+          </form>
+        </details>
+      </section>
+      <details id="work-goal-guidance-edit" class="work-goal-evidence" hidden>
+        <summary>補充或更正工作</summary>
+        <form id="work-goal-guidance-form">
+          <label for="work-goal-guidance-input">補充或更正</label>
+          <textarea id="work-goal-guidance-input" rows="3" maxlength="4000" required></textarea>
+          <div class="dialog-actions"><button id="work-goal-guidance-save" type="submit">保存補充與更正</button></div>
+        </form>
+      </details>
+      <section id="work-goal-field-revision" class="work-goal-evidence" aria-labelledby="work-goal-field-revision-title" hidden>
+        <h4 id="work-goal-field-revision-title">修正版差異</h4>
+        <dl id="work-goal-field-revision-list"></dl>
+        <button type="button" id="work-goal-field-revision-original">查看原交付</button>
+      </section>
+      <button type="button" id="work-goal-field-revision-child" hidden>查看修正版</button>
+      <details id="work-goal-field-revision-new" class="work-goal-evidence" hidden>
+        <summary id="work-goal-field-revision-action">更正已交付欄位</summary>
+        <form id="work-goal-field-revision-form">
+          <p class="document-example">每份 CSV 須有一列資料。若上傳多份，請逐欄指定來源，保存後可先核對差異。</p>
+          <fieldset id="work-goal-field-revision-field"><legend>要更正的欄位</legend></fieldset>
+          <label for="work-goal-field-revision-mode">更正方式</label>
+          <select id="work-goal-field-revision-mode">
+            <option value="csv">更新 CSV 來源</option>
+            <option value="types">只更正 JSON 型別</option>
+          </select>
+          <label for="work-goal-field-revision-source" id="work-goal-field-revision-source-label">新版 CSV 來源</label>
+          <input type="file" id="work-goal-field-revision-source" accept=".csv" multiple required>
+          <fieldset id="work-goal-field-revision-map" hidden><legend>各欄位採用的來源</legend></fieldset>
+          <fieldset id="work-goal-field-revision-types" hidden><legend>各欄位的新 JSON 型別</legend></fieldset>
+          <label for="work-goal-field-revision-output">修正版 JSON 檔名</label>
+          <input type="text" id="work-goal-field-revision-output" maxlength="64" required>
+          <div class="dialog-actions"><button type="submit" id="work-goal-field-revision-save">核對並保存修正版</button></div>
+        </form>
+      </details>
+      <details id="work-goal-partial" class="work-goal-evidence" hidden>
+        <summary id="work-goal-partial-label"></summary>
+        <pre id="work-goal-partial-text"></pre>
+      </details>
+      <form id="work-goal-supplement" hidden>
+        <p id="work-goal-missing" class="document-example" hidden></p>
+        <label for="work-goal-supplement-file">補件檔案</label>
+        <div class="document-import-controls">
+          <input id="work-goal-supplement-file" type="file" required>
+          <button id="work-goal-supplement-upload" type="submit">匯入補件</button>
+        </div>
+        <p id="work-goal-supplement-hint" class="document-example"></p>
+      </form>
+      <form id="work-goal-reply-form" hidden>
+        <label for="work-goal-reply" id="work-goal-question"></label>
+        <textarea id="work-goal-reply" rows="3" maxlength="4000" required></textarea>
+        <div class="dialog-actions"><button id="work-goal-reply-save" type="submit">保存補充</button></div>
+      </form>
+      <p id="work-goal-run-hint" class="document-example"></p>
+      <div class="dialog-actions">
+        <button id="work-goal-stop" type="button" hidden>停止</button>
+        <button id="work-goal-retry-delivery" type="button" hidden>重試交付</button>
+        <button id="work-goal-run" class="primary" type="button" hidden>開始執行</button>
+      </div>
+      <details class="work-goal-evidence" id="work-goal-replies" hidden>
+        <summary>查看歷次補答原文</summary>
+        <dl id="work-goal-replies-list"></dl>
+      </details>
+    </section>
+    <p id="work-goals-status" class="dialog-status" role="status"></p>
+  </dialog>
+  <dialog id="workspace-github-dialog" aria-labelledby="workspace-github-title">
+    <div class="dialog-title"><h2 id="workspace-github-title">GitHub 公開儲存庫</h2><button type="button" data-close="workspace-github-dialog" aria-label="關閉">×</button></div>
+    <p>peca12968/personal-ai-assistant</p>
+    <form id="workspace-github-form">
+      <label for="workspace-github-operation">要查什麼</label>
+      <select id="workspace-github-operation"><option value="files">最近提交的檔案變更</option><option value="commits">最近提交</option><option value="compare">本機與 GitHub 版本差異</option></select>
+      <label for="workspace-github-count" id="workspace-github-count-label">提交筆數</label>
+      <input id="workspace-github-count" type="number" min="1" max="5" step="1" value="3" required>
+      <p id="workspace-github-status" class="dialog-status" role="status"></p>
+      <div class="dialog-actions"><button class="primary" type="submit">加入草稿</button></div>
+    </form>
+  </dialog>
+  <dialog id="workspace-sketch-dialog" aria-labelledby="workspace-sketch-title">
+    <div class="dialog-title"><h2 id="workspace-sketch-title">本機草圖</h2><button type="button" data-close="workspace-sketch-dialog" aria-label="關閉">×</button></div>
+    <canvas id="workspace-canvas" width="960" height="520" aria-label="草圖繪製區"></canvas>
+    <div class="dialog-actions"><button id="workspace-sketch-clear" type="button">清除畫布</button><button id="workspace-sketch-save" type="button" class="primary">下載 PNG</button></div>
+  </dialog>
+  <dialog id="message-lines-dialog" aria-labelledby="message-lines-title">
+    <div class="dialog-title"><h2 id="message-lines-title">指定訊息行號</h2><button type="button" data-close="message-lines-dialog" aria-label="關閉">×</button></div>
+    <form id="message-lines-form">
+      <p>依原文的換行計算。</p>
+      <label for="message-lines-start">起始行</label>
+      <input id="message-lines-start" type="number" min="1" max="999999" step="1" required>
+      <label for="message-lines-end">結束行（選填）</label>
+      <input id="message-lines-end" type="number" min="1" max="999999" step="1">
+      <p id="message-lines-status" role="status"></p>
+      <div class="dialog-actions"><button type="submit" class="primary">套用到草稿</button></div>
+    </form>
+  </dialog>
+  <dialog id="profile-dialog" aria-labelledby="profile-title">
+    <div class="dialog-title"><h2 id="profile-title">夥伴設定</h2><button id="profile-close" type="button" data-close="profile-dialog" aria-label="關閉">×</button></div>
+    <form id="profile-form">
+      <p id="profile-version" class="profile-version"></p>
+      <fieldset id="profile-fields" disabled>
+        <legend class="sr-only">長期溝通偏好</legend>
+        <div class="profile-grid">
+          <label>助理稱呼<input name="assistant_name" required></label>
+          <label>對你的稱呼<input name="user_name"></label>
+          <label>語氣<select name="tone" required></select></label>
+          <label>回答長度<select name="detail" required></select></label>
+          <label>互動方式<select name="support" required></select></label>
+        </div>
+        <label for="profile-notes">補充偏好</label>
+        <textarea id="profile-notes" name="notes" rows="3"></textarea>
+      </fieldset>
+      <p id="profile-status" class="dialog-status" role="status"></p>
+      <div class="dialog-actions profile-actions">
+        <button id="profile-defaults" type="button" disabled>帶入預設值</button>
+        <button id="profile-reload" type="button" hidden>載入本機版本</button>
+        <button id="profile-save" class="primary" type="submit" disabled>儲存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="improvement-dialog" aria-labelledby="improvement-title">
+    <div class="dialog-title"><h2 id="improvement-title">本機改碼試跑</h2><button type="button" data-close="improvement-dialog" aria-label="關閉">×</button></div>
+    <details id="improvement-create">
+      <summary>建立新試跑</summary>
+      <form id="improvement-form">
+        <p class="document-example">用「使用模型」辨識新的簡短或詳細用語。保留例句只用於驗收。</p>
+        <label for="improvement-example">原問</label>
+        <textarea id="improvement-example" rows="2" maxlength="4000" required></textarea>
+        <label for="improvement-style">預期回答長度</label>
+        <select id="improvement-style" required><option value="">請選擇</option><option value="concise">簡短</option><option value="detailed">詳細</option></select>
+        <label for="improvement-holdout">保留例句（選填）</label>
+        <textarea id="improvement-holdout" rows="2" maxlength="4000"></textarea>
+        <label for="improvement-holdout-style">保留例句預期</label>
+        <select id="improvement-holdout-style" disabled><option value="">同原問</option><option value="concise">簡短</option><option value="detailed">詳細</option><option value="unspecified">未指定</option><option value="mixed">同時要求簡短與詳細</option></select>
+        <div class="dialog-actions"><button id="improvement-submit" class="primary" type="submit" disabled>開始試跑</button></div>
+      </form>
+    </details>
+    <label for="improvement-select">已保存的試跑</label>
+    <select id="improvement-select" disabled><option value="">正在查閱</option></select>
+    <div id="improvement-source" class="dialog-status" role="status"></div>
+    <pre id="improvement-diff" aria-label="程式差異" tabindex="0" hidden></pre>
+    <p id="improvement-status" class="dialog-status" role="status"></p>
+    <div class="dialog-actions">
+      <button id="improvement-stop" type="button" hidden>停止工作</button>
+      <button id="improvement-apply" class="primary" type="button" disabled>驗證並提交本機 Git</button>
+    </div>
+  </dialog>
+  <dialog id="draft-dialog">
+    <div class="dialog-title"><h2>核對聊天草稿</h2><button type="button" data-close="draft-dialog" aria-label="關閉">×</button></div>
+    <label for="draft-editor-copy">目前輸入</label>
+    <textarea id="draft-editor-copy" rows="5" readonly></textarea>
+    <label for="draft-saved-copy">本機已保存</label>
+    <textarea id="draft-saved-copy" rows="5" readonly></textarea>
+    <p id="draft-review-status" class="dialog-status" role="status"></p>
+    <div class="dialog-actions"><button id="draft-use-saved" type="button">採用本機版本</button><button id="draft-keep-editor" type="button" class="primary">保留目前輸入</button></div>
+  </dialog>
+  <dialog id="trash-dialog">
+    <div class="dialog-title"><h2>歷史回收筒</h2><button type="button" data-close="trash-dialog" aria-label="關閉">×</button></div>
+    <div id="trash-items"></div>
+    <p id="trash-status" class="dialog-status" role="status"></p>
+  </dialog>
+  <dialog id="documents-dialog" aria-labelledby="documents-title">
+    <div class="dialog-title"><h2 id="documents-title">目前對話的匯入文件</h2><button type="button" data-close="documents-dialog" aria-label="關閉">×</button></div>
+    <form id="document-import-form">
+      <label for="document-file">選取文件（每次最多 12 份，每份 2 MiB）</label>
+      <div class="document-import-controls">
+        <input id="document-file" type="file" accept=".txt,.md,.py,.json,.csv,.tsv,.log,.yaml,.yml,.toml,.js,.ts,.html,.css,.docx,.pdf" multiple>
+        <input id="document-folder" type="file" webkitdirectory hidden aria-label="選取資料夾">
+        <button id="document-choose-folder" type="button">選資料夾</button>
+        <button id="document-import" type="submit">匯入</button>
+      </div>
+      <p id="document-file-selection" class="document-example" role="status" hidden></p>
+    </form>
+    <ul id="documents-items" class="documents-items"></ul>
+    <form id="plan-document-form" hidden>
+      <p id="plan-document-name"></p>
+      <div class="document-import-controls">
+        <label>起始行 <input id="plan-document-first" type="number" min="1" required></label>
+        <label>結束行 <input id="plan-document-last" type="number" min="1" required></label>
+        <button type="submit">加入規劃草稿</button>
+      </div>
+    </form>
+    <p id="documents-status" class="dialog-status" role="status"></p>
+    <p id="documents-example" class="document-example" hidden></p>
+  </dialog>
+  <dialog id="document-reader-dialog" aria-labelledby="document-reader-title">
+    <div class="dialog-title"><h2 id="document-reader-title"></h2><button type="button" data-close="document-reader-dialog" aria-label="關閉">×</button></div>
+    <form id="document-reader-form">
+      <div class="document-import-controls">
+        <label>行號 <input id="document-reader-line" type="number" min="1" required></label>
+        <label>起始字元 <input id="document-reader-start" type="number" min="1" required></label>
+        <label>結束字元 <input id="document-reader-stop" type="number" min="1" placeholder="行尾"></label>
+        <button id="document-reader-load" type="submit" class="primary">讀取</button>
+      </div>
+    </form>
+    <p id="document-reader-status" class="dialog-status" role="status">每頁最多 4,000 個 Unicode 字元。</p>
+    <pre id="document-reader-text" hidden></pre>
+    <div class="dialog-actions">
+      <button id="document-reader-back" type="button">返回文件清單</button>
+      <button id="document-reader-plan" type="button" hidden>用已讀區段規劃</button>
+      <button id="document-reader-next" type="button" hidden>讀下一段</button>
+    </div>
+  </dialog>
+  <dialog id="correction-dialog">
+    <div class="dialog-title"><h2>確認更正</h2><button type="button" data-close="correction-dialog" aria-label="關閉">×</button></div>
+    <form id="correction-form">
+      <label for="correct-question">可單獨理解的問題</label>
+      <textarea id="correct-question" rows="3" maxlength="2000" required></textarea>
+      <label for="correct-answer">你確認的完整正確答案</label>
+      <textarea id="correct-answer" rows="5" maxlength="2000" required></textarea>
+      <details id="correction-review" hidden><summary>本機目前版本</summary><pre id="correction-saved"></pre></details>
+      <details id="correction-history">
+        <summary>更正歷史</summary>
+        <p class="dialog-status" id="correction-history-status" role="status"></p>
+        <div class="dialog-actions">
+          <button id="correction-history-latest" type="button" hidden>最新版本</button>
+          <button id="correction-history-older" type="button" hidden>更早版本</button>
+        </div>
+        <div id="correction-history-items"></div>
+      </details>
+      <details id="correction-candidates">
+        <summary>相關微調候選</summary>
+        <p class="dialog-status" id="correction-candidates-status" role="status"></p>
+        <div id="correction-candidate-items"></div>
+        <button id="refresh-correction-candidates" type="button">重新核對候選</button>
+      </details>
+      <p class="dialog-status" id="correction-status" role="status"></p>
+      <div class="dialog-actions"><button id="correction-refresh" type="button" hidden>核對本機版本</button><button id="withdraw-correction" type="button" title="從後續聊天與微調撤回，保留歷史版本" hidden>撤回更正</button><button type="button" data-close="correction-dialog">取消</button><button id="confirm-correction" class="primary" type="submit">確認並加入學習佇列</button></div>
+    </form>
+  </dialog>
+  <dialog id="learning-dialog" class="learning-dialog">
+    <div class="dialog-title"><h2>本機模型學習</h2><button type="button" data-close="learning-dialog" aria-label="關閉">×</button></div>
+    <p class="training-model">微調底座為 Qwen3.8-27B BF16。</p>
+    <form id="learning-form">
+      <div id="learning-edit-fields">
+      <fieldset><legend>已確認的例子</legend><div id="examples"></div></fieldset>
+      <section id="learning-example-review" aria-labelledby="learning-example-title" hidden>
+        <div class="learning-example-heading">
+          <h3 id="learning-example-title">待學內容</h3>
+          <button id="learning-example-close" type="button">關閉待學內容</button>
+        </div>
+        <p id="learning-example-status" role="status"></p>
+        <dl id="learning-example-content" hidden>
+          <dt>問題</dt><dd id="learning-example-prompt"></dd>
+          <dt>完整答案</dt><dd id="learning-example-answer"></dd>
+        </dl>
+      </section>
+      <div id="unavailable-learning-selection" hidden>
+        <p id="unavailable-learning-count"></p>
+        <button id="clear-unavailable-learning" type="button">解除失效的選取</button>
+      </div>
+      <button id="refresh-learning" type="button">重新整理例子</button>
+      <button id="clear-learning-baseline" type="button" hidden>改為重新驗收底座</button>
+      <label for="holdout-question">驗收問題（使用和訓練題不同的情境、事實或條件）</label>
+      <textarea id="holdout-question" rows="2" maxlength="2000" required></textarea>
+      <label for="holdout-answer">驗收的完整答案</label>
+      <textarea id="holdout-answer" rows="2" maxlength="2000" required></textarea>
+      <details id="holdout-question-alternate-options">
+        <summary>接受另一種完整答案</summary>
+        <label for="holdout-question-alternate">替代答案</label>
+        <textarea id="holdout-question-alternate" rows="2" maxlength="2000"></textarea>
+      </details>
+      <details id="holdout-question-history">
+        <summary>加入這題的前文</summary>
+        <details id="holdout-question-earlier">
+          <summary>加入較早一輪</summary>
+          <label for="holdout-question-earlier-user">較早的使用者訊息</label>
+          <textarea id="holdout-question-earlier-user" rows="2" maxlength="2000"></textarea>
+          <label for="holdout-question-earlier-assistant">較早的助理回答（選填）</label>
+          <textarea id="holdout-question-earlier-assistant" rows="2" maxlength="2000"></textarea>
+        </details>
+        <label for="holdout-question-user">上一則使用者訊息</label>
+        <textarea id="holdout-question-user" rows="2" maxlength="2000"></textarea>
+        <label for="holdout-question-assistant">上一則助理回答（選填）</label>
+        <textarea id="holdout-question-assistant" rows="2" maxlength="2000"></textarea>
+      </details>
+      <details id="second-holdout-options">
+        <summary>加入第二道未見題（選填）</summary>
+        <label for="holdout-question-2">第二道驗收問題</label>
+        <textarea id="holdout-question-2" rows="2" maxlength="2000"></textarea>
+        <label for="holdout-answer-2">第二道的完整答案</label>
+        <textarea id="holdout-answer-2" rows="2" maxlength="2000"></textarea>
+        <details id="holdout-question-2-alternate-options">
+          <summary>接受另一種完整答案</summary>
+          <label for="holdout-question-2-alternate">第二道未見題的替代答案</label>
+          <textarea id="holdout-question-2-alternate" rows="2" maxlength="2000"></textarea>
+        </details>
+        <details id="holdout-question-2-history">
+          <summary>加入第二道題目的前文</summary>
+          <details id="holdout-question-2-earlier">
+            <summary>加入較早一輪</summary>
+            <label for="holdout-question-2-earlier-user">較早的使用者訊息</label>
+            <textarea id="holdout-question-2-earlier-user" rows="2" maxlength="2000"></textarea>
+            <label for="holdout-question-2-earlier-assistant">較早的助理回答（選填）</label>
+            <textarea id="holdout-question-2-earlier-assistant" rows="2" maxlength="2000"></textarea>
+          </details>
+          <label for="holdout-question-2-user">上一則使用者訊息</label>
+          <textarea id="holdout-question-2-user" rows="2" maxlength="2000"></textarea>
+          <label for="holdout-question-2-assistant">上一則助理回答（選填）</label>
+          <textarea id="holdout-question-2-assistant" rows="2" maxlength="2000"></textarea>
+        </details>
+      </details>
+      <details id="retention-options">
+        <summary>加入舊技能對照（選填，最多兩題）</summary>
+        <button id="add-withdrawal-controls" type="button">加入現行與撤回對照</button>
+        <label for="retention-question">第一道對照問題</label>
+        <textarea id="retention-question" rows="2" maxlength="2000"></textarea>
+        <label for="retention-answer">第一道的預期答案</label>
+        <textarea id="retention-answer" rows="2" maxlength="2000"></textarea>
+        <details id="retention-question-alternate-options">
+          <summary>接受另一種完整答案</summary>
+          <label for="retention-question-alternate">第一道對照的替代答案</label>
+          <textarea id="retention-question-alternate" rows="2" maxlength="2000"></textarea>
+        </details>
+        <details id="retention-question-history">
+          <summary>加入第一道對照的前文</summary>
+          <details id="retention-question-earlier">
+            <summary>加入較早一輪</summary>
+            <label for="retention-question-earlier-user">較早的使用者訊息</label>
+            <textarea id="retention-question-earlier-user" rows="2" maxlength="2000"></textarea>
+            <label for="retention-question-earlier-assistant">較早的助理回答（選填）</label>
+            <textarea id="retention-question-earlier-assistant" rows="2" maxlength="2000"></textarea>
+          </details>
+          <label for="retention-question-user">上一則使用者訊息</label>
+          <textarea id="retention-question-user" rows="2" maxlength="2000"></textarea>
+          <label for="retention-question-assistant">上一則助理回答（選填）</label>
+          <textarea id="retention-question-assistant" rows="2" maxlength="2000"></textarea>
+        </details>
+        <label for="retention-question-2">第二道對照問題</label>
+        <textarea id="retention-question-2" rows="2" maxlength="2000"></textarea>
+        <label for="retention-answer-2">第二道的預期答案</label>
+        <textarea id="retention-answer-2" rows="2" maxlength="2000"></textarea>
+        <details id="retention-question-2-alternate-options">
+          <summary>接受另一種完整答案</summary>
+          <label for="retention-question-2-alternate">第二道對照的替代答案</label>
+          <textarea id="retention-question-2-alternate" rows="2" maxlength="2000"></textarea>
+        </details>
+        <details id="retention-question-2-history">
+          <summary>加入第二道對照的前文</summary>
+          <details id="retention-question-2-earlier">
+            <summary>加入較早一輪</summary>
+            <label for="retention-question-2-earlier-user">較早的使用者訊息</label>
+            <textarea id="retention-question-2-earlier-user" rows="2" maxlength="2000"></textarea>
+            <label for="retention-question-2-earlier-assistant">較早的助理回答（選填）</label>
+            <textarea id="retention-question-2-earlier-assistant" rows="2" maxlength="2000"></textarea>
+          </details>
+          <label for="retention-question-2-user">上一則使用者訊息</label>
+          <textarea id="retention-question-2-user" rows="2" maxlength="2000"></textarea>
+          <label for="retention-question-2-assistant">上一則助理回答（選填）</label>
+          <textarea id="retention-question-2-assistant" rows="2" maxlength="2000"></textarea>
+        </details>
+      </details>
+      </div>
+      <p id="learning-status" class="dialog-status" role="status"></p>
+      <div class="dialog-actions">
+        <button type="button" id="stop-learning" hidden>停止學習</button>
+        <button id="load-learning-draft" type="button">載入草稿</button>
+        <button id="save-learning-draft" type="button">儲存草稿</button>
+        <button id="check-learning" type="submit">核對題目</button>
+        <button class="primary" id="start-learning" type="submit">閒置時微調</button>
+      </div>
+    </form>
+    <section id="candidates" aria-label="已驗收版本"></section>
+  </dialog>
+  <dialog id="evaluation-dialog" aria-labelledby="evaluation-title">
+    <div class="dialog-title"><h2 id="evaluation-title">驗收明細</h2><button type="button" data-close="evaluation-dialog" aria-label="關閉">×</button></div>
+    <p id="evaluation-status" class="dialog-status" role="status"></p>
+    <div id="evaluation-cases"></div>
+  </dialog>
+  <dialog id="reaction-game-dialog" aria-labelledby="reaction-game-title">
+    <div class="dialog-title"><h2 id="reaction-game-title"></h2><button type="button" data-close="reaction-game-dialog" aria-label="關閉">×</button></div>
+    <p id="game-instructions"></p>
+    <div id="reaction-game-body"></div>
+  </dialog>
+</body>
+</html>

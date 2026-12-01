@@ -4374,10 +4374,12 @@ class HtmlChatTests(unittest.TestCase):
     def test_offline_project_history_reads_only_the_configured_repository_and_replays_saved_evidence(self):
         repository = self.store.path.parent / 'repo'
         repository.mkdir()
+        commit_time = '2026-11-01T01:02:03Z'
+        git_env = {**os.environ, 'GIT_AUTHOR_DATE': commit_time, 'GIT_COMMITTER_DATE': commit_time}
 
         def git(*args):
             return subprocess.check_output(['git', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', *args],
-                                           cwd=repository, encoding='utf-8').strip()
+                                           cwd=repository, encoding='utf-8', env=git_env).strip()
 
         def commit(name, subject):
             (repository / name).write_text(subject, encoding='utf-8')
@@ -4408,6 +4410,7 @@ class HtmlChatTests(unittest.TestCase):
             self.assertNotIn('correctable', answer)
             proof = project_history.read(self.store, answer['id'])
             self.assertEqual([row['commit'] for row in proof['plan']['commits']], [third, second, first])
+            self.assertEqual(proof['plan']['commits'][0]['date'], git('log', '-1', '--format=%cI'))
             self.assertEqual(proof['plan']['commits'][0]['paths'], ['資料.txt'])
             source_question = f'查閱本機專案提交 {third} 的「資料.txt」第1行。'
             self.store.path.parent.joinpath('repo', '資料.txt').write_text('尚未提交的新版', encoding='utf-8')
@@ -5342,7 +5345,7 @@ class HtmlChatTests(unittest.TestCase):
                 app.dispatch('export-game-project', {**body, 'sid': self.store.new_session()})
             receipt = app.dispatch('export-game-project', body)
             path = Path(receipt['path'])
-            self.assertTrue(path.is_relative_to(self.store.path.parent / 'game-projects'))
+            self.assertTrue(path.is_relative_to(self.store.path.resolve().parent / 'game-projects'))
             self.assertEqual(path.name, 'index.html')
             data = path.read_bytes()
             self.assertIn('月台&lt;/script&gt;'.encode(), data)

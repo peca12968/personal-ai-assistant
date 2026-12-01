@@ -17,11 +17,7 @@ goto check
 ".venv\Scripts\python.exe" -m scripts.daily_chat
 goto check
 :html
-if exist "..\personal-ai-assistant-web\Open-Desktop.ps1" (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "..\personal-ai-assistant-web\Open-Desktop.ps1"
-    goto check
-)
-".venv\Scripts\python.exe" -m assistant.html_chat
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0web\Open-Desktop.ps1" -FallbackToStandalone
 :check
 if errorlevel 1 goto failed
 exit /b 0
