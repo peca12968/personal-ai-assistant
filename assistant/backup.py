@@ -154,6 +154,7 @@ def validate_database(path):
             validate_saved(db)
         from . import approval_ledger, chat_evidence, chat_transcription, document_calculation, document_handoff, document_handoff_choice, form_choices, local_answer_receipts, named_setting_read, profile_tone_read, reference_lookup, setting_followup
         from . import confirmed_answer_read, confirmed_json_delivery, confirmed_source_chat, document_chat_compare, document_line_copy, permission_revision, previous_reply, project_history, project_source, resource_planning, web_answer_read, web_capabilities, web_exact_tools, web_game, web_learning_status
+        from . import numbered_handoff, web_ability_review
         from . import batch_choice_read, chat_message_compare, github_change, github_change_diff, github_followup, github_public, github_review, github_source, project_sync, web_game_revision, web_tool_continue
         local_answer_receipts.validate_saved(db, {
             reference_lookup.MODE: (reference_lookup.FIELD, reference_lookup.validate, False, reference_lookup.validate_origin),
@@ -181,9 +182,10 @@ def validate_database(path):
             web_tool_continue.GAME_MODE: (web_tool_continue.GAME_FIELD, web_tool_continue.validate_game, False,
                                           web_tool_continue.validate_origin),
             project_sync.MODE: (project_sync.FIELD, project_sync.validate),
-            web_capabilities.MODE: (web_capabilities.FIELD, web_capabilities.validate),
+            web_capabilities.MODE: (web_capabilities.FIELD, web_capabilities.validate, False, web_capabilities.validate_origin),
             web_exact_tools.MODE: (web_exact_tools.FIELD, web_exact_tools.validate),
-            web_learning_status.MODE: (web_learning_status.FIELD, web_learning_status.validate),
+            web_learning_status.MODE: (web_learning_status.FIELD, web_learning_status.validate, False, web_learning_status.validate_origin),
+            web_ability_review.MODE: (web_ability_review.FIELD, web_ability_review.validate, False, web_ability_review.validate_origin),
             web_game.MODE: (web_game.FIELD, web_game.validate),
             web_game_revision.MODE: (web_game_revision.FIELD, web_game_revision.validate, False,
                                      web_game_revision.validate_origin),
@@ -202,6 +204,8 @@ def validate_database(path):
                                      resource_planning.validate_origin),
             permission_revision.MODE: (permission_revision.FIELD, permission_revision.validate, False,
                                         permission_revision.validate_origin),
+            numbered_handoff.MODE: (numbered_handoff.FIELD, numbered_handoff.validate, False,
+                                    numbered_handoff.validate_origin),
             document_handoff_choice.MODE: (document_handoff_choice.FIELD, document_handoff_choice.validate, 'literal',
                                            document_handoff_choice.validate_origin),
             document_line_copy.MODE: (document_line_copy.FIELD, document_line_copy.validate, 'literal',
@@ -450,12 +454,12 @@ def inspect_backup(backup):
         return manifest
 
 
-def restore_backup(backup, data_dir):
+def restore_backup(backup, data_dir, *, scratch_dir=None):
     data_dir = Path(data_dir).resolve()
     if data_dir.exists():
         raise FileExistsError('還原需要不存在的新資料夾，不會取代目前資料。')
     # Validate everything before creating the requested destination.
-    with tempfile.TemporaryDirectory(prefix='assistant-restore-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='assistant-restore-', dir=scratch_dir) as tmp:
         snapshot, manifest = _unpack(backup, tmp)
         data_dir.mkdir(parents=True, exist_ok=False)
         destination = data_dir / 'assistant.sqlite3'

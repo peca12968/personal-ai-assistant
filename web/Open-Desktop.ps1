@@ -7,8 +7,6 @@
 $ErrorActionPreference = 'Stop'
 $assistantRoot = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'IisPaths.ps1')
-$runtime = (Get-AssistantIisPaths -RuntimePath $RuntimePath).Runtime
-$descriptor = Join-Path $runtime 'bridge.json'
 
 function Test-Bridge {
     try {
@@ -21,11 +19,22 @@ function Test-Bridge {
 }
 
 try {
+    $paths = Get-AssistantIisPaths -RuntimePath $RuntimePath
+    $runtime = $paths.Runtime
+    $descriptor = Join-Path $runtime 'bridge.json'
     $keyFile = Join-Path $runtime 'site.key'
-    if ($FallbackToStandalone -and -not $BridgeOnly -and -not $RuntimePath -and
-        -not (Test-Path -LiteralPath $keyFile -PathType Leaf)) {
-        & (Join-Path $assistantRoot '.venv\Scripts\python.exe') -m assistant.html_chat
-        exit $LASTEXITCODE
+    if (-not (Test-Path -LiteralPath $keyFile -PathType Leaf)) {
+        if ($paths.RuntimeConfigured) {
+            throw '找不到 IIS 已指定的桌面連線金鑰。請核對部署的連線資料夾。'
+        }
+        if (Test-Path -LiteralPath (Join-Path $paths.LegacyRuntime 'site.key') -PathType Leaf) {
+            throw '這台電腦仍有舊站台的連線資料。請先部署主專案的 IIS 網頁，再開啟桌面捷徑。'
+        }
+        if ($FallbackToStandalone -and -not $BridgeOnly) {
+            & (Join-Path $assistantRoot '.venv\Scripts\python.exe') -m assistant.html_chat
+            exit $LASTEXITCODE
+        }
+        throw '找不到 IIS 桌面連線設定。請先部署主專案的 IIS 網頁。'
     }
     $siteKey = (Get-Content -LiteralPath $keyFile -Raw -Encoding UTF8).Trim()
     if ($siteKey -notmatch '^[a-zA-Z0-9_-]{40,}$') { throw '找不到有效的 IIS 桌面連線設定。' }

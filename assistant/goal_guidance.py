@@ -9,7 +9,7 @@ from .autonomy import MAX_STEPS, signature, text
 from .documents import check_citations
 from . import (artifact_names, artifacts, conversation_history, decision_table, delivery_preference, document_ranges, document_rule_update, goal_guidance_sources,
                goal_partials, goal_partial_recheck, goal_question_withdrawals, goal_reply_sources,
-               goal_required_supplement, goal_review, goal_sources, work_plan,
+               goal_required_supplement, goal_review, goal_sources, goal_stage_files, work_plan,
                work_plan_scope)
 
 
@@ -577,6 +577,29 @@ def append_followup_question(db, goal, notes, sequence, question, note, *, parti
     _append_step(db, goal, notes, sequence, action, observation)
 
 
+def _pause_withdrawn_stage_question(db, current):
+    goal = current['goal']
+    if goal['status'] != 'needs_input':
+        return None
+    gid = goal['id']
+    steps = _steps(db, gid)
+    if not steps or not steps[-1]['observation'].get('previous_file_citations'):
+        return None
+    action = steps[-1]['action']
+    if (action['tool'] != 'ask' or action['args'].keys() - {'question', 'partial_result'}
+            or action['args'].get('question') != goal['question']):
+        return None
+    replies = goal_reply_sources.read(db, gid, goal['notes'], include_positions=True)
+    names = goal_stage_files.requested(goal['objective'], replies, goal.get('guidance_sources', ()),
+                                       current['step_count'] + 1)
+    withdrawn = goal_stage_files.withdrawn_references(steps, names)
+    if not goal_stage_files.question_uses_withdrawn_file(goal['question'], withdrawn):
+        return None
+    db.execute("UPDATE autonomous_goals SET status='paused',question='',notice=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+               ('原提問引用已撤回的上一階段檔案。請接續，依現行來源重核。', gid))
+    return _snapshot(db, goal['session_id'], gid)
+
+
 def apply_waiting_review(db, current):
     goal = current['goal']
     answered = goal.get('answered_reference_review')
@@ -905,6 +928,8 @@ def save(store, sid, gid, content, *, expected_fingerprint, active_session=False
             if step_count + required > MAX_STEPS:
                 raise ValueError('剩餘步數不足以保存更正及完成成果，請帶入目前進度建立下一階段。')
         reviewed = apply_waiting_review(db, saved)
+        if paused := _pause_withdrawn_stage_question(db, reviewed):
+            return paused
         pending = reviewed['goal']
         if (pending['status'] == 'needs_input' and pending['question'] == goal['question']
                 and not pending.get('reference_review') and not pending.get('answered_reference_review')

@@ -22,11 +22,11 @@ from .memory_commands import handle_command, parse_command
 from . import (answer_feedback, confirmed_document_table_values, confirmed_source_chat, confirmed_table_citations,
                confirmed_table_quantities, confirmed_table_values)
 from . import answer_runs, conversation_reference, named_topics, pending_choices, scoped_handoff_reply, scoped_named_topics, withdrawn_choice, work_delivery
-from . import chat_message_compare, closing_evidence, previous_reply, project_review, topic_window, web_game, web_game_choice, web_permission_plan, web_plan, web_tool_task
-from . import form_choices
+from . import chat_message_compare, closing_evidence, historical_handoff_context, previous_reply, project_review, topic_window, web_game, web_game_choice, web_permission_plan, web_plan, web_tool_task
+from . import current_handoff_context, form_choices
 from .memory_aliases import GUIDANCE as MEMORY_ALIAS_GUIDANCE
 from .autonomy_status import goal_context
-from .companion_profile import GUIDANCE as COMPANION_GUIDANCE, TONE_SCOPE, get_profile, tone_guidance, tone_scope
+from .companion_profile import GUIDANCE as COMPANION_GUIDANCE, TONE_SCOPE, get_profile, saved_setting_read, tone_guidance, tone_scope
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_QUESTION_CHARS = 16000
@@ -45,9 +45,10 @@ def iis_runtime_guide():
 
 
 class EngineError(RuntimeError):
-    def __init__(self, message, code='engine_error'):
+    def __init__(self, message, code='engine_error', *, process_diagnostic=None):
         super().__init__(message)
         self.code = code
+        self.process_diagnostic = process_diagnostic
 
 
 @contextmanager
@@ -167,6 +168,8 @@ def render_prompt_parts(context):
         instructions += pending_choices.GUIDANCE
     elif context.get('本輪接續'):
         instructions += conversation_reference.guidance(context)
+    if historical_handoff_context.FIELD in context:
+        instructions += historical_handoff_context.guidance(context)
     if copy_focus and copy_format is not None:
         instructions += '\n' + OUTER_GUIDANCE[copy_format['outer_quotes']]
     literal_data = ''
@@ -366,7 +369,13 @@ class Assistant:
             context['transcription_source'] = copy_source
         if self.allow_local_evidence and not isolated and not transcription_focus(context):
             from scripts.learning.runtime import web_lookup_allowed
-            if (not is_iis_chat(context) or web_lookup_allowed()) and (scope := tone_scope(context)):
+
+            def verify_setting_read(mid):
+                with self.store.connect() as db:
+                    return saved_setting_read(db, sid, mid)
+
+            if ((not is_iis_chat(context) or web_lookup_allowed())
+                    and (scope := tone_scope(context, lookup_verified=verify_setting_read))):
                 context[TONE_SCOPE] = scope
         selection = context.get('engine_selection')
         if self.allow_local_evidence and not isolated and isinstance(selection, dict) and (
@@ -381,9 +390,40 @@ class Assistant:
                          'truncated': len(row['content']) > 6000} for row in history]
                 if resume := work_record_resume({'current_request': question, 'recent_conversation': rows}):
                     context[WORK_RECORD_RESUME] = resume
-        if self.allow_local_evidence and not isolated and isinstance(selection, dict) and selection.get('kind') == 'local_qwen':
-            return self._add_conversation_sources(sid, context, exclude_message_id)
+        if self.allow_local_evidence and not isolated and isinstance(selection, dict):
+            if selection.get('kind') == 'local_qwen':
+                return self._add_conversation_sources(sid, context, exclude_message_id)
+            if selection.get('model') == 'Qwen3.8-27B' and selection.get('engine') == 'llama.cpp CUDA':
+                reference = self._retained_choice_order(sid, context, exclude_message_id)
+                if reference:
+                    context['本輪接續'] = reference
+                elif (is_iis_chat(context) and not context.get('named_topic')
+                      and scoped_named_topics.FIELD not in context and scoped_handoff_reply.FIELD not in context
+                      and historical_handoff_context.requested_choices(question)):
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        earlier = historical_handoff_context.capture(db, sid, exclude_message_id or 2**63 - 1, context)
+                    if earlier is not None:
+                        context[historical_handoff_context.FIELD] = earlier
+                elif (is_iis_chat(context) and not context.get('named_topic')
+                      and scoped_named_topics.FIELD not in context and scoped_handoff_reply.FIELD not in context
+                      and current_handoff_context.requested_fields(question)):
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        evidence = current_handoff_context.capture_evidence(db, sid, exclude_message_id or 2**63 - 1, context)
+                    if evidence is not None:
+                        context[current_handoff_context.CHECK_FIELD] = evidence
+                        if not current_handoff_context.sources_visible(context, evidence):
+                            context[current_handoff_context.FIELD] = evidence
         return context
+
+    def _retained_choice_order(self, sid, context, exclude_message_id):
+        request = conversation_reference.retained_order_request(context)
+        if not request:
+            return None
+        history = self.store.messages(sid, 64, exclude_local=True, exclude_message_id=exclude_message_id,
+                                      since=context.get(topic_window.FIELD, 0))
+        return conversation_reference.retained_order(request, history)
 
     def _add_conversation_sources(self, sid, context, exclude_message_id):
         verified_delivery = self.allow_local_calculation and callable(getattr(self.engine, 'answer_with_delivery', None))
@@ -401,8 +441,11 @@ class Assistant:
         if sources:
             context = candidate
             context['decision_sources'] = sources
-        elif reference := conversation_reference.for_request(context):
-            context['本輪接續'] = reference
+        else:
+            reference = (conversation_reference.for_request(context)
+                         or self._retained_choice_order(sid, context, exclude_message_id))
+            if reference:
+                context['本輪接續'] = reference
         return context
 
     def _conversation_context(self, sid, question, exclude_message_id, selection=None):
@@ -499,7 +542,7 @@ class Assistant:
         image_metadata, image_payloads = prepare(self.store, sid, image_ids, historical=historical)
         from . import chat_calculation
         calculation = chat_calculation.parse_request(question) if self.allow_local_calculation else None
-        from . import document_calculation, mixed_trial
+        from . import document_calculation, formal_reference, mixed_trial
         document_plan = None
         if self.allow_local_calculation and not image_metadata:
             before = retry['user_message_id'] if retry else None
@@ -507,7 +550,8 @@ class Assistant:
                 document_plan = document_calculation.capture_original(self.store, sid, question, before)
             elif document_calculation.matches_scenario_revision(question):
                 document_plan = document_calculation.capture_scenario_revision(self.store, sid, question, before)
-            elif (mixed_trial.request(question) or mixed_trial.followup(question) or expected_formal_pending is not None
+            elif (mixed_trial.request(question) or mixed_trial.followup(question) or mixed_trial.named_followup(question)
+                  or mixed_trial.trial_read(question) or formal_reference.request(question) or expected_formal_pending is not None
                   or document_calculation.accepts_pending_quantity(self.store, sid, question, before)):
                 document_plan = document_calculation.capture_mixed_trial(
                     self.store, sid, question, before, expected_pending=expected_formal_pending)
@@ -570,8 +614,8 @@ class Assistant:
         if tool_plan is not None and image_metadata:
             raise ValueError('工具工作使用本輪文字，請先取消圖片選取。')
         if scoped_chat and image_metadata and (previous_reply.requested_scope(question) == previous_reply.LINES_SCOPE
-                                              or previous_reply.numbered_copy_target(question) is not None
-                                              or chat_message_compare.matches(question)):
+                                              or previous_reply.numbered_copy_matches(question)
+                                              or chat_message_compare.matches(question, store=self.store, sid=sid)):
             raise ValueError('本輪只使用指定訊息的原文，請先取消圖片選取。')
         tone_read = self.allow_local_evidence and not image_metadata and profile_tone_read.matches(question)
         named_setting = self.allow_local_evidence and not image_metadata and named_setting_read.matches(question)
@@ -600,9 +644,10 @@ class Assistant:
             repeated_confirmation = confirmed_answer_read.matching_repeat(
                 self.store, self.engine, sid, question, before=retry['user_message_id'] if retry else 2**63 - 1)
             confirmed_read = repeated_confirmation is not None
-        literal_field = transcription is not None and transcription['schema'] == 'local_transcription_plan_v3'
+        local_copy = transcription is not None and transcription['schema'] in (
+            'local_transcription_plan_v3', 'local_transcription_plan_v4')
         if lookup_only and not any((confirmed_read, historical_read, tone_read, named_setting, setting_lookup, short_lookup, calculation, document_plan,
-                                    offline_source_lookup, offline_document_repair, local_work, literal_field)):
+                                    offline_source_lookup, offline_document_repair, local_work, local_copy)):
             raise ValueError('這則訊息的確認來源已變更，無法以 0 模型 tokens 回答。')
         if confirmed_sources:
             context = make_context(question, [], [])
@@ -897,7 +942,7 @@ class Assistant:
                         if (document_plan['schema'] == document_calculation.SCENARIO_REVISION_PLAN
                                 and document_calculation.capture_scenario_revision(self.store, sid, question, uid) != document_plan):
                             raise ValueError('提交前要接續的文件試算回答已變更，請重新確認。')
-                        if (document_plan['schema'] in (mixed_trial.PLAN, mixed_trial.FOLLOWUP_PLAN)
+                        if (document_plan['schema'] in document_calculation.FORMAL_PLANS
                                 and document_calculation.capture_mixed_trial(self.store, sid, question, uid) != document_plan):
                             raise ValueError('提交前要沿用的文件計算已變更，請重新確認。')
                         if (document_plan['schema'] == document_calculation.COMPARISON_PLAN
@@ -970,17 +1015,25 @@ class Assistant:
                 if (origin == 'model' and not image_payloads
                         and (delivery is None or delivery['method'] == 'daily_format_v1')):
                     raw = delivery['raw_answer'] if delivery else answer
-                    if handoff := scoped_handoff_reply.format_delivery(context, raw):
+                    if current_handoff_context.CHECK_FIELD in context:
+                        from .response_delivery import make_receipt
+                        answer = current_handoff_context.reconcile(context, raw)
+                        delivery = make_receipt(raw, answer, method=current_handoff_context.METHOD)
+                    elif handoff := scoped_handoff_reply.format_delivery(context, raw):
                         from .response_delivery import make_receipt
                         answer, method = handoff
                         delivery = make_receipt(raw, answer, method=method)
+                    elif clarified := historical_handoff_context.clarify_delivery(context, raw):
+                        from .response_delivery import make_receipt
+                        answer = clarified
+                        delivery = make_receipt(raw, answer, method=historical_handoff_context.METHOD)
                 from .prompt_scope import transcription_focus
                 # A citation-looking fragment in an explicit literal is data,
                 # not a claim of support from an imported document.
                 literal = (form_choice is not None or copy_reply or confirmed_read or transcription is not None or next_handoff_field is not None
                            or named_clarification is not None or named_setting or setting_lookup
                            or verified_choice is not None or transcription_focus(context) or review
-                           or game_proposal is not None or tool_plan is not None
+                           or game_proposal is not None or tool_plan is not None or current_handoff_context.CHECK_FIELD in context
                            or context.get('context_scope') == closing_evidence.SCOPE)
                 if confirmed_sources:
                     try:
@@ -1010,6 +1063,7 @@ class Assistant:
                         completion['usage'] = chat_token_usage()
                 if origin == 'model':
                     completion['check_scoped_feedback'] = True
+                    completion['model_source_check'] = getattr(self.engine, 'model_source_check', None)
                 if delivery is not None:
                     completion['delivery'] = delivery
                 mid = answer_runs.finish(self.store, run_id, answer, context, checks, **completion)
@@ -1018,7 +1072,8 @@ class Assistant:
                 if is_iis_chat(context):
                     from scripts.learning.runtime import chat_timing
                     failure['timing'] = chat_timing()
-                answer_runs.fail(self.store, run_id, getattr(exc, 'code', 'unexpected_error'), **failure)
+                answer_runs.fail(self.store, run_id, getattr(exc, 'code', 'unexpected_error'),
+                                 process_diagnostic=getattr(exc, 'process_diagnostic', None), **failure)
                 raise
         return {"id": mid, "content": answer, "memory_ids": [m["id"] for m in context["memories"]],
                 "excerpt_ids": [row["message_id"] for row in context["earlier_user_excerpts"]],

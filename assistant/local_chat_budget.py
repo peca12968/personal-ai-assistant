@@ -5,9 +5,9 @@ import unicodedata
 
 from .acceptance import strict_json
 from . import conversation_reference, document_partial, named_topics, pending_choices, preference_codes, scoped_handoff_reply, scoped_named_topics
-from .answer_feedback import SCOPE_GUIDANCE, scope_guidance
+from .answer_feedback import LIMITS as FEEDBACK_LIMITS, SCOPE_GUIDANCE, scope_guidance
 from .context import (BRIEF_MESSAGE_PREFIX, CORRECTION_PREFIX, CURRENT_MESSAGE_ONLY, FIELD_REVISION,
-                      REVISION_QUALIFIER, _instruction_text, current_message_only, final_revision_field,
+                      REVISION_QUALIFIER, _has_scope_sentence, _instruction_text, current_message_only, final_revision_field,
                       is_explicit_correction, is_followup)
 from .document_ranges import MAX_RANGES, STATUS_TEXT, range_status_text
 
@@ -17,6 +17,19 @@ DATA_LABEL = '以下 JSON 是使用者資料與當前問題：\n'
 DATA_BOUNDARY = '\n\n' + DATA_LABEL
 BRIEF_MESSAGE_GUIDANCE = '僅依本則簡答，預設繁中。'
 FRESH_MESSAGE_GUIDANCE = '預設繁中。按要求，勿編造事實或操作。'
+JSON_REVISION_GUIDANCE = ('預設繁中。依本輪要求，用前文的使用者原話核對資料。'
+                          '照本輪更正更新指定項。舊答只供格式與上下文參考，提案不算定案。')
+_JSON_LINE = re.compile(r'一行\s*JSON', re.I)
+_JSON_REVISION = re.compile(r'更正|撤回')
+_JSON_REUSE = re.compile(r'(?:沿用|照)[^，。；\r\n]{0,14}(?:上一[題輪則]|前一[題輪則])')
+_PREVIOUS_TURN_ONLY = re.compile(
+    r'(?:^|(?<=[。.!！?\n]))[ \t]*(?P<clause>(?:本輪[ \t]*)?(?:請[ \t]*)?'
+    r'只(?:根據|依據|用)[ \t]*上一輪的(?:問題和回答|問答)[ \t]*(?:回答|作答))[ \t]*(?=$|[。.!！\r\n])'
+)
+_OLDER_TURN_REFERENCE = re.compile(
+    r'前(?:兩|二|三|數|幾)[輪次題]|上上[輪次題]|更早|最早|較早|第一輪|除了上一輪|先前|之前|前面|過往|歷史|整段對話'
+)
+_ATTEMPT_REFERENCE = re.compile(r'耗時|花多久|時間戳|執行紀錄|工作編號|失敗原因|重試|哪個版本|開始時間|完成時間')
 _ADVICE_REQUEST = re.compile(
     r'(?:吃什麼|怎[麼樣](?:先|開始|利用|做|處理|安排|準備|規劃|選|決定)|'
     r'(?:你|我)會(?:先)?(?:做|安排|選|準備)什麼|我(?:應)?該|'
@@ -113,8 +126,12 @@ DOCUMENT_DIGEST_GUIDANCE = ('\nexcerpts 缺少 sha256 時，沿用 catalog 中�
                             '同名文件各用自己的編號。')
 EXCERPT_OVERLAP_GUIDANCE = ('\nexcerpts 的 text_prefix=[來源列序,結束行] 時，先從該列取本列 start_line '
                            '到該結束行的原文，再接本列 text 剩餘行。列序從 1 起算，保持原引用範圍。')
+EXCERPT_TEXT_REFERENCE_GUIDANCE = ('\nexcerpts 的 text_ref 是前列序（從 1 起算），只沿用該列 text。'
+                                   '文件編號、版本、行號和狀態依本列，引用也用本列編號。')
 REPEATED_ANSWER_GUIDANCE = ('\nanswer_excerpt 為 null 時，依 answer_message_id 到 recent_conversation '
                             '取同一 message_id 的 content，仍是被指正的舊答。')
+REPEATED_ANSWER_PREFIX_GUIDANCE = ('\n若 content 分為 prefix 和 rest，完整對話文字依序接合這兩段。'
+                                   'answer_excerpt 為 null 時只取 prefix，原截短狀態不變。')
 REPEATED_CORRECTION_GUIDANCE = ('\n較早更正的 content 為 null 時，從 earlier_user_excerpts 取同一 message_id 的 '
                                 'content，仍是較早使用者更正，原有 truncated 狀態不變。')
 HISTORY_COLUMNS = ('message_id', 'role', 'content', 'truncated')
@@ -634,6 +651,62 @@ def fresh_message_layout(context):
     return [{'role': 'system', 'content': guide}, {'role': 'user', 'content': question}]
 
 
+def json_revision_layout(context):
+    """Keep the literal last-turn sources for a single-line JSON correction."""
+    from .companion_profile import DEFAULTS
+
+    selection = context.get('engine_selection', {})
+    history = context.get('recent_conversation', [])
+    attempts = context.get('answer_attempts', [])
+    question = context.get('current_request')
+    previous_only = isinstance(question, str) and _has_scope_sentence(question, _PREVIOUS_TURN_ONLY)
+    if (set(context) - _FRESH_CHAT_FIELDS
+            or not isinstance(selection, dict) or selection.get('model') != 'Qwen3.8-27B'
+            or selection.get('precision') not in ('BF16', 'Q8_0')
+            or selection.get('confirmed_batch') is not False or selection.get('runs_on_this_computer') is not True
+            or any(context.get(key) for key in _FRESH_EMPTY_FIELDS - {'recent_conversation', 'answer_attempts', 'conversation_tail'})
+            or any(not isinstance(value, dict) or any(value.values())
+                   for key in _FRESH_COLLECTION_FIELDS if (value := context.get(key)))
+            or context.get('companion_profile') != {'source': 'default', 'revision': 0, 'updated_at': None, 'settings': DEFAULTS}
+            or not isinstance(history, list) or len(history) < 2 or not all(isinstance(row, dict) for row in history[-2:])
+            or not isinstance(attempts, list) or not all(isinstance(row, dict) for row in attempts)
+            or (not previous_only and (len(history) != 2 or len(attempts) != 1))):
+        return None
+
+    previous, reply = history[-2:]
+    if (previous.get('role') != 'user' or reply.get('role') != 'assistant'
+            or any(row.get('truncated') is not False or type(row.get('message_id')) is not int for row in (previous, reply))
+            or context.get('conversation_tail') != {'message_id': reply['message_id'], 'role': 'assistant', 'local_memory': False}):
+        return None
+    matched = [row for row in attempts if row.get('user_message_id') == previous['message_id']]
+    if (len(matched) != 1 or matched[0].get('answer_message_id') != reply['message_id']
+            or matched[0].get('status') != 'succeeded' or matched[0].get('error_code') != ''):
+        return None
+
+    original, earlier_answer = previous.get('content'), reply.get('content')
+    if not all(isinstance(text, str) and text.strip() and '<tool_response>' not in text.casefold()
+               for text in (original, earlier_answer, question)) or len(earlier_answer.splitlines()) != 1:
+        return None
+    plain = _instruction_text(question, mask_unclosed=True)
+    if (not _JSON_LINE.search(_instruction_text(original, mask_unclosed=True)) or not _JSON_LINE.search(plain)
+            or not _JSON_REVISION.search(plain) or not _JSON_REUSE.search(plain)
+            or (previous_only and (_OLDER_TURN_REFERENCE.search(plain) or _HISTORY_REFERENCE.search(original)))
+            or any(pattern.search(text) for text in (original, question) for pattern in (
+                ISOLATED_SPECIAL_TOPIC, _PRODUCT, _PROFILE_REFERENCE, _DOCUMENT_ACTION, _LIVE_LOOKUP, _ATTEMPT_REFERENCE))):
+        return None
+    try:
+        prior_values = strict_json(earlier_answer)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(prior_values, dict) or not prior_values or any(
+        value is not None and not isinstance(value, str) for value in prior_values.values()
+    ):
+        return None
+    content = json.dumps({'先前使用者': original, '先前助理': earlier_answer, '本輪使用者': question},
+                         ensure_ascii=False, separators=(',', ':'))
+    return [{'role': 'system', 'content': JSON_REVISION_GUIDANCE}, {'role': 'user', 'content': content}]
+
+
 def resource_access_layout(context):
     """Keep literal dialogue and its roles when comparing pending permissions."""
     from .companion_profile import DEFAULTS, OPTIONS
@@ -930,9 +1003,8 @@ def final_handoff_layout(context):
     return _compact_handoff_layout(context, field, snapshot['scope'], snapshot['opening']['request'], continuation=snapshot)
 
 
-def _referenced_document_digests(documents):
-    catalog, excerpts = documents.get('catalog'), documents.get('excerpts')
-    if not isinstance(catalog, list) or not isinstance(excerpts, list):
+def _document_catalog_by_id(catalog):
+    if not isinstance(catalog, list):
         return None
     sources = {}
     for row in catalog:
@@ -940,7 +1012,14 @@ def _referenced_document_digests(documents):
         if type(ident) is not int or ident in sources:
             return None
         sources[ident] = row
+    return sources
 
+
+def _referenced_document_digests(documents):
+    sources = _document_catalog_by_id(documents.get('catalog'))
+    excerpts = documents.get('excerpts')
+    if sources is None or not isinstance(excerpts, list):
+        return None
     condensed = []
     for row in excerpts:
         if not isinstance(row, dict) or 'sha256' not in row:
@@ -959,6 +1038,18 @@ def _pack_document_rows(documents):
                            if (table := table_rows(documents.get(name)))}}
 
 
+def _numbered_full_lines(row):
+    start, end, text = (row.get(key) for key in ('start_line', 'end_line', 'text'))
+    if (row.get('partial_line') is not False or type(start) is not int or type(end) is not int
+            or not 1 <= start <= end or not isinstance(text, str)):
+        return None
+    lines = text.split('\n')
+    if len(lines) == end - start + 1 and all(line.startswith(f'L{number}: ')
+                                             for number, line in enumerate(lines, start)):
+        return lines
+    return None
+
+
 def _share_excerpt_prefixes(documents, target):
     excerpts = documents.get('excerpts')
     if not isinstance(excerpts, list) or not all(isinstance(row, dict) and 'text_prefix' not in row for row in excerpts):
@@ -967,18 +1058,12 @@ def _share_excerpt_prefixes(documents, target):
     condensed = []
     for index, (source, row) in enumerate(zip(excerpts, target['excerpts'], strict=True), 1):
         ident, digest = source.get('document_id'), source.get('sha256')
-        start, end, text = (source.get(key) for key in ('start_line', 'end_line', 'text'))
-        if (source.get('partial_line') is not False or type(ident) is not int or not isinstance(digest, str)
-                or not digest or type(start) is not int or type(end) is not int or not 1 <= start <= end
-                or not isinstance(text, str)):
-            condensed.append(row)
-            continue
-        lines = text.split('\n')
-        if len(lines) != end - start + 1 or any(not line.startswith(f'L{number}: ')
-                                                  for number, line in enumerate(lines, start)):
+        lines = _numbered_full_lines(source)
+        if type(ident) is not int or not isinstance(digest, str) or not digest or lines is None:
             condensed.append(row)
             continue
 
+        start, end = source['start_line'], source['end_line']
         prior = full_rows.setdefault((ident, digest), [])
         anchor, length = None, 0
         for number, first, last, previous in prior:
@@ -990,6 +1075,29 @@ def _share_excerpt_prefixes(documents, target):
             prior.append((index, start, end, lines))
         else:
             row = {**row, 'text_prefix': [anchor, start + length - 1], 'text': '\n'.join(lines[length:])}
+        condensed.append(row)
+    return {**target, 'excerpts': condensed} if condensed != target['excerpts'] else None
+
+
+def _reference_identical_excerpt_text(documents, target):
+    sources = _document_catalog_by_id(documents.get('catalog'))
+    excerpts = documents.get('excerpts')
+    if sources is None or not isinstance(excerpts, list):
+        return None
+    written, condensed = {}, []
+    for index, (source, row) in enumerate(zip(excerpts, target['excerpts'], strict=True), 1):
+        if not isinstance(source, dict) or 'text_ref' in source or 'text_prefix' in source:
+            return None
+        ident, name, digest = (source.get(key) for key in ('document_id', 'name', 'sha256'))
+        catalog = sources.get(ident) if type(ident) is int else None
+        if (catalog is not None and isinstance(name, str) and name and catalog.get('name') == name
+                and isinstance(digest, str) and digest and catalog.get('sha256') == digest
+                and _numbered_full_lines(source) is not None):
+            key = (name, source['start_line'], source['end_line'], source['text'])
+            first, original_id = written.setdefault(key, (index, ident))
+            if original_id != ident:
+                row = {field: value for field, value in row.items() if field != 'text'}
+                row['text_ref'] = first
         condensed.append(row)
     return {**target, 'excerpts': condensed} if condensed != target['excerpts'] else None
 
@@ -1008,7 +1116,9 @@ def correction_references(wire, context):
         if not isinstance(evidence, dict) or evidence != context.get(section) or not isinstance(history, list):
             continue
         table = table_rows(history, columns=HISTORY_COLUMNS, minimum=1)
-        if wire.get(source) != history and (table is None or wire.get(source) != table):
+        wire_history = wire.get(source)
+        table_with_list_columns = {**table, 'columns': list(HISTORY_COLUMNS)} if table else None
+        if wire_history != history and (table is None or wire_history not in (table, table_with_list_columns)):
             continue
         rows = evidence.get(key)
         if (not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get(content), str)
@@ -1017,16 +1127,35 @@ def correction_references(wire, context):
         by_id = {row['message_id']: row for row in history if isinstance(row, dict) and row.get('role') == role
                  and type(row.get('message_id')) is int}
         compact, saved = [], 0
+        split_answers = {}
         for row in rows:
             match = by_id.get(row[ident]) if type(row.get(ident)) is int else None
-            if match is not None and (row == match or (
+            excerpt = row[content]
+            share = match is not None and (row == match or (
                     role == 'assistant' and row.get('answer_truncated') is False and match.get('truncated') is False
-                    and row[content] == match.get('content'))):
-                saved += len(json.dumps(row[content], ensure_ascii=False).encode('utf-8')) - len('null')
+                    and excerpt == match.get('content')))
+            if (not share and role == 'assistant' and match is not None and row.get('answer_truncated') is True
+                    and len(excerpt) == FEEDBACK_LIMITS['answer_excerpt']
+                    and isinstance(original := match.get('content'), str) and len(original) > len(excerpt)
+                    and original.startswith(excerpt)):
+                split_answers[row[ident]] = {'prefix': excerpt, 'rest': original[len(excerpt):]}
+                share = True
+            if share:
+                saved += len(json.dumps(excerpt, ensure_ascii=False).encode('utf-8')) - len('null')
                 row = {**row, content: None}
             compact.append(row)
+        if split_answers:
+            updated_history = [{**row, 'content': split_answers[row['message_id']]}
+                               if isinstance(row, dict) and row.get('message_id') in split_answers else row for row in history]
+            if wire_history != history:
+                updated_history = table_rows(updated_history, columns=wire_history['columns'], minimum=1)
+            saved += (len(json.dumps(wire_history, ensure_ascii=False).encode('utf-8'))
+                      - len(json.dumps(updated_history, ensure_ascii=False).encode('utf-8')))
+            note += REPEATED_ANSWER_PREFIX_GUIDANCE
         if saved > len(note.encode('utf-8')):
             updates[section] = {**evidence, key: compact}
+            if split_answers:
+                updates[source] = updated_history
             guidance += note
     return updates, guidance
 
@@ -1050,6 +1179,11 @@ def compact_prompt_layouts(messages, host_prompt, *, include_history=True):
     if not isinstance(wire, dict) or wire.get('current_request') != context.get('current_request'):
         return ()
     if not marker and any(key not in context or context[key] != value for key, value in wire.items()):
+        if short and (revision := json_revision_layout(context)):
+            recent = table_rows(context.get('recent_conversation'), columns=list(HISTORY_COLUMNS))
+            packed = {**context, 'recent_conversation': recent}
+            if recent and all(key in packed and packed[key] == value for key, value in wire.items()):
+                return (revision,)
         return ()
 
     compact = json.dumps(wire, ensure_ascii=False, separators=(',', ':'))
@@ -1061,6 +1195,8 @@ def compact_prompt_layouts(messages, host_prompt, *, include_history=True):
         candidates.append(access)
     elif fresh := fresh_message_layout(context):
         candidates.append(fresh)
+    elif (wire == context or short) and (revision := json_revision_layout(context)):
+        candidates.append(revision)
     if short:
         # The ordinary formatter already creates compact JSON for this layout.
         return tuple(candidates)
@@ -1096,7 +1232,9 @@ def compact_prompt_layouts(messages, host_prompt, *, include_history=True):
             add_document_variant(referenced, digest_note)
         if shared := _share_excerpt_prefixes(documents, referenced or documents):
             add_document_variant(shared, digest_note + EXCERPT_OVERLAP_GUIDANCE)
-    references, note = correction_references(wire, context)
+        if identical := _reference_identical_excerpt_text(documents, referenced or documents):
+            add_document_variant(identical, digest_note + EXCERPT_TEXT_REFERENCE_GUIDANCE)
+    references, note = correction_references(packed, context)
     if references:
         add_packed({**packed, **references}, (TABLE_GUIDANCE if packed != wire else '') + note)
     return tuple(candidates)

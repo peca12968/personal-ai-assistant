@@ -13,9 +13,17 @@ PLAN = 'document_calculation_mixed_trial_plan_v1'
 RECEIPT = 'document_calculation_mixed_trial_receipt_v1'
 FOLLOWUP_PLAN = 'document_calculation_formal_followup_plan_v1'
 FOLLOWUP_RECEIPT = 'document_calculation_formal_followup_receipt_v1'
+NAMED_FOLLOWUP_PLAN = 'document_calculation_formal_named_followup_plan_v1'
+NAMED_FOLLOWUP_RECEIPT = 'document_calculation_formal_named_followup_receipt_v1'
+FOLLOWUP_RECEIPTS = (FOLLOWUP_RECEIPT, NAMED_FOLLOWUP_RECEIPT)
+TRIAL_READ_PLAN = 'document_calculation_formal_trial_read_plan_v1'
+TRIAL_READ_RECEIPT = 'document_calculation_formal_trial_read_receipt_v1'
+FORMAL_PLANS = (PLAN, FOLLOWUP_PLAN, NAMED_FOLLOWUP_PLAN, TRIAL_READ_PLAN)
 PENDING_CHANGED = '待補的正式結果已變更。請重新載入對話，或指出要接續的正式結果 #編號。'
 _REQUEST = re.compile(r'(?:請)?沿用文件試算[ \t]*#([1-9][0-9]{0,18})[，,][ \t]*核對正式更正與一次試算。\s+([\s\S]+)')
 _FOLLOWUP = re.compile(r'(?:請)?(?:沿用正式結果[ \t]*#([1-9][0-9]{0,18})|以正式結果[ \t]*#([1-9][0-9]{0,18})[ \t]*為準)[，,][ \t]*([^\r\n]+)')
+_NAMED_FOLLOWUP = re.compile(r'(?:請)?沿用「([^「」\x00-\x1f]{1,100})」的工作[，,][ \t]*([^\r\n]+)')
+_TRIAL_READ = re.compile(r'(?:請)?只查正式結果[ \t]*#([1-9][0-9]{0,18})[ \t]*當時的一次試算。?')
 _FIELD = r'(?:(\[D[1-9][0-9]{0,11}:L[1-9][0-9]{0,11}\])\s*的\s*)?「([\u3400-\u9fffA-Za-z0-9_]{1,24})」'
 _NUMBER = r'(-?[0-9]{1,18}(?:\.[0-9]{1,8})?)'
 _UNIT = r'([\u4e00-\u9fff]{1,8}|[A-Za-z]{1,8})'
@@ -41,6 +49,16 @@ def followup(question):
     if match:
         return int(match[1] or match[2]), match[3]
     return None
+
+
+def named_followup(question):
+    match = _NAMED_FOLLOWUP.fullmatch(question) if isinstance(question, str) and len(question) <= 360 else None
+    return match.groups() if match else None
+
+
+def trial_read(question):
+    match = _TRIAL_READ.fullmatch(question) if isinstance(question, str) and len(question) <= 64 else None
+    return int(match[1]) if match else None
 
 
 def operand_name(base, index):
@@ -153,16 +171,27 @@ def formal_values(plan):
 
 
 def evaluate_followup(plan, cancel):
-    from . import document_calculation
-
-    directive = followup(plan['request'])
-    if directive is None and pending_quantity(plan['request']):
-        directive = plan['formal_source']['answer_id'], plan['request']
+    named = plan['schema'] == NAMED_FOLLOWUP_PLAN
+    if named:
+        parsed = named_followup(plan['request'])
+        directive = (plan['formal_source']['answer_id'], parsed[1]) if parsed else None
+    else:
+        directive = followup(plan['request'])
+        if directive is None and pending_quantity(plan['request']):
+            directive = plan['formal_source']['answer_id'], plan['request']
     base, action = plan['base'], plan['action']
     if (set(plan) != {'schema', 'request', 'base', 'documents', 'formal_source', 'root_answer_id', 'values', 'action'}
             or directive is None or directive[0] != plan['formal_source']['answer_id']
             or action != followup_action(directive[1], base, plan['values'])):
         raise ValueError('正式結果的接續原句與保存來源不符。')
+    schema = NAMED_FOLLOWUP_RECEIPT if named else FOLLOWUP_RECEIPT
+    return apply_followup(plan, cancel, schema)
+
+
+def apply_followup(plan, cancel, schema):
+    from . import document_calculation
+
+    base, action = plan['base'], plan['action']
     values = plan['values'].copy()
     fields = [operand_name(base, index) for index in range(len(base['operands']))]
     if len(values) != len(fields) or len(fields) != 2:
@@ -208,8 +237,22 @@ def evaluate_followup(plan, cancel):
             lines.append(f'本次試算為 {document_calculation._display_exact(trial_result)} {unit}。')
     check_cancel(cancel)
     answer = '\n'.join(lines)
-    return answer, dict(schema=FOLLOWUP_RECEIPT, plan=plan, model_called=False, formal_values=values,
+    return answer, dict(schema=schema, plan=plan, model_called=False, formal_values=values,
                         formal_result=result, trial_result=trial_result, output=answer, output_sha256=digest(answer))
+
+
+def evaluate_trial_read(plan, cancel):
+    from . import document_calculation
+
+    selected = trial_read(plan['request'])
+    if (set(plan) != {'schema', 'request', 'base', 'documents', 'formal_source', 'root_answer_id', 'values', 'saved_trial'}
+            or selected is None or plan['formal_source']['answer_id'] != selected or not plan['saved_trial']):
+        raise ValueError('一次試算查閱與保存來源不符。')
+    amount = document_calculation._display_exact(plan['saved_trial'])
+    answer = f'正式結果 #{selected} 當時的一次試算為 {amount} {plan["base"]["unit"]}。'
+    check_cancel(cancel)
+    return answer, dict(schema=TRIAL_READ_RECEIPT, plan=plan, model_called=False, output=answer,
+                        output_sha256=digest(answer))
 
 
 def evaluate(plan, cancel):

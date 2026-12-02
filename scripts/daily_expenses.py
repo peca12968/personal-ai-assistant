@@ -6,7 +6,7 @@ import uuid
 from decimal import Decimal
 
 from scripts import daily_conditions, daily_clearance, daily_container_id, daily_counts, daily_deadline, daily_dialogue, daily_criteria, daily_explicit_json, daily_identifiers, daily_meeting, daily_meeting_lookup, daily_necessary, daily_stock
-from assistant import answer_runs, approval_ledger, confirmed_answer_read, confirmed_source_chat, document_chat_compare, document_line_copy, expression_math, project_history, project_source, web_capabilities, web_exact_tools, web_game, web_learning_status
+from assistant import answer_runs, approval_ledger, confirmed_answer_read, confirmed_source_chat, document_chat_compare, document_line_copy, expression_math, project_history, project_source, web_ability_review, web_capabilities, web_exact_tools, web_game, web_learning_status
 from assistant import chat_message_compare, github_change, github_change_diff, github_followup, github_public, github_review, github_source, previous_reply, project_sync, web_game_revision, web_tool_continue
 from assistant import reference_lookup
 from assistant import confirmed_json_delivery, document_handoff, document_handoff_choice
@@ -15,7 +15,7 @@ from scripts import daily_repair
 from assistant.context import CURRENT_MESSAGE_ONLY, IMPORTED_DOCUMENTS_ONLY, current_message_only, imported_documents_only
 from assistant.documents import retrieve_documents
 from assistant.engine import IIS_CHAT_INTERFACE, Assistant, EngineError, make_context, render_prompt
-from scripts.learning.runtime import report_chat_stage, web_chat_routes_allowed, web_lookup_allowed
+from scripts.learning.runtime import chat_timing, chat_token_usage, report_chat_stage, web_chat_routes_allowed, web_lookup_allowed
 
 NAME = r'[\u4e00-\u9fff]{1,12}'
 AMOUNT = r'(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,2})?'
@@ -293,6 +293,48 @@ class DailyAssistant(Assistant):
 
         return self._run_recorded(sid, question, context, exact, cancel, retry, draft, field)
 
+    def read_answer_provenance(self, sid, question, plan, cancel=None, *, retry=None, draft=None):
+        from assistant import web_answer_read
+
+        if (not self.allow_local_evidence or getattr(self.engine, 'interface', None) != IIS_CHAT_INTERFACE
+                or not web_lookup_allowed(lookup_only=True) or not web_answer_read.pinned_request(question)):
+            raise ValueError('請從本機聊天查閱回答紀錄。')
+        field = web_answer_read.FIELD
+        context = make_context(question, [], [])
+        context.update(response_mode=web_answer_read.MODE, documents={'catalog': [], 'excerpts': []}, **{field: plan})
+
+        def read(_):
+            report_chat_stage('chat_finalizing')
+            return web_answer_read.evaluate(context[field])
+
+        return self._run_recorded(sid, question, context, read, cancel, retry, draft, field)
+
+    def read_web_capability(self, sid, question, plan, cancel=None, *, retry=None, draft=None):
+        if (not self.allow_local_evidence or getattr(self.engine, 'interface', None) != IIS_CHAT_INTERFACE
+                or not web_lookup_allowed()):
+            raise ValueError('請從本機聊天查閱功能說明。')
+        field = web_capabilities.FIELD
+        context = make_context(question, [], [])
+        context.update(response_mode=web_capabilities.MODE, documents={'catalog': [], 'excerpts': []}, **{field: plan})
+        report_chat_stage('chat_finalizing')
+        return self._run_recorded(sid, question, context, lambda uid: web_capabilities.evaluate(plan),
+                                  cancel, retry, draft, field)
+
+    def read_ability_review(self, sid, question, cancel=None, *, retry=None, draft=None):
+        if (not self.allow_local_evidence or getattr(self.engine, 'interface', None) != IIS_CHAT_INTERFACE
+                or not web_lookup_allowed(lookup_only=True)):
+            raise ValueError('請從本機聊天查閱評測。')
+        selected = web_ability_review.subject(self.engine.describe())
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            plan = web_ability_review.capture(db, sid, question, selected)
+        context = make_context(question, [], [])
+        field = web_ability_review.FIELD
+        context.update(response_mode=web_ability_review.MODE, documents={'catalog': [], 'excerpts': []}, **{field: plan})
+        report_chat_stage('chat_finalizing')
+        return self._run_recorded(sid, question, context, lambda _: web_ability_review.evaluate(plan),
+                                  cancel, retry, draft, field, origin='local_tool')
+
     def ask_confirmed_json(self, sid, question, parent, cancel=None, *, retry=None, draft=None):
         if (not self.allow_local_evidence or getattr(self.engine, 'interface', None) != IIS_CHAT_INTERFACE
                 or not web_lookup_allowed(lookup_only=True)):
@@ -422,7 +464,8 @@ class DailyAssistant(Assistant):
                                 expected_scenario_search=expected_scenario_search, confirmed_source_parent=confirmed_source_parent)
         if self.allow_local_evidence and not image_ids:
             if getattr(self.engine, 'interface', None) == IIS_CHAT_INTERFACE and web_lookup_allowed():
-                if previous_reply.numbered_copy_target(question) is not None:
+                if previous_reply.numbered_copy_matches(question, store=self.store, sid=sid,
+                                                       before=retry['user_message_id'] if retry else 2**63 - 1):
                     context = make_context(question, [], [])
                     context.update(response_mode=previous_reply.NUMBERED_COPY_MODE, documents={'catalog': [], 'excerpts': []})
 
@@ -433,7 +476,8 @@ class DailyAssistant(Assistant):
 
                     return self._run_recorded(sid, question, context, copy, cancel, retry, draft,
                                               previous_reply.NUMBERED_COPY_FIELD)
-                if chat_message_compare.matches(question):
+                if chat_message_compare.matches(question, store=self.store, sid=sid,
+                                                before=retry['user_message_id'] if retry else 2**63 - 1):
                     context = make_context(question, [], [])
                     context.update(response_mode=chat_message_compare.MODE, documents={'catalog': [], 'excerpts': []})
 
@@ -485,13 +529,16 @@ class DailyAssistant(Assistant):
                     return self._run_recorded(sid, question, context, revise, cancel, retry, draft, web_game_revision.FIELD)
                 if web_learning_status.matches(question):
                     report_chat_stage('chat_context')
-                    plan = web_learning_status.capture(self.store, question, self.engine.describe())
+                    before = retry['user_message_id'] if retry else 2**63 - 1
+                    plan = web_learning_status.capture(self.store, question, self.engine.describe(), sid=sid, before=before)
                     context = make_context(question, [], [])
                     context.update(response_mode=web_learning_status.MODE, documents={'catalog': [], 'excerpts': []},
                                    **{web_learning_status.FIELD: plan})
                     return self._run_recorded(sid, question, context, lambda uid: web_learning_status.evaluate(plan),
-                                              cancel, retry, draft, web_learning_status.FIELD)
-                for tool in (web_capabilities, web_exact_tools, web_game):
+                                              cancel, retry, draft, web_learning_status.FIELD, origin='local_tool')
+                if (capability := web_capabilities.plan(question)) is not None:
+                    return self.read_web_capability(sid, question, capability, cancel, retry=retry, draft=draft)
+                for tool in (web_exact_tools, web_game):
                     if (plan := tool.plan(question)) is not None:
                         context = make_context(question, [], [])
                         context.update(response_mode=tool.MODE, documents={'catalog': [], 'excerpts': []},
@@ -1097,11 +1144,13 @@ class DailyAssistant(Assistant):
                     raise EngineError('已停止本機計算。', 'cancelled')
                 completion = {'origin': origin} if origin else {}
                 if model:
-                    from scripts.learning.runtime import chat_timing, chat_token_usage
-                    completion = {'origin': 'model', 'usage': chat_token_usage(), 'timing': chat_timing()}
+                    completion = {'origin': 'model', 'usage': chat_token_usage(), 'timing': chat_timing(),
+                                  'model_source_check': getattr(self.engine, 'model_source_check', None)}
                 mid = answer_runs.finish(self.store, run_id, answer, context, [], **completion)
             except Exception as exc:
-                answer_runs.fail(self.store, run_id, getattr(exc, 'code', 'unexpected_error'))
+                answer_runs.fail(self.store, run_id, getattr(exc, 'code', 'unexpected_error'),
+                                 timing=chat_timing() if model else None,
+                                 process_diagnostic=getattr(exc, 'process_diagnostic', None))
                 raise
         return dict(id=mid, content=answer, memory_ids=[r['id'] for r in context['memories']],
                     excerpt_ids=[r['message_id'] for r in context['earlier_user_excerpts']],

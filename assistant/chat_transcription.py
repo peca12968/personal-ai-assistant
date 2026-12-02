@@ -1,7 +1,7 @@
 """Versioned, byte-preserving local transcription. No model or external I/O."""
 import json
 
-from . import literal_request_v1, literal_request_v2, literal_request_v3, local_answer_receipts
+from . import literal_request_v1, literal_request_v2, literal_request_v3, literal_request_v4, local_answer_receipts
 
 MODE = 'local_transcription'
 FIELD = 'transcription'
@@ -9,11 +9,13 @@ _VERSIONS = {
     'local_transcription_plan_v1': (literal_request_v1.parse, 'local_transcription_receipt_v1', 'host_literal_v1'),
     'local_transcription_plan_v2': (literal_request_v2.parse, 'local_transcription_receipt_v2', 'host_literal_v2'),
     'local_transcription_plan_v3': (literal_request_v3.parse, 'local_transcription_receipt_v3', 'host_literal_v3'),
+    'local_transcription_plan_v4': (literal_request_v4.parse, 'local_transcription_receipt_v4', 'host_literal_v4'),
 }
 
 
 def parse_request(question):
-    return literal_request_v1.parse(question) or literal_request_v2.parse(question) or literal_request_v3.parse(question)
+    return (literal_request_v1.parse(question) or literal_request_v2.parse(question) or literal_request_v3.parse(question)
+            or literal_request_v4.parse(question))
 
 
 def validated_plan(plan):

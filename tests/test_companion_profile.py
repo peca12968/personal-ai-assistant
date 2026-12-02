@@ -211,6 +211,62 @@ class CompanionProfileTests(unittest.TestCase):
         self.assertIn(p.TONE_SCOPE, app.prepare_context(self.sid, question))
         self.assertNotIn(p.TONE_SCOPE, raw.prepare_context(self.sid, question))
 
+    def test_offline_setting_reads_do_not_lose_the_single_reply_tone_boundary(self):
+        from assistant import learning_queue
+
+        class Web(ScriptedEngine):
+            interface = IIS_CHAT_INTERFACE
+
+            def describe(self):
+                return {'kind': 'local_qwen', 'interface': IIS_CHAT_INTERFACE, 'runs_on_this_computer': True}
+
+        self.save(tone='direct')
+        learning_queue.confirm(self.store, '你希望這位 AI 夥伴平常採用哪種說話風格？', '先列結論')
+        engine = Web('快來填登記表！', '登記已延到週三。')
+        app = Assistant(self.store, engine)
+        paired = '分別列出我和謝老師已確認的助理回覆語氣。只輸出 JSON，鍵名依序為 mine、peer，缺資料填 null。'
+        with web_model_task('chat'):
+            first = app.ask(self.sid, '這次用活潑語氣回答。請寫一句場地登記通知。')
+            lookup = app.ask(self.sid, paired)
+            self.assertEqual(lookup['content'], '{"mine":"先列結論","peer":null}')
+            named = app.ask(self.sid, '逐字查閱謝老師的助理回覆語氣。缺資料只回「未提供」。')
+            self.assertEqual(named['content'], '未提供')
+            followup = app.ask(self.sid, '照原本公告格式，請補上登記延期到週三。')
+        context = self.store.answer_context(followup['id'])
+        self.assertEqual(context[p.TONE_SCOPE], {
+            'kind': 'profile_after_one_turn_v3', 'tone': 'direct', 'revision': 1,
+            'expired_message_id': first['user_message_id'],
+            'lookup_message_ids': [lookup['user_message_id'], named['user_message_id']],
+        })
+        self.assertEqual(len(engine.prompts), 2)
+        self.assertIn('本輪語氣預設為「沉穩簡潔、偏重效率」', engine.prompts[-1])
+        self.assertIn('沿用仍適用的內容和格式', engine.prompts[-1])
+        for alias in (ALIAS, Q8_ALIAS):
+            model = object.__new__(Qwen27Engine)
+            model.alias = alias
+            messages = model.messages(engine.prompts[-1])
+            self.assertIn('本輪語氣預設為「沉穩簡潔、偏重效率」', messages[0]['content'])
+            self.assertIn('請補上登記延期到週三', messages[-1]['content'])
+        other = self.store.new_session()
+        control = Assistant(self.store, Web('留一份公告。', '登記照常。'))
+        raw = Assistant(self.store, Web('普通模型回答'), allow_local_evidence=False)
+        with web_model_task('chat'):
+            control.ask(other, '這次用活潑語氣回答。請寫一句場地登記通知。')
+            self.assertEqual(raw.ask(other, paired)['content'], '普通模型回答')
+            no_lookup = control.ask(other, '請寫另一句通知。')
+        self.assertNotIn(p.TONE_SCOPE, self.store.answer_context(no_lookup['id']))
+        destination = self.root / 'tone-through-lookups'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(followup['id'])[p.TONE_SCOPE], context[p.TONE_SCOPE])
+        with restored.connect() as db:
+            db.execute('''UPDATE answer_runs SET context_json=json_remove(context_json,'$.response_mode')
+                          WHERE user_message_id=?''', (lookup['user_message_id'],))
+            with self.assertRaisesRegex(ValueError, '成功完成的設定查閱'):
+                p.validate_tone_source(db, self.sid, followup['user_message_id'], context)
+        with self.assertRaises(ValueError):
+            validate_database(restored.path)
+
     def test_message_bound_tone_expires_but_restores_saved_preferences_and_replays(self):
         saved = self.save(tone='direct', support='action_first', assistant_name='青禾')
         engine = ScriptedEngine('可以延後登記。', '器材請在週四歸還。')

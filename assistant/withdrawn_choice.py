@@ -11,6 +11,8 @@ _EXISTING = re.compile(rf'{_FIELD}(?:原本已確認為|原定為|正式登錄�
 _WITHDRAWAL = re.compile(rf'(?:我)?(?:先|已)?(?:撤回|撤銷){_FIELD}[。.]')
 _PROPOSAL = re.compile(rf'有人(?:建議|提議){_FIELD}(?:改成|改為){_VALUE}[，,]'
                        r'(?:這案)?(?:尚未|還沒)核准[。.]?')
+_CONDITIONAL_CHANGE = re.compile(rf'(?:如果|若)(?:主管|負責人)?(?:正式)?核准[，,][ \t]*'
+                                 rf'(?:就)?(?:把|將){_FIELD}(?:改成|改為){_VALUE}[。.]?')
 
 _UNDECIDED = re.compile(rf'(?:我)?(?:這次|本次)(?:尚未|還沒)(?:決定|確認){_FIELD}[。.]?')
 

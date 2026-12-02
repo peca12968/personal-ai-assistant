@@ -1,4 +1,5 @@
 """Build the pinned 27B training sequence without loading any weights."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from assistant.local_worker import SYSTEM_GUIDANCE
+from scripts.learning.protocol import digest
 
 
 MAX_SEQUENCE = 384
@@ -60,9 +62,19 @@ class TrainingTokenizer:
         return prefix + target, target
 
 
+def training_input_evidence(sequence, target):
+    if not 0 < len(target) < len(sequence) or sequence[-len(target):] != target:
+        raise ValueError('訓練答案與實際序列的尾段不符。')
+    return {'sequence_tokens': len(sequence), 'target_tokens': len(target),
+            'sequence_sha256': digest(sequence), 'target_sha256': digest(target)}
+
+
 if __name__ == '__main__':
     from assistant.qwen27_engine import ASSETS
 
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--evidence', action='store_true', help='show counts and hashes of the input and supervised target')
+    options = parser.parse_args()
     rows = json.loads(sys.stdin.buffer.read(256 * 1024 + 1))
     if not isinstance(rows, list) or not 1 <= len(rows) <= 8 or any(
         not isinstance(row, dict) or set(row) != {'prompt', 'answer'} or any(
@@ -73,8 +85,8 @@ if __name__ == '__main__':
     results = []
     for row in rows:
         try:
-            sequence, _ = tokenizer.example(row)
-            results.append(len(sequence))
+            sequence, target = tokenizer.example(row)
+            results.append(training_input_evidence(sequence, target) if options.evidence else len(sequence))
         except TrainingInputError as error:
             results.append(error.code)
     sys.stdout.write(json.dumps(results))

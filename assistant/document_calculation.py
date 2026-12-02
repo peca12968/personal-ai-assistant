@@ -6,10 +6,12 @@ from decimal import Decimal
 from fractions import Fraction
 from itertools import groupby
 from operator import eq, ge, gt, le, lt, ne
+from pathlib import PurePath
 
 from scripts.daily_dialogue import ordinal_pattern, ordinal_position
 
-from . import document_boolean, document_dates, document_table, document_units, exact_math, local_answer_receipts, mixed_trial
+from . import document_boolean, document_dates, document_table, document_units, exact_math, formal_reference
+from . import local_answer_receipts, mixed_trial
 from .document_ranges import STATUS_TEXT, requested_ranges, select_ranges
 from .expression_math import check_cancel
 from .response_delivery import digest
@@ -38,7 +40,9 @@ SCENARIO_SEARCH_SCAN = 100
 SCENARIO_SEARCH_RESULTS = 10
 ORIGINAL_RECEIPTS = {ORIGINAL_PLAN: ORIGINAL_RECEIPT, EXPLICIT_ORIGINAL_PLAN: EXPLICIT_ORIGINAL_RECEIPT,
                      REMAPPED_ORIGINAL_PLAN: REMAPPED_ORIGINAL_RECEIPT}
-PINNED_PLANS = (*SCENARIO_PLANS, mixed_trial.PLAN, mixed_trial.FOLLOWUP_PLAN, COMPARISON_PLAN,
+FORMAL_PLANS = (*mixed_trial.FORMAL_PLANS, formal_reference.PLAN)
+FORMAL_FOLLOWUP_RECEIPTS = (*mixed_trial.FOLLOWUP_RECEIPTS, formal_reference.RECEIPT)
+PINNED_PLANS = (*SCENARIO_PLANS, *FORMAL_PLANS, COMPARISON_PLAN,
                 SCENARIO_SEARCH_PLAN, SCENARIO_SELECTION_PLAN,
                 *ORIGINAL_RECEIPTS)
 VERSION_LOCKED_PLANS = (*PINNED_PLANS, document_table.PROJECTION_PLAN)
@@ -164,7 +168,9 @@ def parse_live_request(question):
 def matches_offline_request(question):
     if (matches_original_followup(question) or matches_scenario_comparison(question)
             or matches_scenario_search(question) or matches_scenario_revision(question)
-            or mixed_trial.request(question) or mixed_trial.followup(question)):
+            or mixed_trial.request(question) or mixed_trial.followup(question)
+            or mixed_trial.named_followup(question) or mixed_trial.trial_read(question)
+            or formal_reference.request(question)):
         return True
     try:
         return parse_live_request(question) is not None
@@ -305,7 +311,11 @@ def _mixed_trial_plan(db, sid, question, before):
 def capture_mixed_trial(store, sid, question, before=None, *, expected_pending=None):
     with store.connect() as db:
         db.execute('BEGIN')
-        if mixed_trial.followup(question) or mixed_trial.pending_quantity(question):
+        if directive := formal_reference.request(question):
+            return _formal_reference_plan(db, sid, question, before, directive)
+        if mixed_trial.trial_read(question):
+            return _formal_trial_read_plan(db, sid, question, before)
+        if mixed_trial.followup(question) or mixed_trial.named_followup(question) or mixed_trial.pending_quantity(question):
             return _formal_followup_plan(db, sid, question, before, expected_pending=expected_pending)
         return _mixed_trial_plan(db, sid, question, before)
 
@@ -317,11 +327,11 @@ def formal_pending_state(db, sid, before=None):
         FROM messages m JOIN answer_contexts c ON c.message_id=m.id
         WHERE m.session_id=? AND m.role='assistant' AND (? IS NULL OR m.id<?)
           AND CASE WHEN length(CAST(c.payload AS BLOB))<=? AND json_valid(c.payload) THEN
-            json_extract(c.payload, '$.response_mode')=? AND json_extract(c.payload, '$.document_calculation.schema')=?
+            json_extract(c.payload, '$.response_mode')=? AND json_extract(c.payload, '$.document_calculation.schema') IN (?,?,?)
             AND (json_type(c.payload, '$.document_calculation.formal_values[0]')='null'
                  OR json_type(c.payload, '$.document_calculation.formal_values[1]')='null') END
         ORDER BY m.id DESC LIMIT 1''', (sid, before, before, sid, before, before,
-                                      local_answer_receipts.MAX_JSON_BYTES, MODE, mixed_trial.FOLLOWUP_RECEIPT)).fetchone()
+                                      local_answer_receipts.MAX_JSON_BYTES, MODE, *FORMAL_FOLLOWUP_RECEIPTS)).fetchone()
     return {'id': row[0] if row[1] else None} if row else None
 
 
@@ -332,17 +342,22 @@ def accepts_pending_quantity(store, sid, question, before=None):
         return formal_pending_state(db, sid, before) is not None
 
 
-def _formal_current(db, sid, before, selected, source):
-    row = db.execute('''SELECT m.id, json_extract(c.payload, '$.document_calculation.plan.action.operand_index')
+def _latest_formal_change(db, sid, before, selected, root, *, operand_index=None):
+    return db.execute('''SELECT m.id, json_extract(c.payload, '$.document_calculation.plan.action.operand_index')
         FROM messages m JOIN answer_contexts c ON c.message_id=m.id
         WHERE m.session_id=? AND m.role='assistant' AND m.id>?
           AND (? IS NULL OR m.id<?)
           AND CASE WHEN json_valid(c.payload) THEN
-            json_extract(c.payload, '$.document_calculation.schema')=?
+            json_extract(c.payload, '$.document_calculation.schema') IN (?,?,?)
             AND json_extract(c.payload, '$.document_calculation.plan.root_answer_id')=?
+            AND (? IS NULL OR json_extract(c.payload, '$.document_calculation.plan.action.operand_index')=?)
             AND json_extract(c.payload, '$.document_calculation.plan.action.kind') IN ('withdraw','confirm') END
-        ORDER BY m.id DESC LIMIT 1''', (sid, selected, before, before, mixed_trial.FOLLOWUP_RECEIPT,
-                                      source['root_answer_id'])).fetchone()
+        ORDER BY m.id DESC LIMIT 1''', (sid, selected, before, before, *FORMAL_FOLLOWUP_RECEIPTS,
+                                      root, operand_index, operand_index)).fetchone()
+
+
+def _formal_current(db, sid, before, selected, source):
+    row = _latest_formal_change(db, sid, before, selected, source['root_answer_id'])
     if row:
         if type(row[1]) is not int or not 0 <= row[1] < len(source['base']['operands']):
             raise ValueError('後續正式結果的保存欄位無法核對。')
@@ -350,7 +365,7 @@ def _formal_current(db, sid, before, selected, source):
         raise ValueError(f'{field}的正式值已有後續紀錄。請沿用正式結果 #{row[0]}。')
 
 
-def _formal_source(db, sid, before, selected):
+def _formal_source(db, sid, before, selected, *, trial_history=False):
     # Validate ancestry without nesting one Python call frame per saved follow-up.
     requested = child = None
     while True:
@@ -360,7 +375,8 @@ def _formal_source(db, sid, before, selected):
         mid, raw = row
         context = local_answer_receipts.load_context(raw)
         stored = context.get(FIELD) if isinstance(context, dict) and context.get('response_mode') == MODE else None
-        if not isinstance(stored, dict) or stored.get('schema') not in (mixed_trial.RECEIPT, mixed_trial.FOLLOWUP_RECEIPT):
+        if (not isinstance(stored, dict) or stored.get('schema') not in (mixed_trial.RECEIPT, *FORMAL_FOLLOWUP_RECEIPTS)
+                or (stored['schema'] == formal_reference.RECEIPT and 'formal_values' not in stored)):
             raise ValueError(f'回答 #{mid} 沒有可接續的正式結果。請確認回答編號。')
         initial = stored['schema'] == mixed_trial.RECEIPT
         receipt = local_answer_receipts.checked_row(db, mid, context, MODE, FIELD, validate, True,
@@ -377,7 +393,10 @@ def _formal_source(db, sid, before, selected):
                 raise ValueError(mixed_trial.PENDING_CHANGED)
         if requested is None:
             requested = source
-        _formal_current(db, sid, before, mid, source)
+            if trial_history:
+                requested = {**source, 'saved_trial': receipt['trial_result']}
+        if not trial_history or child is not None:
+            _formal_current(db, sid, before, mid, source)
         if initial:
             return requested
         child = plan
@@ -385,12 +404,148 @@ def _formal_source(db, sid, before, selected):
         if not 0 < before < mid:
             raise ValueError('接續紀錄的提問順序與保存來源不符。')
         selected = plan['formal_source']['answer_id']
+        if plan['schema'] == mixed_trial.NAMED_FOLLOWUP_PLAN:
+            name, _ = mixed_trial.named_followup(plan['request'])
+            if selected != _formal_named_source(db, sid, before, name):
+                raise ValueError('保存的工作名稱與當時的正式結果不符。')
+        if plan['schema'] == formal_reference.PLAN:
+            earlier, binding = _formal_alias_source(db, sid, before, plan['root_answer_id'])
+            if (binding != plan['alias_source'] or not earlier or earlier['kind'] != 'bind_formal'
+                    or earlier['operand_index'] != plan['action']['operand_index']):
+                raise ValueError('保存的撤回與原先確認的指代不符。')
+
+
+def _formal_named_source(db, sid, before, name):
+    requested = unicodedata.normalize('NFKC', name).strip()
+    rows = db.execute('''SELECT m.id, c.payload
+        FROM messages m JOIN answer_contexts c ON c.message_id=m.id
+        WHERE m.session_id=? AND m.role='assistant' AND (? IS NULL OR m.id<?)
+          AND CASE WHEN length(CAST(c.payload AS BLOB))<=? AND json_valid(c.payload) THEN
+            json_extract(c.payload, '$.response_mode')=? AND json_extract(c.payload, '$.document_calculation.schema')=? END
+        ORDER BY m.id DESC LIMIT ?''', (sid, before, before, local_answer_receipts.MAX_JSON_BYTES,
+                                        MODE, mixed_trial.RECEIPT, SCENARIO_SEARCH_SCAN + 1)).fetchall()
+    if len(rows) > SCENARIO_SEARCH_SCAN:
+        raise ValueError('此對話有多份正式工作。請直接指定正式結果 #編號。')
+    candidates = []
+    for mid, raw in rows:
+        try:
+            receipt = local_answer_receipts.load_context(raw)[FIELD]
+            names = {unicodedata.normalize('NFKC', label).strip()
+                     for document in receipt['plan']['documents']['catalog']
+                     for label in (document['name'], PurePath(document['name']).stem)}
+        except (KeyError, TypeError, AttributeError):
+            raise ValueError('正式工作的保存文件名稱無法核對。請直接指定正式結果 #編號。') from None
+        if requested in names:
+            latest = _latest_formal_change(db, sid, before, mid, mid)
+            candidates.append(latest[0] if latest else mid)
+    if not candidates:
+        raise ValueError(f'本對話找不到「{name}」的正式工作。請核對文件名稱或回答編號。')
+    if len(candidates) != 1:
+        sources = '、'.join(f'#{mid}' for mid in candidates[:SCENARIO_SEARCH_RESULTS])
+        raise ValueError(f'「{name}」對應多份正式工作。請指定正式結果 {sources}。')
+    return candidates[0]
+
+
+def _formal_trial_read_plan(db, sid, question, before):
+    selected = mixed_trial.trial_read(question)
+    source = _formal_source(db, sid, before, selected, trial_history=True)
+    if source['saved_trial'] is None:
+        raise ValueError(f'正式結果 #{selected} 沒有保存的一次試算。請核對原回答編號。')
+    return dict(schema=mixed_trial.TRIAL_READ_PLAN, request=question, **source)
+
+
+def _active_formal_root(db, sid, before):
+    row = db.execute('''SELECT m.id, c.payload
+        FROM messages m JOIN answer_contexts c ON c.message_id=m.id
+        WHERE m.session_id=? AND m.role='assistant' AND (? IS NULL OR m.id<?)
+          AND CASE WHEN length(CAST(c.payload AS BLOB))<=? AND json_valid(c.payload) THEN
+            json_extract(c.payload, '$.response_mode')=?
+            AND (json_extract(c.payload, '$.document_calculation.schema') IN (?,?,?)
+                 OR (json_extract(c.payload, '$.document_calculation.schema')=?
+                     AND json_extract(c.payload, '$.document_calculation.plan.action.kind') NOT IN ('clarify_work','clarify_source'))) END
+        ORDER BY m.id DESC LIMIT 1''', (sid, before, before, local_answer_receipts.MAX_JSON_BYTES, MODE,
+                                      mixed_trial.RECEIPT, *mixed_trial.FOLLOWUP_RECEIPTS,
+                                      formal_reference.RECEIPT)).fetchone()
+    if row is None:
+        return None
+    mid, raw = row
+    context = local_answer_receipts.load_context(raw)
+    receipt = local_answer_receipts.checked_row(db, mid, context, MODE, FIELD, validate, True)
+    return mid if receipt['schema'] == mixed_trial.RECEIPT else receipt['plan']['root_answer_id']
+
+
+def _formal_alias_source(db, sid, before, root):
+    row = db.execute('''SELECT m.id, c.payload FROM messages m JOIN answer_contexts c ON c.message_id=m.id
+        WHERE m.session_id=? AND m.role='assistant' AND m.id>? AND (? IS NULL OR m.id<?)
+          AND CASE WHEN length(CAST(c.payload AS BLOB))<=? AND json_valid(c.payload) THEN
+            json_extract(c.payload, '$.response_mode')=?
+            AND json_extract(c.payload, '$.document_calculation.schema')=?
+            AND json_extract(c.payload, '$.document_calculation.plan.root_answer_id')=?
+            AND json_extract(c.payload, '$.document_calculation.plan.action.kind') IN (?,?,?,?) END
+        ORDER BY m.id DESC LIMIT 1''', (sid, root, before, before, local_answer_receipts.MAX_JSON_BYTES, MODE,
+                                       formal_reference.RECEIPT, root, *formal_reference.BINDINGS)).fetchone()
+    if row is None:
+        return None, None
+    mid, raw = row
+    receipt = local_answer_receipts.checked_row(db, mid, local_answer_receipts.load_context(raw),
+                                                MODE, FIELD, validate, True)
+    return receipt['plan']['action'], dict(answer_id=mid, sha256=digest(raw))
+
+
+def _formal_reference_plan(db, sid, question, before, directive):
+    selector, note, intent, argument = directive
+    if type(selector) is int:
+        root = _formal_source(db, sid, before, selector, trial_history=True)['root_answer_id']
+    elif selector is not None:
+        selected = _formal_named_source(db, sid, before, selector)
+        root = _formal_source(db, sid, before, selected)['root_answer_id']
+    else:
+        root = _active_formal_root(db, sid, before)
+
+    if root is None:
+        if intent != 'cancel':
+            raise ValueError('請先指定本對話中有正式結果的文件名稱或回答編號。')
+        return dict(schema=formal_reference.PLAN, request=question, base=None, values=[], root_answer_id=None,
+                    formal_source=None, documents={'catalog': [], 'excerpts': []}, alias_source=None,
+                    action=dict(kind='clarify_work', quote=note))
+    current = _latest_formal_change(db, sid, before, root, root)
+    source = _formal_source(db, sid, before, current[0] if current else root)
+    action = dict(kind=intent, quote=note)
+    binding = None
+    if intent == 'bind_formal':
+        reference, field = argument
+        index = mixed_trial._resolve_operand(source['base'], reference, field)
+        if source['values'][index] is None:
+            raise ValueError('這個欄位仍待確認。請先補上正式值再設定指代。')
+        change = _latest_formal_change(db, sid, before, root, root, operand_index=index)
+        action.update(operand_index=index, generation=change[0] if change else root)
+    elif intent == 'bind_trial':
+        trial = _formal_source(db, sid, before, argument, trial_history=True)
+        if trial['root_answer_id'] != root or trial['saved_trial'] is None:
+            raise ValueError('請指定這份工作保存的一次試算回答。')
+        action['trial_id'] = argument
+    elif intent == 'cancel':
+        earlier, binding = _formal_alias_source(db, sid, before, root)
+        action['kind'] = 'clarify_source'
+        if earlier and earlier['kind'] == 'bind_formal':
+            index = earlier['operand_index']
+            change = _latest_formal_change(db, sid, before, root, root, operand_index=index)
+            if source['values'][index] is not None and earlier['generation'] == (change[0] if change else root):
+                action.update(kind='withdraw', operand_index=index)
+        elif earlier and earlier['kind'] == 'bind_trial':
+            action.update(kind='cancel_trial', trial_id=earlier['trial_id'])
+    return dict(schema=formal_reference.PLAN, request=question, **source, action=action, alias_source=binding)
 
 
 def _formal_followup_plan(db, sid, question, before, *, expected_pending=None):
     directive = mixed_trial.followup(question)
+    schema = mixed_trial.FOLLOWUP_PLAN
     if directive:
         selected, note = directive
+    elif named := mixed_trial.named_followup(question):
+        selected = _formal_named_source(db, sid, before, named[0])
+        note = named[1]
+        schema = mixed_trial.NAMED_FOLLOWUP_PLAN
     else:
         state = formal_pending_state(db, sid, before)
         if expected_pending is not None and state != expected_pending:
@@ -399,7 +554,7 @@ def _formal_followup_plan(db, sid, question, before, *, expected_pending=None):
             raise ValueError('目前沒有可直接接續的待補答覆。請指出要接續的正式結果 #編號。')
         selected, note = state['id'], question
     source = _formal_source(db, sid, before, selected)
-    plan = dict(schema=mixed_trial.FOLLOWUP_PLAN, request=question, **source,
+    plan = dict(schema=schema, request=question, **source,
                 action=mixed_trial.followup_action(note, source['base'], source['values']))
     mixed_trial.evaluate_followup(plan, None)
     return plan
@@ -665,7 +820,7 @@ def snapshot(store, sid, plan):
         return snapshot(store, sid, action) if plan['kind'] == 'original' else action['documents']
     if plan['schema'] in (COMPARISON_PLAN, SCENARIO_SEARCH_PLAN):
         return {'catalog': [], 'excerpts': []}
-    if plan['schema'] in (SCENARIO_REVISION_PLAN, mixed_trial.PLAN, mixed_trial.FOLLOWUP_PLAN):
+    if plan['schema'] in (SCENARIO_REVISION_PLAN, *FORMAL_PLANS):
         return plan['documents']
     if plan['schema'] in PINNED_PLANS:
         plan = _original_formula(plan)
@@ -819,10 +974,14 @@ def _observe_v1(operand, row, unit):
 
 def evaluate(plan, cancel=None):
     check_cancel(cancel)
+    if plan.get('schema') == formal_reference.PLAN:
+        return formal_reference.evaluate(plan, cancel)
     if plan.get('schema') == mixed_trial.PLAN:
         return mixed_trial.evaluate(plan, cancel)
-    if plan.get('schema') == mixed_trial.FOLLOWUP_PLAN:
+    if plan.get('schema') in (mixed_trial.FOLLOWUP_PLAN, mixed_trial.NAMED_FOLLOWUP_PLAN):
         return mixed_trial.evaluate_followup(plan, cancel)
+    if plan.get('schema') == mixed_trial.TRIAL_READ_PLAN:
+        return mixed_trial.evaluate_trial_read(plan, cancel)
     if plan.get('schema') == document_table.PROJECTION_PLAN:
         return _evaluate_projection(plan, cancel)
     if plan.get('schema') == SCENARIO_SELECTION_PLAN:
@@ -1550,13 +1709,22 @@ def scenario_ids(store, rows):
 
 
 def validate_origin(db, sid, before, plan):
+    if plan['schema'] == formal_reference.PLAN:
+        directive = formal_reference.request(plan['request'])
+        if not directive or plan != _formal_reference_plan(db, sid, plan['request'], before, directive):
+            raise ValueError('本次指代與當時有效的正式結果不符。')
+        return
     if plan['schema'] == mixed_trial.PLAN:
         if plan != _mixed_trial_plan(db, sid, plan['request'], before):
             raise ValueError('正式更正與一次試算未綁定原先的文件試算。')
         return
-    if plan['schema'] == mixed_trial.FOLLOWUP_PLAN:
+    if plan['schema'] in (mixed_trial.FOLLOWUP_PLAN, mixed_trial.NAMED_FOLLOWUP_PLAN):
         if plan != _formal_followup_plan(db, sid, plan['request'], before):
             raise ValueError('本次接續與當時有效的正式結果不符。')
+        return
+    if plan['schema'] == mixed_trial.TRIAL_READ_PLAN:
+        if plan != _formal_trial_read_plan(db, sid, plan['request'], before):
+            raise ValueError('一次試算查閱與當時的原回答不符。')
         return
     if plan['schema'] == SCENARIO_REVISION_PLAN:
         if plan != _scenario_revision_plan(db, sid, plan['request'], before):
@@ -1600,8 +1768,12 @@ def describe(receipt):
         return receipt['output']
     if receipt['schema'] == mixed_trial.RECEIPT:
         return receipt['output'] + f'\n\n沿用本對話的文件試算回答 #{plan["scenario_source"]["answer_id"]}。'
-    if receipt['schema'] == mixed_trial.FOLLOWUP_RECEIPT:
+    if receipt['schema'] in mixed_trial.FOLLOWUP_RECEIPTS:
         return receipt['output'] + f'\n\n沿用正式結果 #{plan["formal_source"]["answer_id"]} 的算式與來源。\n{plan["base"]["request"]}'
+    if receipt['schema'] == mixed_trial.TRIAL_READ_RECEIPT:
+        return receipt['output']
+    if receipt['schema'] == formal_reference.RECEIPT:
+        return receipt['output']
     if receipt['schema'] in ORIGINAL_RECEIPTS.values():
         intro = '沿用' if receipt['schema'] == ORIGINAL_RECEIPT else '依你指定的'
         lines = [receipt['output'], f'{intro}本對話文件試算回答 #{plan["scenario_source"]["answer_id"]} 的原算式',

@@ -108,6 +108,9 @@ class TopicContextTests(unittest.TestCase):
                 'Answer using only this message. What is the code?',
                 'What is the code? Please use only the current message to answer.',
                 '請只用本則訊息回答\n本次代碼是 LX-22。',
+                '請只看這則訊息，直接回答。請把本次安排寫成一行。',
+                '先把本次安排寫成一行。\n只根據我這一則訊息作答。',
+                '這次要列兩個選項？這題只看本則訊息作答。',
                 '　請只根據這一則訊息回答！　'):
             with self.subTest(question=question):
                 self.assertTrue(current_message_only(question))
@@ -116,6 +119,11 @@ class TopicContextTests(unittest.TestCase):
                 '「範例」只根據這則訊息回答。繼續。',
                 '他寫道：只根據這則訊息回答。',
                 '請不要只根據這則訊息回答。',
+                '不用只看這則訊息，直接回答。請根據前文整理。',
+                '「請只看這則訊息，直接回答。」是範例，請繼續。',
+                '請根據前文整理。\n```text\n只看這則訊息，直接回答。\n```',
+                '請只看這則訊息，直接回答可以嗎？',
+                '甲。只看這則訊息，直接回答。乙。',
                 '只根據這則訊息回答這個問題可以嗎？',
                 '請只根據這則訊息回答可以嗎？',
                 '繼續列出前文資料。\n> 只根據這則訊息回答。',

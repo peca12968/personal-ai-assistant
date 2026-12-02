@@ -1,6 +1,7 @@
 """Loopback-only CUDA llama.cpp inference for verified Qwen3.8-27B GGUF weights."""
+from collections import OrderedDict
 from contextlib import contextmanager, ExitStack
-from contextvars import copy_context
+from contextvars import ContextVar
 from datetime import date
 import hashlib
 from http.client import HTTPException
@@ -11,26 +12,29 @@ from queue import Empty, Queue
 import re
 import secrets
 import socket
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, RLock, Thread, Timer
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from .answer_runs import AdapterSourceChanged, checked_process_diagnostic, failure_explanation
 from .engine import EngineError, IIS_CHAT_INTERFACE, MAX_ANSWER_BYTES, MAX_PROMPT_BYTES, ROOT
-from . import local_chat_budget, local_models, previous_reply
+from . import conversation_reference, current_handoff_context, historical_handoff_context, local_chat_budget, local_models, numbered_handoff, previous_reply
 from .local_chat_budget import BRIEF_MESSAGE_GUIDANCE, ISOLATED_SPECIAL_TOPIC, verified_iis_context
 from .companion_profile import TONE_SCOPE, tone_guidance
 from .context import IMPORTED_DOCUMENTS_ONLY
 from . import answer_feedback
 from .local_worker import SYSTEM_GUIDANCE
 from .owned_process import windows_process
-from scripts.learning.runtime import (gpu_lease, report_chat_load, report_chat_stage, report_chat_usage,
-                                      require_web_model, web_chat_routes_allowed)
+from scripts.learning.runtime import (chat_completion_budget, gpu_lease, report_chat_load, report_chat_stage,
+                                      report_chat_usage, report_evaluation_request, require_web_model, web_chat_routes_allowed)
 
 
 ASSETS = ROOT / 'data/learning/experiments/qwen38-bf16-rtx5080'
+_ACTIVE_SOURCE_CHECK = ContextVar('qwen27_active_source_check', default=None)
 MODEL_NAME = 'Qwen3.8-27B-BF16.gguf'
 MODEL_SIZE = 53808282240
 MODEL_SHA256 = 'ee11e8694e5c5cffa0ae21895706c97360350e40532979308b756d20a9a717bd'
@@ -49,6 +53,7 @@ Q8_SHA256 = 'a830e736efa71ce29589ff20b8713333a427e0d46ab774723be23800ad54362d'
 Q8_CONTEXT = 16384
 Q8_BRIEF_CONTEXT = 2048
 RESIDENT_IDLE_SECONDS = 120
+TOKEN_COUNT_CACHE_SIZE = 64
 TOKENIZER_SHA256 = '122381e5a30ac7f522f92724f1e747fe46f87a5f2493d7ae5c6a331486c2c31a'
 THINKING = {'reasoning_effort': 'none', 'chat_template_kwargs': {'enable_thinking': False}}
 CONNECTION_PROBES = {'test', 'ping', '測試', '測試一下', '連線測試'}
@@ -269,7 +274,7 @@ WORK_RECORD_RESUME = 'work_record_resume'
 _RECORD_REQUESTED_DETAILS = re.compile(r'(?:請(?:再)?補(?:上|充)?|請提供|需補|還缺|需要補)\s*'
                                        r'([^。！？?\r\n]{1,90})[。！？?\s]*$')
 _ORDINARY_CHAT_FIELDS = {
-    WORK_RECORD_RESUME,
+    WORK_RECORD_RESUME, historical_handoff_context.FIELD, '本輪接續',
     'current_request', 'recent_conversation', 'earlier_user_excerpts', 'session_brief', 'memories', 'documents',
     'task_runs', 'autonomous_goals', 'communication', 'companion_profile', 'self_improvement', 'answer_attempts',
     'conversation_tail', 'engine_selection', 'answer_feedback', 'earlier_user_corrections', TONE_SCOPE,
@@ -333,6 +338,8 @@ def check_running(cancel, deadline):
         raise EngineError('已停止本機回答。', 'cancelled')
     if time.monotonic() >= deadline:
         raise EngineError('27B 本機回答逾時。', 'timeout')
+    if verify_sources := _ACTIVE_SOURCE_CHECK.get():
+        verify_sources()
 
 
 def _verified_bf16_metadata(model):
@@ -381,33 +388,65 @@ def preflight_input(messages):
             '<|im_start|>assistant\n<think>\n\n</think>\n\n').encode('utf-8')
 
 
+def _token_layout_key(messages):
+    data = json.dumps(messages, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(data).digest()
+
+
 def count_input_tokens(executable, model, data, workdir, cancel, *, timeout=8):
     """Use the pinned runtime's vocabulary-only tokenizer. Unavailable probes defer to the server."""
+    if cancel is not None and cancel.is_set():
+        raise EngineError('已停止本機回答。', 'cancelled')
     tokenizer = executable.with_name('llama-tokenize.exe')
     try:
         with tokenizer.open('rb') as binary:
             if hashlib.file_digest(binary, 'sha256').hexdigest() != TOKENIZER_SHA256:
                 return None
         workdir.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix='tokenize-', dir=workdir) as temporary, TemporaryFile(dir=temporary) as output:
+        with TemporaryDirectory(prefix='tokenize-', dir=workdir) as temporary:
             source = Path(temporary) / 'prompt.txt'
             source.write_bytes(data)
             command = [str(tokenizer), '--model', str(model), '--file', str(source), '--no-escape',
                        '--ids', '--show-count', '--log-disable', '--offline']
             environment = {key: value for key, value in os.environ.items() if not key.upper().startswith('LLAMA_ARG_')}
+            environment.update(TEMP=temporary, TMP=temporary, TMPDIR=temporary)
             deadline = time.monotonic() + timeout
-            with windows_process(command, cwd=executable.parent, env=environment, stdout=output, stderr=subprocess.DEVNULL,
+            footer = Queue(maxsize=1)
+            with windows_process(command, cwd=executable.parent, env=environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  stdin=subprocess.DEVNULL) as process:
-                while process.poll() is None:
+                def drain_output():
+                    tail = b''
+                    try:
+                        with process.stdout as output:
+                            while chunk := output.read(64 * 1024):
+                                tail = chunk[-100:] if len(chunk) >= 100 else (tail + chunk)[-100:]
+                    except (OSError, ValueError):
+                        tail = b''
+                    footer.put(tail)
+
+                # Drain token IDs concurrently so the vocabulary-only process never blocks on stdout.
+                Thread(target=drain_output, daemon=True).start()
+                while True:
                     if cancel is not None and cancel.is_set():
                         raise EngineError('已停止本機回答。', 'cancelled')
-                    if time.monotonic() >= deadline:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         return None
-                    time.sleep(0.05)
-                if process.returncode:
-                    return None
-            output.seek(max(0, output.seek(0, os.SEEK_END) - 100))
-            match = re.search(rb'(?:^|\r?\n)Total number of tokens: ([1-9][0-9]{0,7})\r?\n?$', output.read())
+                    code = process.poll()
+                    if code:
+                        return None
+                    interval = min(0.05, remaining)
+                    if code is None:
+                        time.sleep(interval)
+                        continue
+                    try:
+                        tail = footer.get(timeout=interval)
+                    except Empty:
+                        continue
+                    break
+            if cancel is not None and cancel.is_set():
+                raise EngineError('已停止本機回答。', 'cancelled')
+            match = re.search(rb'(?:^|\r?\n)Total number of tokens: ([1-9][0-9]{0,7})\r?\n?$', tail)
             return int(match[1]) if match else None
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -415,6 +454,8 @@ def count_input_tokens(executable, model, data, workdir, cancel, *, timeout=8):
 
 def ordinary_iis_context(context, *, keep_corrections=False):
     if set(context) - _ORDINARY_CHAT_FIELDS:
+        return None
+    if '本輪接續' in context and not conversation_reference.retained_order_guidance(context):
         return None
     if any(context.get(key) for key in ('session_brief', 'memories', 'task_runs', 'self_improvement')):
         return None
@@ -567,6 +608,8 @@ def _spoken_clarification(request, history):
     if not (reference := _spoken_reference(request)):
         return None
     label, fields = reference
+    if paired := numbered_handoff.prompt_choice(request, _DELIVERY_TEMPLATE.search(request).end(), label, fields, history):
+        return paired
     records = []
     statements = []
     for mid, (role, original) in sorted(history.items()):
@@ -1560,24 +1603,95 @@ def chat_prompt(prompt):
             + instructions[len(static):] + data)
 
 
+class _NoLocalRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _health_http_error(status):
+    code = 'local_health_http'
+    detail = checked_process_diagnostic(code, {'kind': 'http', 'number': status})
+    return EngineError(failure_explanation(code, detail), code, process_diagnostic=detail)
+
+
+def evaluation_messages_without_adapter(layout):
+    """Ignore only adapter identification in model-visible engine metadata."""
+    messages = []
+    for message in layout:
+        content = message['content']
+        role = message['role']
+        marker = {'user': local_chat_budget.DATA_LABEL, 'system': '\n本次本機引擎資訊\n'}.get(role)
+        if marker and marker in content:
+            head, separator, payload = content.rpartition(marker)
+            try:
+                data = json.loads(payload)
+            except (ValueError, RecursionError):
+                data = None
+            if isinstance(data, dict):
+                engine = data.get('engine_selection') if role == 'user' else data
+                adapter_fields = {'confirmed_batch', 'adapter_batch', 'adapter_sha256'}
+                format_options = {'separators': (',', ':')} if role == 'user' else {}
+                if (isinstance(engine, dict) and adapter_fields <= engine.keys()
+                        and payload == json.dumps(data, ensure_ascii=False, **format_options)):
+                    for key in adapter_fields:
+                        engine.pop(key)
+                    message = {**message, 'content': head + separator + json.dumps(data, ensure_ascii=False, **format_options)}
+        messages.append(message)
+    return messages
+
+
+def evaluation_request_without_adapter(body):
+    return {**body, 'messages': evaluation_messages_without_adapter(body['messages'])}
+
+
 class LlamaSession:
     def __init__(self, address, key, process, cancel, deadline, *, alias=ALIAS, context=CONTEXT):
         self.address, self.key, self.process = address, key, process
         self.cancel, self.deadline = cancel, deadline
         self.alias, self.context = alias, context
+        self._token_counts = OrderedDict()
+        self._formatted_token_counts = OrderedDict()
+        self.text_load_progress = None
+        self.loading_response = False
 
     def open_response(self, path, body=None, *, timeout):
         data = json.dumps(body, ensure_ascii=False).encode('utf-8') if body is not None else None
         call = Request(self.address + path, data=data,
                        headers={'Authorization': 'Bearer ' + self.key, 'Content-Type': 'application/json'})
-        return build_opener(ProxyHandler({})).open(call, timeout=timeout)
+        return build_opener(ProxyHandler({}), _NoLocalRedirect()).open(call, timeout=timeout)
 
     def request(self, path, body=None, *, timeout=900):
         with self.open_response(path, body, timeout=timeout) as stream:
+            if path == '/health' and stream.status != 200:
+                raise _health_http_error(stream.status)
             data = stream.read(2 * 1024 * 1024 + 1)
         if len(data) > 2 * 1024 * 1024:
             raise ValueError('CUDA 伺服器回覆超出大小上限。')
         return json.loads(data)
+
+    def ready(self):
+        """Return whether the owned server is ready, or report a rejected health response."""
+        try:
+            health = self.request('/health', timeout=1)
+        except HTTPError as exc:
+            exc.close()
+            if exc.code == 503:
+                self.loading_response = True
+                return False
+            raise _health_http_error(exc.code) from None
+        except URLError as exc:
+            if isinstance(exc.reason, (ConnectionError, TimeoutError)):
+                return False
+            if isinstance(exc.reason, OSError):
+                raise exc.reason from None
+            raise OSError('本機就緒檢查無法連線。') from None
+        except (ConnectionError, TimeoutError):
+            return False
+        except (HTTPException, ValueError, RecursionError):
+            raise EngineError(failure_explanation('local_health_invalid'), 'local_health_invalid') from None
+        if not isinstance(health, dict) or health.get('status') != 'ok':
+            raise EngineError(failure_explanation('local_health_invalid'), 'local_health_invalid')
+        return True
 
     def watch_loading(self, stop):
         while not stop.is_set() and self.process.poll() is None:
@@ -1599,8 +1713,10 @@ class LlamaSession:
                             return
                         progress = data.get('progress', {})
                         fraction = progress.get('value')
-                        if data.get('status') == 'loading' and progress.get('current') == 'text_model':
-                            report_chat_load(fraction)
+                        if (data.get('status') == 'loading' and progress.get('current') == 'text_model'
+                                and type(fraction) in (int, float) and 0 <= fraction <= 1
+                                and (self.text_load_progress is None or fraction > self.text_load_progress)):
+                            self.text_load_progress = fraction
             except HTTPError as exc:
                 exc.close()
                 if exc.code != 503:
@@ -1609,8 +1725,34 @@ class LlamaSession:
                 pass
             stop.wait(0.3)
 
+    def completion_stage(self):
+        try:
+            slots = self.request('/slots', timeout=0.75)
+        except HTTPError as exc:
+            exc.close()
+            return None
+        except (OSError, HTTPException, ValueError, RecursionError):
+            return None
+        if not isinstance(slots, list) or len(slots) != 1 or not isinstance(slots[0], dict):
+            return None
+        slot = slots[0]
+        next_token = slot.get('next_token')
+        if (slot.get('is_processing') is not True or not isinstance(next_token, list)
+                or len(next_token) != 1 or not isinstance(next_token[0], dict)):
+            return None
+        decoded = next_token[0].get('n_decoded')
+        processed = slot.get('n_prompt_tokens_processed')
+        if type(decoded) is int and decoded > 0:
+            return 'chat_generating'
+        if type(decoded) is int and decoded == 0 and type(processed) is int and processed > 0:
+            return 'chat_prefill'
+
     def query(self, path, body):
+        check_running(self.cancel, self.deadline)
         result = Queue(maxsize=1)
+        budget = chat_completion_budget() if path == '/v1/chat/completions' else None
+        stop_monitor = Event() if budget is not None else None
+        observed_stage = reported_stage = 'chat_completing'
 
         def request():
             try:
@@ -1618,28 +1760,79 @@ class LlamaSession:
             except (OSError, HTTPException, ValueError) as exc:
                 result.put((False, exc))
 
+        def watch_completion():
+            nonlocal observed_stage
+            while not stop_monitor.wait(1):
+                stage = self.completion_stage()
+                if stage is not None:
+                    observed_stage = stage
+                if stage == 'chat_generating':
+                    return
+
         Thread(target=request, daemon=True).start()
-        while True:
-            check_running(self.cancel, self.deadline)
-            if self.process.poll() is not None:
-                raise EngineError('27B CUDA 伺服器在回答中結束。', 'local_process_failed')
-            try:
-                success, value = result.get(timeout=0.12)
-            except Empty:
-                continue
-            if not success:
-                raise EngineError('27B 本機推理未完成。', 'local_inference_failed') from value
-            return value
+        try:
+            if stop_monitor is not None:
+                Thread(target=watch_completion, daemon=True).start()
+            while True:
+                check_running(self.cancel, self.deadline)
+                if self.process.poll() is not None:
+                    raise EngineError('27B CUDA 伺服器在回答中結束。', 'local_process_failed')
+                try:
+                    success, value = result.get(timeout=0.12)
+                except Empty:
+                    stage = observed_stage
+                    if stage != reported_stage:
+                        report_chat_stage(stage, input_budget=budget)
+                        reported_stage = stage
+                    continue
+                if not success:
+                    raise EngineError('27B 本機推理未完成。', 'local_inference_failed') from value
+                return value
+        finally:
+            if stop_monitor is not None:
+                stop_monitor.set()
 
     def answer(self, messages, *, max_tokens=REPLY_TOKENS, candidates=(), grammar=None):
         report_chat_stage('chat_tokenizing')
+        cache = self._token_counts
+        formatted_cache = self._formatted_token_counts
+        initial_count = None
+        compared_layouts = False
+
+        def remember(counts, key, count):
+            counts[key] = count
+            if len(counts) > TOKEN_COUNT_CACHE_SIZE:
+                counts.popitem(last=False)
 
         def tokenize(layout):
-            formatted = self.query('/apply-template', {'model': self.alias, 'messages': layout, **THINKING})['prompt']
-            tokens = self.query('/tokenize', {'content': formatted, 'parse_special': True, 'add_special': True})['tokens']
-            if not isinstance(tokens, list) or not tokens:
-                raise EngineError('本機模型未回報有效的輸入 token。', 'invalid_response')
-            return tokens
+            nonlocal initial_count, compared_layouts
+            key = _token_layout_key(layout)
+            if key in cache:
+                if self.deadline is not None:
+                    check_running(self.cancel, self.deadline)
+                cache.move_to_end(key)
+                count = cache[key]
+            else:
+                formatted = self.query('/apply-template', {'model': self.alias, 'messages': layout, **THINKING})['prompt']
+                if not isinstance(formatted, str) or not formatted:
+                    raise EngineError('本機模型未回報有效的提示格式。', 'invalid_response')
+                formatted_key = hashlib.sha256(formatted.encode('utf-8')).digest()
+                if formatted_key in formatted_cache:
+                    formatted_cache.move_to_end(formatted_key)
+                    count = formatted_cache[formatted_key]
+                else:
+                    tokens = self.query('/tokenize', {'content': formatted, 'parse_special': True, 'add_special': True})['tokens']
+                    if not isinstance(tokens, list) or not tokens:
+                        raise EngineError('本機模型未回報有效的輸入 token。', 'invalid_response')
+                    count = len(tokens)
+                    remember(formatted_cache, formatted_key, count)
+                # Reuse counts for identical native formatting, without keeping token IDs or text.
+                remember(cache, key, count)
+            if initial_count is None:
+                initial_count = count
+            else:
+                compared_layouts = True
+            return range(count)
 
         messages, tokens = local_chat_budget.compress_prompt_tokens(messages, tokenize, candidates)
         body = {'model': self.alias, 'messages': messages, **THINKING}
@@ -1650,7 +1843,9 @@ class LlamaSession:
         report_chat_stage('chat_completing', input_budget=(count, limit))
         if grammar is not None:
             body['grammar'] = grammar
-        output = self.query('/v1/chat/completions', {**body, **generation_settings(max_tokens)})
+        request = {**body, **generation_settings(max_tokens)}
+        report_evaluation_request(request, evaluation_request_without_adapter)
+        output = self.query('/v1/chat/completions', request)
         choice, = output['choices']
         if choice['finish_reason'] == 'length':
             raise EngineError(f'回答達到 {max_tokens} token 上限，請指定較短的輸出。', 'local_generation_limit')
@@ -1663,7 +1858,8 @@ class LlamaSession:
             raise EngineError('27B 回覆內容或長度無法核對。', 'invalid_response')
         completion_tokens = usage.get('completion_tokens')
         measured = completion_tokens if type(completion_tokens) is int and 1 <= completion_tokens <= max_tokens else None
-        report_chat_usage(prompt_tokens, measured, timings=output.get('timings'))
+        initial = initial_count if compared_layouts and count == prompt_tokens else None
+        report_chat_usage(prompt_tokens, measured, timings=output.get('timings'), initial_input_tokens=initial)
         return answer.strip()
 
 
@@ -1672,6 +1868,39 @@ def engine_description(precision='BF16', revision=MODEL_REVISION, context=CONTEX
             'model': 'Qwen3.8-27B', 'precision': precision, 'revision': revision,
             'context_tokens': context, 'confirmed_batch': batch is not None, 'adapter_batch': batch,
             'adapter_sha256': adapter_sha256}
+
+
+def _startup_exit_diagnostic(log, returncode):
+    detail = {'kind': 'exit', 'number': returncode}
+    try:
+        end = log.seek(0, os.SEEK_END)
+        log.seek(max(0, end - 32768))
+        tail = log.read(32768).lower()
+    except OSError:
+        return checked_process_diagnostic('local_start_failed', detail)
+    # Read only fixed markers from the pinned llama.cpp build. The raw log can contain local paths.
+    if b'error loading model: unexpectedly reached end of file' in tail:
+        detail['report'] = 'model_short_read'
+    elif b'cudamalloc failed: out of memory' in tail:
+        detail['report'] = 'cuda_allocation'
+    elif b'failed to initialize the context:' in tail:
+        detail['report'] = 'context_init'
+    return checked_process_diagnostic('local_start_failed', detail)
+
+
+@contextmanager
+def _cuda_io(code):
+    try:
+        yield
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+            detail = {'kind': 'timeout'}
+        elif type(number := getattr(exc, 'winerror', None)) is int:
+            detail = {'kind': 'windows', 'number': number}
+        else:
+            detail = {'kind': 'errno', 'number': exc.errno}
+        detail = checked_process_diagnostic(code, detail)
+        raise EngineError(failure_explanation(code, detail), code, process_diagnostic=detail) from None
 
 
 class Qwen27Engine:
@@ -1714,6 +1943,26 @@ class Qwen27Engine:
         return engine_description(self.precision, self.revision, self.context, self.batch,
                                   self.adapter[1] if self.adapter else None)
 
+    def model_source_check(self, store, db, selection):
+        if self.batch is None:
+            return
+        from . import qwen27_learning
+
+        if (not isinstance(selection, dict) or selection.get('adapter_batch') != self.batch
+                or selection.get('adapter_sha256') != self.adapter[1]
+                or store.path.parent.resolve() != self.data_dir):
+            raise AdapterSourceChanged()
+        try:
+            path = qwen27_learning.job_path(self.data_dir, self.batch)
+            manifest, receipt = qwen27_learning.read_job(path)
+            qwen27_learning.examples_current(store, manifest, db=db)
+        except qwen27_learning.ExampleSourceChanged as exc:
+            raise AdapterSourceChanged(source_state=exc.state) from exc
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise AdapterSourceChanged() from exc
+        if receipt.get('status') != 'validated' or receipt.get('adapter_sha256') != self.adapter[1]:
+            raise AdapterSourceChanged()
+
     def verify(self):
         if self.identities is None:
             self._load_assets()
@@ -1721,6 +1970,44 @@ class Qwen27Engine:
             raise EngineError('F 槽權重或 CUDA 執行檔已變更，請重新啟動助理核對。', 'local_model_changed')
         if self.batch is not None and self._candidate() != self.adapter:
             raise EngineError('27B 候選版本或確認更正已變更。', 'local_model_changed')
+
+    @contextmanager
+    def _watch_confirmations(self):
+        if self.batch is None:
+            yield
+            return
+        from scripts.learning.qwen27_worker import FitSourceReader
+
+        source = FitSourceReader(self.data_dir / 'assistant.sqlite3')
+        selection = self.describe()
+        with source.connect() as db:
+            db.execute('PRAGMA busy_timeout=250')
+            seen = db.execute('PRAGMA data_version').fetchone()[0]
+            next_check = 0
+
+            def check():
+                nonlocal seen, next_check
+                now = time.monotonic()
+                if now < next_check:
+                    return
+                next_check = now + 0.5
+                try:
+                    version = db.execute('PRAGMA data_version').fetchone()[0]
+                    if version != seen:
+                        with db:
+                            db.execute('BEGIN')
+                            self.model_source_check(source, db, selection)
+                        # A commit after this observation will be checked next time.
+                        seen = version
+                except sqlite3.Error as exc:
+                    if (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise AdapterSourceChanged() from exc
+
+            binding = _ACTIVE_SOURCE_CHECK.set(check)
+            try:
+                yield
+            finally:
+                _ACTIVE_SOURCE_CHECK.reset(binding)
 
     @contextmanager
     def session(self, cancel=None, *, test_adapter=None, brief=False, reuse_smaller=False):
@@ -1731,18 +2018,19 @@ class Qwen27Engine:
         else:
             task = require_web_model('chat', 'training')
         deadline = time.monotonic() + self.timeout
-        check_running(cancel, deadline)
-        report_chat_stage('chat_checking')
-        context_tokens = Q8_BRIEF_CONTEXT if brief and self.alias == Q8_ALIAS else self.context
-        if task.retain_model and test_adapter is None:
-            with self._resident_session(cancel, deadline, context_tokens, reuse_smaller=reuse_smaller) as server:
-                yield server
-            return
-        self.verify()
-        with self._launch(cancel, deadline, context_tokens, test_adapter) as server:
-            yield server
-            check_running(cancel, server.deadline)
+        with self._watch_confirmations():
+            check_running(cancel, deadline)
+            report_chat_stage('chat_checking')
+            context_tokens = Q8_BRIEF_CONTEXT if brief and self.alias == Q8_ALIAS else self.context
+            if task.retain_model and test_adapter is None:
+                with self._resident_session(cancel, deadline, context_tokens, reuse_smaller=reuse_smaller) as server:
+                    yield server
+                return
             self.verify()
+            with self._launch(cancel, deadline, context_tokens, test_adapter) as server:
+                yield server
+                check_running(cancel, server.deadline)
+                self.verify()
 
     def resident_loaded(self):
         # Loading and generation hold this lock. Status reads must keep responding.
@@ -1762,6 +2050,25 @@ class Qwen27Engine:
                 resources, _ = self._resident
                 self._resident = None
                 resources.close()
+
+    def release_stale_resident(self):
+        if self.batch is None or not self._resident_lock.acquire(blocking=False):
+            return
+        try:
+            if self._resident is None:
+                return
+            from scripts.learning.qwen27_worker import FitSourceReader
+
+            source = FitSourceReader(self.data_dir / 'assistant.sqlite3')
+            try:
+                with source.connect() as db:
+                    db.execute('PRAGMA busy_timeout=250')
+                    db.execute('BEGIN')
+                    self.model_source_check(source, db, self.describe())
+            except AdapterSourceChanged:
+                self.release_resident()
+        finally:
+            self._resident_lock.release()
 
     @contextmanager
     def _resident_session(self, cancel, deadline, context_tokens, *, reuse_smaller):
@@ -1784,6 +2091,8 @@ class Qwen27Engine:
                     _, loaded = self._resident
                     server = LlamaSession(loaded.address, loaded.key, loaded.process, cancel, deadline,
                                           alias=self.alias, context=loaded.context)
+                    server._token_counts = loaded._token_counts
+                    server._formatted_token_counts = loaded._formatted_token_counts
                 yield server
                 check_running(cancel, server.deadline)
                 self.verify()
@@ -1802,15 +2111,17 @@ class Qwen27Engine:
 
     @contextmanager
     def _launch(self, cancel, deadline, context_tokens, test_adapter):
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(gpu_lease())
-            except RuntimeError:
-                raise EngineError('GPU 正在聊天或微調。請等目前工作結束再送出。', 'local_gpu_busy') from None
-            self.workdir.mkdir(parents=True, exist_ok=True)
-            cache = ASSETS / 'cuda-cache'
-            cache.mkdir(exist_ok=True)
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        with _cuda_io('local_cleanup_io'), ExitStack() as stack:
+            with _cuda_io('local_workspace_io'):
+                try:
+                    stack.enter_context(gpu_lease())
+                except RuntimeError:
+                    raise EngineError('GPU 正在聊天或微調。請等目前工作結束再送出。', 'local_gpu_busy') from None
+                self.workdir.mkdir(parents=True, exist_ok=True)
+                cache = ASSETS / 'cuda-cache'
+                cache.mkdir(exist_ok=True)
+                log = stack.enter_context(TemporaryFile(dir=self.workdir))
+            with _cuda_io('local_loopback_io'), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.bind(('127.0.0.1', 0))
                 port = listener.getsockname()[1]
             key = secrets.token_urlsafe(24)
@@ -1821,35 +2132,45 @@ class Qwen27Engine:
             adapter = test_adapter or (self.adapter[0] if self.adapter else None)
             if adapter:
                 command += ['--lora', str(adapter)]
-            log = stack.enter_context(TemporaryFile(dir=self.workdir))
-            try:
-                report_chat_stage('chat_launch')
+            report_chat_stage('chat_launch')
+            with _cuda_io('local_launch_io'):
+                temporary = str(self.workdir.resolve())
                 process = stack.enter_context(windows_process(command, cwd=self.executable.parent,
-                    env={**os.environ, 'CUDA_CACHE_PATH': str(cache)}, stdin=subprocess.DEVNULL, stdout=log, stderr=log))
-                monitor_loading = report_chat_stage('chat_loading')
+                    env={**os.environ, 'CUDA_CACHE_PATH': str(cache), 'TEMP': temporary, 'TMP': temporary, 'TMPDIR': temporary},
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log))
+            with _cuda_io('local_loading_io'):
+                phase = 'chat_listening'
+                monitor_loading = report_chat_stage(phase)
                 server = LlamaSession(f'http://127.0.0.1:{port}', key, process, cancel, deadline,
                                       alias=self.alias, context=context_tokens)
                 stop_watching = Event()
                 if monitor_loading:
                     stack.callback(stop_watching.set)
-                    Thread(target=copy_context().run, args=(server.watch_loading, stop_watching), daemon=True).start()
+                    Thread(target=server.watch_loading, args=(stop_watching,), daemon=True).start()
                 while True:
                     check_running(cancel, deadline)
-                    if process.poll() is not None:
-                        # Runtime startup diagnostics do not include any submitted messages.
-                        log.seek(max(0, log.seek(0, os.SEEK_END) - 3000))
-                        detail = log.read(3000).decode('utf-8', 'replace')
-                        raise EngineError('27B CUDA 伺服器載入失敗。\n' + detail, 'local_start_failed')
-                    try:
-                        if server.request('/health', timeout=1).get('status') == 'ok':
-                            break
-                    except (HTTPError, URLError, TimeoutError):
-                        pass
+                    if (returncode := process.poll()) is not None:
+                        code = 'local_start_failed'
+                        detail = _startup_exit_diagnostic(log, returncode)
+                        raise EngineError(failure_explanation(code, detail), code, process_diagnostic=detail)
+                    ready = server.ready()
+                    check_running(cancel, deadline)
+                    # One thread publishes stages so a late SSE frame cannot overwrite readiness.
+                    progress = server.text_load_progress
+                    if phase == 'chat_listening' and (progress is not None or server.loading_response):
+                        phase = 'chat_loading'
+                        report_chat_stage(phase)
+                    if phase == 'chat_loading' and progress is not None:
+                        report_chat_load(progress)
+                        if progress == 1:
+                            phase = 'chat_initializing'
+                            report_chat_stage(phase)
+                    if ready:
+                        break
                     time.sleep(0.15)
                 stop_watching.set()
+            with _cuda_io('local_runtime_io'):
                 yield server
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise EngineError('27B 本機程序啟動或結束核對失敗。', 'local_io') from exc
 
     def messages(self, prompt, *, description=None, pack_history=True):
         return self.format_messages(prompt, alias=self.alias, live_description=self.describe,
@@ -1863,6 +2184,17 @@ class Qwen27Engine:
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode('utf-8')) > MAX_PROMPT_BYTES:
             raise EngineError('本機提示必須為有效文字，並符合大小上限。', 'invalid_input')
         context = verified_iis_context(prompt)
+        if context is not None and current_handoff_context.FIELD in context:
+            field = current_handoff_context.FIELD
+            evidence = context[field]
+            scoped = {'本輪要求': context['current_request'], field: {'欄位': evidence['欄位'], '工作': evidence['工作']}}
+            return [{'role': 'system', 'content': DAILY_IIS_GUIDANCE + '\n' + current_handoff_context.GUIDANCE + tone_guidance(context)},
+                    {'role': 'user', 'content': scoped_prompt_data(scoped)}]
+        if context is not None and current_handoff_context.CHECK_FIELD in context:
+            from .engine import render_prompt
+
+            context.pop(current_handoff_context.CHECK_FIELD)
+            prompt = render_prompt(context)
         if context is not None and context.get('context_scope') == document_handoff.MODE:
             require_web_model('chat')
             return document_handoff.messages(context)
@@ -1956,7 +2288,11 @@ class Qwen27Engine:
                     scope_guide = current_field_scope_guidance(short)
                 if not scope_guide and (advice := local_chat_budget.everyday_advice_guidance(context)):
                     guide = DAILY_ADVICE_GUIDANCE + advice
-            guide += tone_guidance(context)
+            guide += tone_guidance(context) + conversation_reference.retained_order_guidance(short)
+            if historical_handoff_context.FIELD in short:
+                guide += historical_handoff_context.guidance(context)
+                short[historical_handoff_context.FIELD] = historical_handoff_context.model_evidence(
+                    short[historical_handoff_context.FIELD])
             if record_guide == CURRENT_RECORD_GUIDANCE and (comparison := work_record_comparison(short)):
                 return comparison
             if daily_chat and alias == Q8_ALIAS and not correction_guide and (explanation := natural_work_record_comparison(short)):
@@ -1993,8 +2329,25 @@ class Qwen27Engine:
         user = chat_prompt(prompt)
         if context is not None:
             guide, boundary, _ = user.rpartition(local_chat_budget.DATA_BOUNDARY)
+            if historical_handoff_context.FIELD in context:
+                field = historical_handoff_context.FIELD
+                context = {**context, field: historical_handoff_context.model_evidence(context[field])}
             user = guide + boundary + json.dumps(context, ensure_ascii=False, separators=(',', ':'))
         return [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}]
+
+    def _resident_input_fits(self, layouts, limit):
+        if getattr(self, '_resident', None) is None or not self._resident_lock.acquire(blocking=False):
+            return False
+        try:
+            if self._resident is None:
+                return False
+            _, server = self._resident
+            if server.process.poll() is not None:
+                return False
+            limit = min(limit, server.context - REPLY_TOKENS - 4)
+            return any(0 < server._token_counts.get(_token_layout_key(layout), 0) <= limit for layout in layouts)
+        finally:
+            self._resident_lock.release()
 
     def preflight(self, messages, cancel, *, candidates=()):
         data = preflight_input(messages)
@@ -2002,8 +2355,10 @@ class Qwen27Engine:
         # For short byte-level BPE input, even the unmerged byte count fits.
         if not data or len(data) < limit:
             return
-        alternatives = [preflight_input(layout) for layout in candidates]
-        if any(candidate and len(candidate) < limit for candidate in alternatives):
+        layouts = (messages, *candidates)
+        alternatives = [preflight_input(layout) for layout in layouts[1:]]
+        # If any alternative needs the native formatter, this probe cannot rule out the request.
+        if any(candidate is None or len(candidate) < limit for candidate in alternatives):
             return
         modes = ('chat',) if self.alias == Q8_ALIAS else ('chat', 'training')
         if require_web_model(*modes).mode != 'chat':
@@ -2011,13 +2366,13 @@ class Qwen27Engine:
         if cancel is not None and cancel.is_set():
             raise EngineError('已停止本機回答。', 'cancelled')
         self.verify()
+        if self._resident_input_fits(layouts, limit):
+            return
         if self.alias == ALIAS and not bf16_metadata_matches(self.model):
             return
         report_chat_stage('chat_preflight')
         smallest = None
-        for source in (data, *alternatives):
-            if source is None:
-                return  # let the server verify a template this probe cannot render
+        for source in dict.fromkeys((data, *alternatives)):
             used = count_input_tokens(self.executable, self.model, source, self.workdir, cancel)
             if cancel is not None and cancel.is_set():
                 raise EngineError('已停止本機回答。', 'cancelled')
@@ -2111,6 +2466,8 @@ class Qwen27Engine:
                     if compare_layouts:
                         return server.answer(messages, candidates=candidates) if candidates else server.answer(messages)
                     return within_input_budget(server.answer)
+                except AdapterSourceChanged:
+                    raise
                 except (KeyError, ValueError, TypeError) as exc:
                     raise EngineError('27B 本機回覆格式無法核對。', 'invalid_response') from exc
 

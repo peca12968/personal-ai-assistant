@@ -3,8 +3,10 @@ from collections import Counter
 from fractions import Fraction
 import json
 import re
+from unicodedata import normalize
 
-from assistant import conversation_reference, preference_codes, response_delivery
+from assistant import conversation_reference, json_documents, preference_codes, response_delivery
+from assistant.acceptance import strict_json
 from assistant.context import CURRENT_MESSAGE_ONLY, _instruction_text, current_message_only
 from assistant.engine import IIS_CHAT_INTERFACE, render_prompt
 from scripts import daily_dialogue, daily_stock
@@ -466,6 +468,208 @@ def explanation_body(context, draft):
     return body
 
 
+_JSON_LINE = r'(?:單行|一行)[ \t]*JSON(?![A-Za-z0-9_])'
+_JSON_LINE_REQUEST = re.compile(rf'(?:交付|交|輸出|回傳|回覆|回|給|提供|用|寫成)[ \t]*{_JSON_LINE}', re.I)
+_KEEP_JSON_LAYOUT = re.compile(
+    rf'(?:不要|不用|不必|不想|無須|別)[^。！？；，,\r\n]{{0,28}}{_JSON_LINE}'
+    rf'|(?:為什麼|為何|解釋|探討)[^。！？；，,\r\n]{{0,20}}{_JSON_LINE}'
+    r'|(?:保留|維持)原(?:本|始|有)?(?:排版|縮排|換行)', re.I)
+_JSON_STRING_OR_SPACE = re.compile(r'"(?:[^"\\]|\\.)*"|[ \t\r\n]+')
+
+
+_JSON_FIELD_LABEL = r'[^「」『』\x00-\x1f\x7f-\x9f\u2028\u2029?？。；;]{1,64}'
+_JSON_MISSING_QUESTION = re.compile(
+    r'(?:^|[。！？；，,;\n])[ \t]*(?P<add>(?:請)?(?:最後|並|另)?[ \t]*(?:再[ \t]*)?(?:新增|加上|加入|附上|加))'
+    rf'[ \t]*(?:「(?P<key>{_JSON_FIELD_LABEL})」|『(?P<alt>{_JSON_FIELD_LABEL})』)'
+    r'(?:[ \t]*欄(?:位)?)?[ \t]*(?:[，,][ \t]*)?'
+    r'(?P<ask>(?:並)?(?:只|僅)(?:追)?問(?:還差的|缺少的|欠缺的|還缺的|尚未定案的)?(?:那一欄|該欄|這一欄|欄位|缺欄|缺項))')
+_JSON_CHOICE_QUESTION = re.compile(
+    r'(?:^|[。！？；;\n])[ \t]*(?P<condition>(?:如果|若)(?:還)?不確定'
+    r'(?:我(?:說|指)的是)?哪(?:一)?[場站組份班件處])[，,][ \t]*'
+    r'(?P<only>(?:只|僅)(?:給|列|回覆|輸出|回傳))[ \t]*'
+    rf'(?:「(?P<key>{_JSON_FIELD_LABEL})」|『(?P<alt>{_JSON_FIELD_LABEL})』)[ \t]*欄(?:位)?[，,][ \t]*'
+    r'(?P<ask>(?:直接)?列出(?:需要我選的|讓我選的)?(?:這)?(?P<count>[兩二三四五六2-6])(?:個|場|處|份)'
+    r'[\w]{1,10})[。！!]?\s*$')
+_JSON_PARTIAL_FIELDS = re.compile(
+    r'(?:^|[。！？；;\n])[ \t]*(?P<partial>(?:若|如果)只(?:核對到|確認到|查到)一(?:個|項|筆))[，,][ \t]*'
+    rf'(?P<order>依序(?:填入|填|列出|列))[ \t]*「(?P<known>{_JSON_FIELD_LABEL})」(?:和|與|及)'
+    rf'「(?P<pending>{_JSON_FIELD_LABEL})」[，,][ \t]*(?P<ask>後者只問另一(?:個|項|筆)[^。！？?!；;\n]{{1,60}})'
+    r'[。！!]?[ \t]*$')
+_JSON_SINGLE_TASK = re.compile(
+    rf'(?:^|[。！？；;\n])[ \t]*(?P<lookup>請(?:核對|查對))[ \t]*「(?P<name>{_JSON_FIELD_LABEL})」(?P<scope>這件事的)')
+_JSON_WRAPPING = re.compile(r'外層|根鍵|巢狀|嵌套|巢套|包在|子物件|子对象')
+_CHOICE_COUNTS = {'兩': 2, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6}
+_OPTION_NAME = r'[^\W_][\w -]{0,23}?'
+_PAIR_SOURCE = re.compile(
+    rf'(?:^|[。！？；;\n])[ \t]*(?:(?:目前|這次|本次|[^\W\d_]{{1,12}}的)[ \t]*)?'
+    rf'「(?P<topic>{_JSON_FIELD_LABEL})」(?P<link>在|分別在)'
+    rf'(?:「(?P<first_quote>{_OPTION_NAME})」|(?P<first>{_OPTION_NAME}))(?:及|和|與|跟)'
+    rf'(?:「(?P<second_quote>{_OPTION_NAME})」|(?P<second>{_OPTION_NAME}))'
+    r'(?P<count>各(?:開|辦|設|有|做)一[場站組份班件處])(?=[。！？；;\n]|$)')
+_CHOICE_ADDITION = re.compile(
+    rf'[。；;\n]?[ \t]*「(?P<topic>{_JSON_FIELD_LABEL})」(?P<add>(?:本次|這次|本輪)?(?:正式)?(?:增設|新增))'
+    rf'(?:「(?P<quoted>{_OPTION_NAME})」|(?P<bare>{_OPTION_NAME}))'
+    r'(?P<confirmed>[，,][ \t]*(?:已)?正式(?:啟用|生效|列入))(?=[。；;\n]|$)')
+_PAIR_CONFLICT = re.compile(r'取消|停辦|停售|不再(?:開|辦|設)|關閉|改選|我(?:就)?選|就用|'
+                            r'(?:已|先|剛才)(?:選|指定|決定)|前者|後者|'
+                            r'(?:改|換|移)(?:到|去|為|成)\s*[「『]|只剩|第三|增設|另加|再開|撤回.{0,8}(?:場次|站點)')
+_PAIR_EXAMPLE = re.compile(r'假設|假如|舉例|例如|範例|提案|只是建議')
+
+
+def _visible_span(text, instruction, match, group):
+    start = len(normalize('NFKC', text[:match.start(group)]))
+    part = normalize('NFKC', match[group])
+    return instruction[start:start + len(part)] == part
+
+
+def _json_object(draft):
+    try:
+        parser = json_documents.Parser(draft, None)
+        obj = parser.parse()
+    except (ValueError, RecursionError):
+        return None
+    return obj if obj.kind == 'object' and parser.space(obj.end) == len(draft) else None
+
+
+def _complete_json_question(question, instruction, draft):
+    matches = [match for match in _JSON_MISSING_QUESTION.finditer(question)
+               if all(_visible_span(question, instruction, match, group) for group in ('add', 'ask'))]
+    if len(matches) != 1:
+        return draft
+    match, = matches
+    key = match['key'] or match['alt']
+    obj = _json_object(draft)
+    if obj is None:
+        return draft
+    fields = dict(obj.children)
+    missing = [name for name, value in obj.children if value.kind == 'null']
+    requested = fields.get(key)
+    if (len(missing) != 1 or requested is None or requested.kind != 'string'
+            or requested.value != missing[0] or missing[0].strip() != missing[0]
+            or not re.fullmatch(_JSON_FIELD_LABEL, missing[0])):
+        return draft
+    replacement = json.dumps(f'請問「{missing[0]}」要填什麼？', ensure_ascii=False)
+    return draft[:requested.start] + replacement + draft[requested.end:]
+
+
+def _verified_choices(question, history):
+    turns = [row for row in history if row['role'] == 'user']
+    if any(row.get('truncated') for row in turns):
+        return None
+    notes = [row['content'] for row in turns]
+    sources = []
+    for index, note in enumerate(notes):
+        for match in _PAIR_SOURCE.finditer(note):
+            title = match['topic']
+            if not re.match(rf'(?:「{re.escape(title)}」|{re.escape(title)})(?:要交接|請交接|請做交接)', question):
+                continue
+            visible = _instruction_text(note, mask_unclosed=True)
+            if not all(_visible_span(note, visible, match, group) for group in ('link', 'count')):
+                continue
+            before = normalize('NFKC', note[:match.start('link')])
+            if _PAIR_EXAMPLE.search(visible[:len(before)]) or any(
+                    match[name] and re.search('[及和與跟]', match[name]) for name in ('first', 'second')):
+                return None
+            first = match['first_quote'] or match['first']
+            second = match['second_quote'] or match['second']
+            sources.append((index, match.end(), title, first, second))
+    if len(sources) != 1:
+        return None
+    index, end, title, first, second = sources[0]
+    if first == second:
+        return None
+    choices = [first, second]
+    for note in (notes[index][end:], *notes[index + 1:]):
+        update = _CHOICE_ADDITION.match(note)
+        if update:
+            visible = _instruction_text(note, mask_unclosed=True)
+            if all(_visible_span(note, visible, update, group) for group in ('add', 'confirmed')):
+                if update['topic'] == title:
+                    option = update['quoted'] or update['bare']
+                    if option in choices or (update['bare'] and re.search('[及和與跟]', option)):
+                        return None
+                    choices.append(option)
+                note = note[update.end():]
+        visible = _instruction_text(note, mask_unclosed=True)
+        if note.strip('「」『』。！？；; \t\n') in choices or _PAIR_CONFLICT.search(visible):
+            return None
+    return choices if all(option not in question for option in choices) else None
+
+
+def _complete_json_choice(question, instruction, draft, history):
+    directive = _JSON_CHOICE_QUESTION.search(question)
+    if not directive or not all(_visible_span(question, instruction, directive, group)
+                                for group in ('condition', 'only', 'ask')):
+        return draft
+    before = len(normalize('NFKC', question[:directive.start('condition')]))
+    if _PAIR_CONFLICT.search(instruction[:before]):
+        return draft
+    count = directive['count']
+    expected_count = int(count) if count.isascii() else _CHOICE_COUNTS[count]
+    choices = _verified_choices(question, history)
+    if choices is None or len(choices) != expected_count:
+        return draft
+    try:
+        value = strict_json(draft)
+    except (ValueError, RecursionError):
+        return draft
+    if not isinstance(value, dict):
+        return draft
+    lists = [field for field in value.values() if isinstance(field, list)]
+    if (len(lists) != 1 or len(lists[0]) != expected_count or not all(isinstance(item, str) for item in lists[0])
+            or set(lists[0]) != set(choices)
+            or any(field is not lists[0] and field not in (None, '待確認') for field in value.values())):
+        return draft
+    key = directive['key'] or directive['alt']
+    labels = '、'.join(f'「{choice}」' for choice in choices[:-1])
+    return json.dumps({key: f'請問你指的是{labels}還是「{choices[-1]}」？'}, ensure_ascii=False, separators=(',', ':'))
+
+
+def _unwrapped_partial_json(question, instruction, draft):
+    fields = _JSON_PARTIAL_FIELDS.search(question)
+    if (not fields or _JSON_WRAPPING.search(instruction)
+            or not all(_visible_span(question, instruction, fields, group) for group in ('partial', 'order', 'ask'))):
+        return draft
+    tasks = [match['name'] for match in _JSON_SINGLE_TASK.finditer(question, 0, fields.start('partial'))
+             if all(_visible_span(question, instruction, match, group) for group in ('lookup', 'scope'))]
+    obj = _json_object(draft)
+    if len(tasks) != 1 or obj is None or len(obj.children) != 1:
+        return draft
+    ((name, nested),) = obj.children
+    if (name != tasks[0] or nested.kind != 'object'
+            or [key for key, _ in nested.children] != [fields['known'], fields['pending']]):
+        return draft
+    (_, known), (_, pending) = nested.children
+    if known.kind not in ('number', 'string') or not known.value or pending.kind != 'string':
+        return draft
+    return draft[nested.start:nested.end] if pending.value.endswith(('？', '?')) else draft
+
+
+def single_line_json(question, draft, *, history=()):
+    """Format valid JSON and complete explicitly requested, verified clarifications."""
+    multiline = '\n' in draft or '\r' in draft
+    if (not multiline and not _JSON_MISSING_QUESTION.search(question) and not _JSON_PARTIAL_FIELDS.search(question)
+            and not (history and _JSON_CHOICE_QUESTION.search(question))):
+        return None
+    instruction = _instruction_text(question, mask_unclosed=True)
+    if not _JSON_LINE_REQUEST.search(instruction) or _KEEP_JSON_LAYOUT.search(instruction):
+        return None
+    revised = _complete_json_question(question, instruction, draft)
+    if history and revised == draft:
+        revised = _complete_json_choice(question, instruction, draft, history)
+    if revised == draft:
+        revised = _unwrapped_partial_json(question, instruction, draft)
+    if not multiline:
+        return revised if revised != draft else None
+    try:
+        value = strict_json(revised, parse_float=str)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(value, (dict, list)):
+        return None
+    return _JSON_STRING_OR_SPACE.sub(lambda token: token[0] if token[0].startswith('"') else '', revised)
+
+
 class DailyLocalEngine:
     """Wrap ordinary local chat; other model jobs and raw evaluations pass through."""
     def __init__(self, engine):
@@ -474,6 +678,10 @@ class DailyLocalEngine:
 
     def describe(self):
         return self.engine.describe()
+
+    @property
+    def model_source_check(self):
+        return getattr(self.engine, 'model_source_check', None)
 
     def answer_raw(self, prompt, cancel=None):
         return self.engine.answer(prompt, cancel)
@@ -510,6 +718,10 @@ class DailyLocalEngine:
         from assistant.prompt_scope import transcription_focus
         if transcription_focus(ctx):
             return draft
+        if not ctx.get('image_inputs'):
+            history = () if ctx.get('context_scope') or ctx['documents'].get('catalog') else ctx.get('recent_conversation', ())
+            if (compact_json := single_line_json(question, draft, history=history)) is not None:
+                return compact_json
         if not ctx.get('image_inputs') and not ctx['documents'].get('catalog'):
             if clarification := preference_codes.clarification(question):
                 return clarification

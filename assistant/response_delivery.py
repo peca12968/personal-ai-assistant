@@ -5,7 +5,7 @@ import re
 import unicodedata
 
 from .acceptance import strict_json
-from . import closing_evidence, confirmed_source_chat, document_partial, pending_choices, project_review, scoped_handoff_reply, web_game, web_game_choice, web_permission_plan, web_tool_task, withdrawn_choice, work_delivery
+from . import closing_evidence, confirmed_source_chat, current_handoff_context, document_partial, historical_handoff_context, pending_choices, project_review, scoped_handoff_reply, web_game, web_game_choice, web_permission_plan, web_tool_task, withdrawn_choice, work_delivery
 
 SCHEMA = 'answer_delivery_v1'
 MAX_TEXT_BYTES = 2 * 1024 * 1024
@@ -160,6 +160,7 @@ def validate(receipt, delivered):
             or receipt['schema'] != SCHEMA or receipt['method'] not in (
                 'daily_format_v1', document_partial.METHOD, pending_choices.CLARIFICATION_METHOD,
                 pending_choices.CONFIRMED_METHOD, confirmed_source_chat.TRANSFER_METHOD, confirmed_source_chat.REPAIR_METHOD,
+                historical_handoff_context.METHOD, current_handoff_context.METHOD,
                 *scoped_handoff_reply.DELIVERY_METHODS, *_TOOLS_BY_METHOD)
             or receipt['raw_sha256'] != digest(receipt['raw_answer'])
             or receipt['delivered_sha256'] != digest(delivered)
@@ -311,6 +312,22 @@ def read_db(db, message_id):
         if (not isinstance(context, dict) or context.get('answer_origin') != 'model'
                 or scoped_handoff_reply.replay_delivery(context, receipt['raw_answer'], receipt['method']) != row[1]):
             raise ValueError('交件整理與保存的輸出格式、補答或模型原答不符。')
+    if receipt['method'] == historical_handoff_context.METHOD:
+        from .local_answer_receipts import load_context
+
+        saved = db.execute('SELECT payload FROM answer_contexts WHERE message_id=?', (message_id,)).fetchone()
+        context = load_context(saved[0]) if saved else None
+        if (not isinstance(context, dict) or context.get('answer_origin') != 'model'
+                or historical_handoff_context.clarify_delivery(context, receipt['raw_answer']) != row[1]):
+            raise ValueError(historical_handoff_context.ERROR)
+    if receipt['method'] == current_handoff_context.METHOD:
+        from .local_answer_receipts import load_context
+
+        saved = db.execute('SELECT payload FROM answer_contexts WHERE message_id=?', (message_id,)).fetchone()
+        context = load_context(saved[0]) if saved else None
+        if not isinstance(context, dict):
+            raise ValueError(current_handoff_context.ERROR)
+        current_handoff_context.validate_delivery(context, row[1], receipt, context.get('answer_origin'))
     if receipt['method'] == confirmed_source_chat.REPAIR_METHOD:
         from .local_answer_receipts import load_context
 
@@ -355,6 +372,8 @@ def describe(store, message_id):
             scoped_handoff_reply.CODE_METHOD: '程式依原交件要求，只追問該工作仍缺的編號。',
             scoped_handoff_reply.CODE_FINAL_METHOD: '程式採用模型明確標示的修正後交付說明，保留完整原答供查核。',
             scoped_handoff_reply.FINAL_METHOD: '程式按工作及欄位核對已確認的補答，將它們填入原交件。',
+            historical_handoff_context.METHOD: '程式依保存的舊交付來源補足追問，保留模型原本的其他欄值。',
+            current_handoff_context.METHOD: '交付前按正式原話核對各工作，修正不符的欄值、追問或 JSON 格式。',
             confirmed_source_chat.TRANSFER_METHOD: '程式核對同一對象及文件行，依原文補入遺漏的移轉條件與去處。',
             confirmed_source_chat.REPAIR_METHOD: '模型只判讀補件欄位。程式依保存的原文、已核對欄位與原格式組成交件。',
         }.get(receipt['method'], '這是本機格式整理，沒有重新呼叫模型，不代表模型權重或正確率改善。')

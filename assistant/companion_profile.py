@@ -135,7 +135,20 @@ def _one_turn_tones(text, *, expanded):
     return tones
 
 
-def tone_scope(context, *, expanded=True):
+def saved_setting_read(db, sid, mid):
+    from . import confirmed_answer_read, named_setting_read, web_learning_status
+
+    return db.execute('''SELECT 1 FROM answer_runs r JOIN messages m ON m.id=r.answer_message_id
+                         JOIN answer_contexts c ON c.message_id=m.id
+                         WHERE r.session_id=? AND r.user_message_id=? AND r.status='succeeded'
+                           AND m.session_id=r.session_id AND m.role='assistant'
+                           AND json_extract(r.context_json,'$.response_mode') IN (?,?,?)
+                           AND json_extract(c.payload,'$.response_mode')=json_extract(r.context_json,'$.response_mode')
+                         LIMIT 1''', (sid, mid, confirmed_answer_read.MODE, named_setting_read.MODE,
+                                      web_learning_status.MODE)).fetchone() is not None
+
+
+def tone_scope(context, *, expanded=True, lookup_verified=None):
     """Project explicit one-turn instructions from the current or recent user text."""
     question = context.get('current_request')
     profile = context.get('companion_profile')
@@ -150,20 +163,40 @@ def tone_scope(context, *, expanded=True):
             kind = 'one_turn_v1' if requested == _one_turn_tones(question, expanded=False) else 'one_turn_v2'
             return {'kind': kind, 'tone': requested.pop(), 'revision': profile['revision']}
         return None
-    from .profile_tone_read import matches as is_tone_read
+    from . import confirmed_answer_read, named_setting_read, profile_tone_read, web_learning_status
     history = context.get('recent_conversation', [])
     if not isinstance(history, list) or any(not isinstance(row, dict) for row in history):
         return None
-    previous = next((row for row in reversed(history)
-                     if row.get('role') == 'user' and not (
-                         row.get('truncated') is False and is_tone_read(row.get('content')))), None)
+    previous = None
+    lookups = []
+    for row in reversed(history):
+        if row.get('role') != 'user':
+            continue
+        text = row.get('content')
+        if row.get('truncated') is False and isinstance(text, str):
+            mid = row.get('message_id')
+            if (lookup_verified is not None and type(mid) is int and mid > 0
+                    and (confirmed_answer_read.personal_settings_read(text) or named_setting_read.lookup_matches(text)
+                         or web_learning_status.matches(text))
+                    and lookup_verified(mid)):
+                lookups.append(mid)
+                continue
+            if profile_tone_read.matches(text):
+                continue
+        previous = row
+        break
     if (previous and previous.get('truncated') is False and type(previous.get('message_id')) is int
             and previous['message_id'] > 0 and isinstance(previous.get('content'), str)):
         expired = _one_turn_tones(previous['content'], expanded=expanded)
         if len(expired) == 1:
             old = expired == _one_turn_tones(previous['content'], expanded=False)
-            return {'kind': 'profile_after_one_turn_v1' if old else 'profile_after_one_turn_v2', 'tone': tone,
-                    'revision': profile['revision'], 'expired_message_id': previous['message_id']}
+            scope = {'kind': 'profile_after_one_turn_v1' if old else 'profile_after_one_turn_v2', 'tone': tone,
+                     'revision': profile['revision'], 'expired_message_id': previous['message_id']}
+            if lookups:
+                if any(mid <= previous['message_id'] for mid in lookups):
+                    return None
+                scope.update(kind='profile_after_one_turn_v3', lookup_message_ids=list(reversed(lookups)))
+            return scope
 
 
 def checked_tone_scope(context):
@@ -171,10 +204,14 @@ def checked_tone_scope(context):
     if not isinstance(scope, dict) or type(scope.get('revision')) is not int:
         return None
     kind = scope.get('kind')
-    if kind not in ('one_turn_v1', 'one_turn_v2', 'profile_after_one_turn_v1', 'profile_after_one_turn_v2'):
+    if kind not in ('one_turn_v1', 'one_turn_v2', 'profile_after_one_turn_v1', 'profile_after_one_turn_v2',
+                    'profile_after_one_turn_v3'):
         return None
+    ids = scope.get('lookup_message_ids', [])
     if (('expired_message_id' not in scope or type(scope['expired_message_id']) is int)
-            and scope == tone_scope(context, expanded=kind.endswith('_v2'))):
+            and isinstance(ids, list) and all(type(mid) is int for mid in ids)
+            and scope == tone_scope(context, expanded=not kind.endswith('_v1'),
+                                    lookup_verified=ids.__contains__ if kind.endswith('_v3') else None)):
         return scope
 
 
@@ -184,8 +221,9 @@ def tone_guidance(context):
     label = OPTIONS['tone'][scope['tone']]
     if scope['kind'] in ('one_turn_v1', 'one_turn_v2'):
         return f'\n使用者只為這則回覆指定「{label}」。保留本輪的內容和格式要求。'
-    if scope['kind'] == 'profile_after_one_turn_v2':
-        return f'\n單次語氣已結束。本輪語氣預設為「{label}」。沿用仍適用的內容和格式，本輪明示的語氣要求優先。'
+    if scope['kind'] in ('profile_after_one_turn_v2', 'profile_after_one_turn_v3'):
+        lookup_note = '中間的設定查閱僅供核對。' if scope['kind'] == 'profile_after_one_turn_v3' else ''
+        return f'\n單次語氣已結束。本輪語氣預設為「{label}」。{lookup_note}沿用仍適用的內容和格式，本輪明示的語氣要求優先。'
     return f'\n單次語氣已結束。本輪語氣預設為「{label}」，本輪明示優先。'
 
 
@@ -202,13 +240,16 @@ def tone_summary(context):
 def validate_tone_source(db, sid, user_id, context):
     if not (scope := checked_tone_scope(context)):
         raise ValueError('單次語氣與保存的本輪要求或夥伴設定不一致。')
-    if source_id := scope.get('expired_message_id'):
+    ids = [scope['expired_message_id'], *scope.get('lookup_message_ids', [])] if 'expired_message_id' in scope else []
+    for source_id in ids:
         source = next(row for row in context['recent_conversation']
                       if row['role'] == 'user' and row['message_id'] == source_id)
         original = db.execute('''SELECT content FROM messages WHERE session_id=? AND id=? AND id<?
                                 AND role='user' ''', (sid, source_id, user_id)).fetchone()
         if original is None or original[0] != source['content']:
             raise ValueError('已結束的單次語氣與原始訊息不一致。')
+        if source_id != scope['expired_message_id'] and not saved_setting_read(db, sid, source_id):
+            raise ValueError('缺少同一對話中成功完成的設定查閱。')
 
 
 def validate_tone_saved(db, answer_id, context):

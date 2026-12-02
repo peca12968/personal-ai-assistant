@@ -8,13 +8,37 @@ from contextlib import contextmanager
 ORIGIN_FIELD = 'answer_origin'
 USAGE_FIELD = 'answer_token_usage'
 TIMING_FIELD = 'answer_timing'
+PROCESS_DIAGNOSTIC_FIELD = 'answer_process_diagnostic'
+
+CUDA_PROCESS_ERRORS = {
+    'local_workspace_io': '27B 本機暫存或 CUDA 快取準備失敗。',
+    'local_loopback_io': '27B 本機推理連接埠準備失敗。',
+    'local_launch_io': '27B CUDA 推理程序啟動失敗。',
+    'local_loading_io': '27B CUDA 程序載入期間的狀態讀取失敗。',
+    'local_health_http': '27B CUDA 程序的就緒檢查收到非預期的 HTTP 狀態。',
+    'local_health_invalid': '27B CUDA 程序的就緒回應格式不符。',
+    'local_start_failed': '27B CUDA 程序在完成載入前已退出。',
+    'local_runtime_io': '27B CUDA 程序在載入後發生讀寫錯誤。',
+    'local_cleanup_io': '27B CUDA 程序結束或資源清理核對失敗。',
+}
+_PROCESS_CODE_LABELS = {'windows': 'Windows 錯誤碼', 'errno': '系統 errno', 'exit': '程序結束碼',
+                        'http': 'HTTP 狀態碼'}
+_STARTUP_REPORTS = {'model_short_read': '推理程序回報，模型檔案在讀完前提早結束。',
+                    'cuda_allocation': '推理程序回報，CUDA 裝置記憶體配置失敗。',
+                    'context_init': '推理程序回報，初始化推理環境失敗。'}
 
 
 def checked_token_usage(value):
-    if (isinstance(value, dict) and set(value) == {'input_tokens', 'output_tokens', 'model_calls'}
-            and all(type(count) is int and 0 < count <= 2**53 - 1 for count in value.values())):
-        return value
-    return None
+    fields = ('input_tokens', 'output_tokens', 'model_calls')
+    if (not isinstance(value, dict) or not set(fields) <= value.keys() <= {*fields, 'initial_input_tokens'}
+            or any(type(value[key]) is not int or not 0 < value[key] < 2**53 for key in fields)):
+        return None
+    if 'initial_input_tokens' in value:
+        initial = value['initial_input_tokens']
+        if (value['model_calls'] != 1 or type(initial) is not int
+                or not value['input_tokens'] <= initial < 2**53):
+            return {key: value[key] for key in fields}
+    return value
 
 
 def checked_timing(value):
@@ -27,10 +51,14 @@ def checked_timing(value):
     if type(total) is not int or not 0 <= total < 2**53 or not isinstance(stages, list) or not 2 <= len(stages) <= 64:
         return None
     known = CHAT_STAGES | {'queued'}
+    stage_fields = {'stage', 'elapsed_ms'}
     for row in stages:
-        if (not isinstance(row, dict) or set(row) != {'stage', 'elapsed_ms'}
+        if (not isinstance(row, dict) or not stage_fields <= row.keys() <= stage_fields | {'load_percent'}
                 or not isinstance(row['stage'], str) or row['stage'] not in known
                 or type(row['elapsed_ms']) is not int or not 0 <= row['elapsed_ms'] <= total):
+            return None
+        if 'load_percent' in row and (row['stage'] != 'chat_loading' or type(row['load_percent']) is not int
+                                     or not 1 <= row['load_percent'] <= 100):
             return None
     if stages[0]['stage'] != 'queued' or sum(row['elapsed_ms'] for row in stages) != total:
         return None
@@ -53,6 +81,7 @@ ERROR_LABELS = {
     'calculation_invalid': '本機精確計算的算式、範圍或輸出要求不符，沒有保存完成答案；未呼叫模型。請修正算式或要求後重新提問。',
     'document_calculation_invalid': '本機文件計算的來源或算式核對失敗，沒有保存完成答案。',
     'confirmed_feedback_changed': '作答期間的確認資料有變動。重試時會讀取目前的資料。',
+    'local_adapter_source_changed': '作答期間使用的 LoRA 確認來源已變更或無法核對。請選用有效模型，再重試原問題。',
     'confirmed_source_table_format': '回覆未符合指定的 Markdown 表格格式。可按重試保留原問題及來源。',
     'confirmed_source_table_value': '表格的確認代碼或待確認狀態與來源不符。可按重試。',
     'confirmed_source_table_citation_rows': '表格的引用未放在原文對應的對象。可按重試。',
@@ -74,7 +103,39 @@ ERROR_LABELS = {
     'invalid_input': '推理輸入格式無效。',
     'owner_lost': '先前本機流程已沒有工作鎖，且未保存完成狀態；可能曾中斷，雲端請求是否結束未確認。',
     'unexpected_error': '回答流程發生未分類錯誤，沒有保存完成答案。',
+    **CUDA_PROCESS_ERRORS,
 }
+
+
+def checked_process_diagnostic(code, value):
+    if code not in CUDA_PROCESS_ERRORS or code == 'local_health_invalid' or not isinstance(value, dict):
+        return None
+    kind = value.get('kind')
+    if code == 'local_health_http':
+        number = value.get('number')
+        return (value if kind == 'http' and set(value) == {'kind', 'number'} and type(number) is int
+                and 100 <= number <= 599 and number not in (200, 503) else None)
+    if kind == 'timeout' and code != 'local_start_failed' and set(value) == {'kind'}:
+        return value
+    if type(number := value.get('number')) is not int:
+        return None
+    if code == 'local_start_failed':
+        fields = {'kind', 'number'}
+        report = value.get('report')
+        valid_report = (set(value) == fields or (set(value) == fields | {'report'}
+                        and isinstance(report, str) and report in _STARTUP_REPORTS))
+        return value if valid_report and kind == 'exit' and -(2**31) <= number < 2**32 else None
+    return value if set(value) == {'kind', 'number'} and kind in ('windows', 'errno') and 0 < number < 2**32 else None
+
+
+def failure_explanation(code, diagnostic=None):
+    explanation = ERROR_LABELS.get(code, ERROR_LABELS['unexpected_error'])
+    if (detail := checked_process_diagnostic(code, diagnostic)) is None:
+        return explanation
+    if detail['kind'] == 'timeout':
+        return explanation + '作業逾時。'
+    report = _STARTUP_REPORTS.get(detail.get('report'), '')
+    return f'{explanation}{_PROCESS_CODE_LABELS[detail["kind"]]} {detail["number"]}。{report}'
 
 
 class LeaseBusy(RuntimeError):
@@ -89,6 +150,14 @@ class ConfirmedFeedbackChanged(ValueError):
     code = 'confirmed_feedback_changed'
 
     def __init__(self):
+        super().__init__(ERROR_LABELS[self.code])
+
+
+class AdapterSourceChanged(ValueError):
+    code = 'local_adapter_source_changed'
+
+    def __init__(self, *, source_state=None):
+        self.source_state = source_state
         super().__init__(ERROR_LABELS[self.code])
 
 
@@ -171,18 +240,23 @@ def retry_snapshot(db, sid):
         context = None
     if isinstance(context, dict) and (timing := checked_timing(context.get(TIMING_FIELD))) is not None:
         target.update(timing=timing, timing_selection=context.get('engine_selection'))
-    from . import confirmed_answer_read, confirmed_source_chat, current_chat_field, current_line_delivery, personal_format_delivery, permission_revision, resource_planning, scoped_handoff_table, web_plan
+    if isinstance(context, dict) and (detail := checked_process_diagnostic(
+            target['error_code'], context.get(PROCESS_DIAGNOSTIC_FIELD))) is not None:
+        target['process_diagnostic'] = detail
+    from . import confirmed_answer_read, confirmed_source_chat, current_chat_field, current_handoff_context, current_handoff_reply, current_line_delivery, personal_format_delivery, numbered_handoff, permission_revision, resource_planning, scoped_handoff_table, web_plan
     if isinstance(context, dict):
-        for tool in (resource_planning, permission_revision):
+        for tool in (resource_planning, permission_revision, numbered_handoff):
             if context.get('response_mode') == tool.MODE:
                 target[tool.FIELD] = context.get(tool.FIELD)
     if isinstance(context, dict) and context.get(scoped_handoff_table.FIELD) is True:
         target[scoped_handoff_table.FIELD] = True
     if isinstance(context, dict) and context.get('response_mode') == confirmed_answer_read.MODE:
         plan = context.get(confirmed_answer_read.FIELD)
+        if isinstance(plan, dict) and plan.get('policy') == current_handoff_context.LOCAL_POLICY:
+            target['paired_handoff_opening'] = True
         if isinstance(plan, dict) and type(plan.get('parent')) is int:
             target['named_confirmation_parent'] = plan['parent']
-        if isinstance(plan, dict) and plan.get('policy') in current_chat_field.UPDATE_POLICIES:
+        if isinstance(plan, dict) and plan.get('policy') in (*current_chat_field.REPLY_POLICIES, current_handoff_reply.POLICY):
             binding = plan.get('anchor')
             if isinstance(binding, dict) and type(binding.get('answer')) is int:
                 target['current_field_reply_parent'] = binding['answer']
@@ -204,7 +278,7 @@ def retry_snapshot(db, sid):
 
 def begin(store, sid, run_id, question, context, retry=None, draft=None, *, confirmed_source_parent=None,
           require_document_prose=False, require_local_document=False, repair_upload=None):
-    from . import closing_evidence, permission_revision, resource_planning
+    from . import closing_evidence, numbered_handoff, permission_revision, resource_planning
     from .chat_history import assert_active
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -215,7 +289,7 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
             from .image_inputs import check_references
             check_references(db, sid, context['image_inputs'], historical=retry is not None)
         from . import approval_ledger, confirmed_answer_read, confirmed_json_delivery, document_calculation, document_chat_compare, document_line_copy, named_setting_read, previous_reply, profile_tone_read, setting_followup, web_answer_read
-        from . import chat_message_compare, confirmed_source_chat, github_change_diff, github_followup, mixed_trial, web_game_revision, web_plan, web_tool_continue
+        from . import chat_message_compare, confirmed_source_chat, github_change_diff, github_followup, mixed_trial, web_capabilities, web_game_revision, web_plan, web_tool_continue
         if context.get('response_mode') == profile_tone_read.MODE:
             context[profile_tone_read.FIELD] = profile_tone_read.capture(db, question)
         goals = context.get('autonomous_goals', {})
@@ -261,8 +335,23 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
         if context.get('response_mode') == setting_followup.MODE:
             expected = context.get(setting_followup.FIELD, {}).get('expected_parent')
             context[setting_followup.FIELD] = setting_followup.capture(db, sid, question, before=uid, expected_parent=expected)
+        if context.get('response_mode') == web_capabilities.MODE:
+            plan = context[web_capabilities.FIELD]
+            if retry:
+                initial = json.loads(latest['context_json'])
+                old_plan = initial.get(web_capabilities.FIELD)
+                if (initial.get('response_mode') == web_capabilities.MODE and isinstance(old_plan, dict)
+                        and 'parent' in old_plan and old_plan['parent'] != plan.get('parent')):
+                    raise RetryConflict(web_capabilities.COST_SOURCE_CHANGED)
+            web_capabilities.validate_origin(db, sid, uid, plan)
         if context.get('response_mode') == web_answer_read.MODE:
-            context[web_answer_read.FIELD] = web_answer_read.capture(db, sid, uid, question)
+            field = web_answer_read.FIELD
+            plan = web_answer_read.capture(db, sid, uid, question)
+            if web_answer_read.pinned_request(question):
+                previous = json.loads(latest['context_json']).get(field) if retry else context.get(field)
+                if plan != context.get(field) or plan != previous:
+                    raise RetryConflict(web_answer_read.ERROR)
+            context[field] = plan
         if context.get('response_mode') == web_game_revision.MODE:
             context[web_game_revision.FIELD] = web_game_revision.capture(db, sid, question, before=uid)
         if context.get('response_mode') == github_followup.MODE:
@@ -273,6 +362,13 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
             web_tool_continue.validate_origin(db, sid, uid, context[field])
         if previous_reply.active(context):
             field = previous_reply.source_field(context)
+            if retry and field == previous_reply.LINES_FIELD:
+                key = previous_reply.LINE_POLICY_FIELD
+                previous = json.loads(latest['context_json'])
+                if key in previous:
+                    context[key] = previous[key]
+                else:
+                    context.pop(key, None)
             source = previous_reply.capture_scope(db, sid, uid, context)
             if retry and field == previous_reply.LINES_FIELD and context.get(field) != source:
                 raise ValueError('重試所指的訊息原文已變更，請重新指定。')
@@ -280,16 +376,19 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
         if context.get('response_mode') == previous_reply.COPY_MODE:
             context[previous_reply.COPY_FIELD] = previous_reply.capture_copy(db, sid, uid, question)
         if context.get('response_mode') in (previous_reply.NUMBERED_COPY_MODE, chat_message_compare.MODE):
+            previous = json.loads(latest['context_json']) if retry else None
             if context['response_mode'] == chat_message_compare.MODE:
                 field = chat_message_compare.FIELD
                 plan = chat_message_compare.capture(db, sid, uid, question)
             else:
                 field = previous_reply.NUMBERED_COPY_FIELD
-                plan = previous_reply.capture_numbered_copy(db, sid, uid, question)
+                if isinstance(previous, dict) and isinstance(saved := previous.get(field), dict):
+                    plan = previous_reply.capture_numbered_copy(
+                        db, sid, uid, question, line_policy=saved.get(previous_reply.LINE_POLICY_FIELD))
+                else:
+                    plan = previous_reply.capture_numbered_copy(db, sid, uid, question)
             if retry:
-                previous = db.execute('SELECT context_json FROM answer_runs WHERE id=?', (retry['id'],)).fetchone()
-                saved_plan = json.loads(previous[0]) if previous is not None else None
-                if not isinstance(saved_plan, dict) or saved_plan.get(field) != plan:
+                if not isinstance(previous, dict) or previous.get(field) != plan:
                     raise ValueError('重試所指的訊息原文已變更或無法核對，請重新指定。')
             context[field] = plan
         if context.get('response_mode') == confirmed_answer_read.MODE:
@@ -312,8 +411,9 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
                         or (plan.get('anchor') or {}).get('answer') != schedule_parent):
                     raise ValueError(schedule_intent.SOURCE_CHANGED)
             if (field_parent := requested.get('current_field_parent')) is not None:
-                from . import current_chat_field
-                if (plan is None or plan['policy'] not in (current_chat_field.FOLLOWUP_POLICY, *current_chat_field.UPDATE_POLICIES)
+                from . import current_chat_field, current_handoff_reply
+                if (plan is None or plan['policy'] not in (current_chat_field.FOLLOWUP_POLICY, *current_chat_field.REPLY_POLICIES,
+                                                          current_handoff_reply.POLICY)
                         or plan['anchor']['answer'] != field_parent):
                     raise ValueError(current_chat_field.PARENT_CHANGED)
             if (line_parent := requested.get('line_choice_parent')) is not None:
@@ -321,6 +421,11 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
                 if (plan is None or plan['policy'] not in current_line_delivery.REPLY_POLICIES
                         or plan['choice_question_id'] != line_parent):
                     raise ValueError(current_line_delivery.PARENT_CHANGED)
+            if retry and retry.get('paired_handoff_opening'):
+                previous = json.loads(latest['context_json']).get(confirmed_answer_read.FIELD)
+                if plan != previous:
+                    from . import current_handoff_context
+                    raise RetryConflict(current_handoff_context.ERROR)
             if plan is None:
                 if parent is not None:
                     raise ValueError(confirmed_answer_read.NAMED_PARENT_CHANGED)
@@ -355,7 +460,7 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
             parent = context[confirmed_json_delivery.FIELD]['parent']
             plan = confirmed_json_delivery.capture(db, sid, question, uid, expected_parent=parent)
             context.update({confirmed_json_delivery.FIELD: plan, 'documents': plan['documents']})
-        continuations = {tool.MODE: tool for tool in (resource_planning, permission_revision)}
+        continuations = {tool.MODE: tool for tool in (resource_planning, permission_revision, numbered_handoff)}
         if tool := continuations.get(context.get('response_mode')):
             field = tool.FIELD
             original = context[field]
@@ -419,12 +524,19 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
         from .companion_profile import TONE_SCOPE, validate_tone_source
         if TONE_SCOPE in context:
             validate_tone_source(db, sid, uid, context)
-        from . import named_topics, scoped_handoff_reply, scoped_handoff_table, scoped_named_topics, work_delivery
+        from . import current_handoff_context, historical_handoff_context, named_topics, scoped_handoff_reply, scoped_handoff_table, scoped_named_topics, work_delivery
         if retry:
             previous = json.loads(latest['context_json'])
             field = scoped_handoff_reply.FIELD
             if isinstance(previous, dict) and field in previous and previous[field] != context.get(field):
                 raise RetryConflict('重試所需的交件來源或補答已變更，請核對後重新送出。')
+            for handoff in (historical_handoff_context, current_handoff_context):
+                field = handoff.FIELD
+                if isinstance(previous, dict) and field in previous and previous[field] != context.get(field):
+                    raise RetryConflict(handoff.ERROR)
+            field = current_handoff_context.CHECK_FIELD
+            if isinstance(previous, dict) and field in previous and previous[field] != context.get(field):
+                raise RetryConflict(current_handoff_context.ERROR)
             if (isinstance(previous, dict) and work_delivery.LOCAL_PARENT in previous
                     and previous[work_delivery.LOCAL_PARENT] != context.get(work_delivery.LOCAL_PARENT)):
                 raise RetryConflict(work_delivery.PARENT_CHANGED)
@@ -436,6 +548,10 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
             scoped_handoff_reply.validate_origin(db, sid, uid, context)
         if scoped_handoff_table.FIELD in context:
             scoped_handoff_table.validate_origin(db, sid, uid, context)
+        if historical_handoff_context.FIELD in context:
+            historical_handoff_context.validate_origin(db, sid, uid, context)
+        if current_handoff_context.FIELD in context or current_handoff_context.CHECK_FIELD in context:
+            current_handoff_context.validate_origin(db, sid, uid, context)
         work_delivery.check_local_parent(db, context, sid, uid)
         if {'待釐清欄位', '正式欄位'}.intersection(context.get('decision_sources', {})):
             from .response_delivery import check_clarification_history
@@ -446,7 +562,7 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
 
 
 def finish(store, run_id, answer, context, checks, *, delivery=None, origin=None, usage=None, timing=None,
-           check_scoped_feedback=False):
+           check_scoped_feedback=False, model_source_check=None):
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute("SELECT session_id,user_message_id FROM answer_runs WHERE id=? AND status='running'",
@@ -463,8 +579,8 @@ def finish(store, run_id, answer, context, checks, *, delivery=None, origin=None
                     or form_choices.capture(store, db, row['session_id'], question, row['user_message_id']) != choice
                     or answer != form_choices.output(choice)):
                 raise ValueError('舊值選擇來源已變更，沒有另存答案。')
-        from . import named_topics, permission_revision, resource_planning, scoped_handoff_reply, scoped_handoff_table, scoped_named_topics
-        continuations = {tool.MODE: tool for tool in (resource_planning, permission_revision)}
+        from . import current_handoff_context, historical_handoff_context, named_topics, numbered_handoff, permission_revision, resource_planning, scoped_handoff_reply, scoped_handoff_table, scoped_named_topics
+        continuations = {tool.MODE: tool for tool in (resource_planning, permission_revision, numbered_handoff)}
         if tool := continuations.get(context.get('response_mode')):
             field = tool.FIELD
             initial = json.loads(db.execute('SELECT context_json FROM answer_runs WHERE id=?', (run_id,)).fetchone()[0])
@@ -482,6 +598,24 @@ def finish(store, run_id, answer, context, checks, *, delivery=None, origin=None
                 raise ValueError(named_topics.SOURCE_CHANGED)
         if scoped_named_topics.FIELD in context:
             scoped_named_topics.validate_origin(db, row['session_id'], row['user_message_id'], context)
+        if historical_handoff_context.FIELD in context:
+            historical_handoff_context.validate_origin(db, row['session_id'], row['user_message_id'], context)
+        current_handoff_fields = (current_handoff_context.FIELD, current_handoff_context.CHECK_FIELD)
+        if any(field in context for field in current_handoff_fields):
+            initial = json.loads(db.execute('SELECT context_json FROM answer_runs WHERE id=?', (run_id,)).fetchone()[0])
+            latest_user = db.execute('''SELECT MAX(id) FROM messages WHERE session_id=? AND role='user'
+                                        AND id NOT IN (SELECT message_id FROM local_memory_messages)''',
+                                     (row['session_id'],)).fetchone()[0]
+            if (any(initial.get(field) != context.get(field) for field in current_handoff_fields)
+                    or latest_user != row['user_message_id']):
+                raise ValueError(current_handoff_context.ERROR)
+            current_handoff_context.validate_origin(db, row['session_id'], row['user_message_id'], context)
+        if (current_handoff_context.CHECK_FIELD in context
+                or (delivery and delivery['method'] == current_handoff_context.METHOD)):
+            current_handoff_context.validate_delivery(context, answer, delivery, origin)
+        if delivery and delivery['method'] == historical_handoff_context.METHOD and (
+                origin != 'model' or historical_handoff_context.clarify_delivery(context, delivery['raw_answer']) != answer):
+            raise ValueError(historical_handoff_context.ERROR)
         if scoped_handoff_reply.FIELD in context:
             scoped_handoff_reply.validate_origin(db, row['session_id'], row['user_message_id'], context)
             if (expected := scoped_handoff_reply.next_question(context)) is not None and (
@@ -501,7 +635,8 @@ def finish(store, run_id, answer, context, checks, *, delivery=None, origin=None
         if origin == 'model' and scoped_handoff_reply.FIELD in context and scoped_handoff_reply.invalid_final_output(context, answer):
             raise HandoffDeliveryIncomplete()
         from . import approval_ledger, confirmed_answer_read, confirmed_json_delivery, document_chat_compare, document_line_copy, named_setting_read, previous_reply, setting_followup, web_answer_read
-        from . import chat_message_compare, confirmed_source_chat, github_change, github_change_diff, github_followup, web_game_revision, web_plan, web_tool_continue
+        from . import chat_message_compare, confirmed_source_chat, github_change, github_change_diff, github_followup, web_capabilities, web_game_revision, web_plan, web_tool_continue
+        from . import web_ability_review, web_learning_status
         from .response_delivery import SCOPED_TOOLS, check_scoped_tool
         if (tool := SCOPED_TOOLS.get(context.get('context_scope'))) is not None:
             source = db.execute('''SELECT r.context_json,q.content FROM answer_runs r
@@ -553,6 +688,24 @@ def finish(store, run_id, answer, context, checks, *, delivery=None, origin=None
             if (origin != 'local_tool' or initial.get(field) != plan or checks or usage is not None or delivery is not None):
                 raise ValueError('具名助理設定與當時保存的來源不符。')
             tool.validate_origin(db, row['session_id'], row['user_message_id'], plan)
+        if context.get('response_mode') == web_capabilities.MODE:
+            receipt = web_capabilities.validate(context[web_capabilities.FIELD], answer, context['current_request'])
+            web_capabilities.validate_origin(db, row['session_id'], row['user_message_id'], receipt['plan'])
+        if (context.get('response_mode') == web_learning_status.MODE
+                and web_learning_status.correction_target(context['current_request']) is not None):
+            field = web_learning_status.FIELD
+            plan = web_learning_status.validate(context[field], answer, context['current_request'])['plan']
+            initial = json.loads(db.execute('SELECT context_json FROM answer_runs WHERE id=?', (run_id,)).fetchone()[0])
+            if (origin != 'local_tool' or initial.get(field) != plan or checks or usage is not None or delivery is not None):
+                raise ValueError('這筆更正的學習查閱與原提問不符。')
+            web_learning_status.validate_origin(db, row['session_id'], row['user_message_id'], plan, historical=False, store=store)
+        if context.get('response_mode') == web_ability_review.MODE:
+            field = web_ability_review.FIELD
+            plan = web_ability_review.validate(context[field], answer, context['current_request'])['plan']
+            initial = json.loads(db.execute('SELECT context_json FROM answer_runs WHERE id=?', (run_id,)).fetchone()[0])
+            if (origin != 'local_tool' or initial.get(field) != plan or checks or usage is not None or delivery is not None):
+                raise ValueError(web_ability_review.SOURCE_CHANGED)
+            web_ability_review.validate_origin(db, row['session_id'], row['user_message_id'], plan, historical=False)
         if context.get('response_mode') == web_answer_read.MODE:
             receipt = web_answer_read.validate(context[web_answer_read.FIELD], answer, context['current_request'])
             web_answer_read.validate_origin(db, row['session_id'], row['user_message_id'], receipt['plan'])
@@ -669,6 +822,8 @@ def finish(store, run_id, answer, context, checks, *, delivery=None, origin=None
                 raise ValueError('交付所需的對話已變更，沒有另存答案。')
             check_clarification_history(db, context, row['session_id'], row['user_message_id'])
             work_delivery.check_local_parent(db, context, row['session_id'], row['user_message_id'])
+        if model_source_check is not None:
+            model_source_check(store, db, context.get('engine_selection'))
         mid = db.execute("INSERT INTO messages(session_id,role,content) VALUES(?,'assistant',?)", (row['session_id'], answer)).lastrowid
         saved_context = {**context, ORIGIN_FIELD: origin} if origin is not None else context
         if origin == 'model' and (metrics := checked_token_usage(usage)) is not None:
@@ -684,16 +839,20 @@ def finish(store, run_id, answer, context, checks, *, delivery=None, origin=None
     return mid
 
 
-def fail(store, run_id, code, *, timing=None):
+def fail(store, run_id, code, *, timing=None, process_diagnostic=None):
     code = code if code in ERROR_LABELS and code != 'owner_lost' else 'unexpected_error'
-    timing = checked_timing(timing)
-    recorded = json.dumps(timing, ensure_ascii=False) if timing is not None else None
+    details = {}
+    if (timing := checked_timing(timing)) is not None:
+        details[TIMING_FIELD] = timing
+    if (process_diagnostic := checked_process_diagnostic(code, process_diagnostic)) is not None:
+        details[PROCESS_DIAGNOSTIC_FIELD] = process_diagnostic
+    recorded = json.dumps(details, ensure_ascii=False) if details else None
     with store.connect() as db:
         db.execute('''UPDATE answer_runs SET status=?,error_code=?,finished_at=CURRENT_TIMESTAMP,
                          context_json=CASE WHEN ? IS NULL OR NOT json_valid(context_json)
-                                           THEN context_json ELSE json_set(context_json, ?, json(?)) END
+                                           THEN context_json ELSE json_patch(context_json, ?) END
                       WHERE id=? AND status='running' ''',
-                   ('cancelled' if code == 'cancelled' else 'failed', code, recorded, '$.' + TIMING_FIELD, recorded, run_id))
+                   ('cancelled' if code == 'cancelled' else 'failed', code, recorded, recorded, run_id))
 
 
 def context_status(store, sid, *, since=0):

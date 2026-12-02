@@ -24,12 +24,14 @@ from . import document_handoff, document_handoff_choice
 from . import work_delivery
 from . import batch_choice_read
 from . import confirmed_delivery_versions
-from . import approval_ledger, approval_replenishment, permission_revision, resource_planning
+from . import approval_ledger, approval_replenishment, numbered_handoff, permission_revision, resource_planning
 from . import scoped_handoff_reply, scoped_handoff_table, scoped_named_topics
+from . import current_handoff_context, current_handoff_reply, paired_handoff_export
 from . import current_chat_field, schedule_add, schedule_confirmation, schedule_intent, schedule_lookup, schedule_updates, schedule_versions
 from . import current_line_delivery, personal_format_delivery
 from . import chat_calculation, closing_evidence, companion_profile, literal_request_v3, confirmed_answer_read, confirmed_field_reference, confirmed_json_delivery, confirmed_source_chat, document_calculation, document_chat_compare, document_line_copy, document_lines, document_table, mixed_trial, previous_reply, web_answer_read
-from . import named_setting_read, profile_tone_read, project_history, project_review, project_source, setting_followup, web_capabilities, web_exact_tools, web_game, web_learning_status, web_tool_continue, web_tool_task
+from . import literal_request_v4
+from . import named_setting_read, profile_tone_read, project_history, project_review, project_source, setting_followup, web_ability_review, web_capabilities, web_exact_tools, web_game, web_learning_status, web_tool_continue, web_tool_task
 from . import chat_message_compare, github_change, github_change_diff, github_followup, github_public, github_review, github_source, project_sync, web_game_choice, web_game_export, web_game_revision
 from .companion_profile import tone_summary
 from .documents import MAX_FILE_BYTES
@@ -40,12 +42,13 @@ from .local_models import read_json
 from .owned_process import windows_process
 from .previous_reply import COPY_MODE as PREVIOUS_ANSWER_COPY_MODE
 from .qwen27_engine import (ALIAS, CONTEXT, Q8_ALIAS, Q8_CONTEXT, REPLY_TOKENS, WEB_QUICK_REPLY,
-                            Qwen27Engine, possible_short_web_reply, q8_assets_ready)
+                            Qwen27Engine, engine_description, possible_short_web_reply, q8_assets_ready)
 from .store import Store
 from .web_answer_read import MODE as WEB_ANSWER_READ_MODE
 from scripts.daily_delivery import WebChatEngine
 from scripts.daily_expenses import DailyAssistant
-from scripts.learning.runtime import LOCAL_LOOKUP, ModelPowerRequired, WebModelTask, report_chat_stage, require_web_model
+from scripts.learning.runtime import (CHAT_INPUT_BUDGET_STAGES, LOCAL_LOOKUP, ModelPowerRequired, WebModelTask,
+                                      report_chat_stage, require_web_model)
 
 
 STATIC = Path(__file__).parent / 'web_chat'
@@ -63,7 +66,7 @@ NON_MODEL_REPLIES = {'local_memory', 'local_calculation', 'local_document_calcul
                      confirmed_answer_read.MODE, confirmed_json_delivery.MODE, document_line_copy.MODE, document_chat_compare.MODE,
                      project_history.MODE, project_source.MODE, github_public.MODE, github_source.MODE, project_sync.MODE,
                      github_review.MODE, github_change.MODE, github_change_diff.MODE, github_followup.MODE,
-                     web_capabilities.MODE, web_exact_tools.MODE, web_learning_status.MODE, *web_tool_continue.FIELDS,
+                     web_capabilities.MODE, web_exact_tools.MODE, web_learning_status.MODE, web_ability_review.MODE, *web_tool_continue.FIELDS,
                      web_game.MODE, web_game_revision.MODE}
 MODEL_4B = 'qwen3-4b-bf16'
 MODEL_OPTIONS = {
@@ -81,7 +84,7 @@ class CorrectionConflict(ValueError):
 
 
 def learning_batch_request(body):
-    if set(body) - {'second_holdout', 'retention', 'reuse_baseline', 'reuse_controls'} != {'selection', 'holdout'}:
+    if set(body) - {'second_holdout', 'retention', 'reuse_baseline', 'reuse_controls', 'continue_from'} != {'selection', 'holdout'}:
         raise ValueError('請選擇已確認的更正並提供完整的驗收問答。')
     return body
 
@@ -113,13 +116,15 @@ def is_local_chat_lookup(question, *, store=None, sid=None, before=2**63 - 1):
                                               or confirmed_json_delivery.request(question.strip()) is not None
                                               or work_delivery.matches_json_request(question)
                                               or web_answer_read.matches(question)
+                                              or web_answer_read.pinned_request(question)
                                               or profile_tone_read.matches(question.strip())
                                               or named_setting_read.matches(question.strip())
                                               or setting_followup.accepts(store, sid, question.strip(), before)
                                               or literal_request_v3.parse(question)
+                                              or literal_request_v4.parse(question)
                                               or batch_choice_read.lookup(question.strip())
-                                              or previous_reply.numbered_copy_target(question)
-                                              or chat_message_compare.matches(question)
+                                              or previous_reply.numbered_copy_matches(question, store=store, sid=sid, before=before)
+                                              or chat_message_compare.matches(question, store=store, sid=sid, before=before)
                                               or approval_ledger.matches(question.strip())
                                               or document_line_copy.parse(question)
                                               or document_chat_compare.matches(question)
@@ -136,6 +141,8 @@ def is_local_chat_lookup(question, *, store=None, sid=None, before=2**63 - 1):
                                               or project_sync.matches(question)
                                               or project_source.requested_source(question)
                                               or web_capabilities.requested_topic(question) or web_learning_status.matches(question)
+                                              or web_ability_review.references(question) is not None
+                                              or web_capabilities.accepts_cost_followup(store, sid, question, before)
                                               or web_exact_tools.plan(question)
                                               or web_game.plan(question)
                                               or web_game_revision.parse(question))
@@ -207,6 +214,12 @@ def answer_source(context, *, message_id=None):
             return {'label': '工作狀態核對', 'detail': zero}
         if context.get('response_mode') == permission_revision.MODE:
             return {'label': '本機許可更新', 'detail': '本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
+        if context.get('response_mode') == numbered_handoff.MODE:
+            plan = context[numbered_handoff.FIELD]['plan']
+            source = plan['source']
+            return {'label': '本機交接核對', 'detail': (
+                f'原單 · 訊息 #{source["original"]}\n適用確認 · 訊息 #{source["decision"]}\n'
+                '本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens')}
         if context.get('response_mode') == resource_planning.MODE:
             details = ['本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens']
             plan = context[resource_planning.FIELD]['plan']
@@ -308,7 +321,9 @@ def answer_source(context, *, message_id=None):
             if type(message_id) is int and isinstance(receipt, dict) and receipt.get('schema') == document_calculation.SCENARIO_RECEIPT:
                 detail += f'\n可輸入「接續文件試算 #{message_id}，試算值改為 數值 單位。」'
                 detail += f'\n亦可輸入「沿用文件試算 #{message_id}，核對正式更正與一次試算。」後另起一行填寫原話。'
-            if type(message_id) is int and isinstance(receipt, dict) and receipt.get('schema') in (mixed_trial.RECEIPT, mixed_trial.FOLLOWUP_RECEIPT):
+            if (type(message_id) is int and isinstance(receipt, dict)
+                    and (receipt.get('schema') == mixed_trial.RECEIPT
+                         or (receipt.get('schema') in document_calculation.FORMAL_FOLLOWUP_RECEIPTS and 'formal_values' in receipt))):
                 detail += f'\n正式結果 #{message_id}'
                 base = receipt['plan']['base']
                 pending = [index for index, value in enumerate(receipt.get('formal_values', ())) if value is None]
@@ -319,6 +334,8 @@ def answer_source(context, *, message_id=None):
                         detail += '\n若這是上一則答覆，可直接回「待補的那欄填上 數值 單位。」'
                 else:
                     detail += f'\n可輸入「沿用正式結果 #{message_id}，若{field}改為 數值 單位，只做一次試算。」'
+                if receipt.get('trial_result'):
+                    detail += f'\n可輸入「只查正式結果 #{message_id} 當時的一次試算。」'
             return {'label': label, 'detail': detail}
         if context.get('response_mode') == previous_reply.NUMBERED_COPY_MODE:
             return {'label': '本機訊息逐字查閱', 'detail': '本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
@@ -326,7 +343,24 @@ def answer_source(context, *, message_id=None):
             detail = '本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'
             if message_id is not None:
                 detail += f'\n比較回答 #{message_id}'
-            return {'label': '本機訊息逐行比較', 'detail': detail}
+            receipt = context.get(chat_message_compare.FIELD)
+            plan = receipt.get('plan') if isinstance(receipt, dict) else None
+            from . import historical_handoff_selection
+            if isinstance(plan, dict) and plan.get('schema') in historical_handoff_selection.SCHEMAS:
+                if chosen := plan.get('chosen'):
+                    detail += ''.join(f'\n{choice} · 採用的舊回覆訊息 #{source["message_id"]}'
+                                      for choice, source in chosen.items())
+                elif source := plan.get('source'):
+                    detail += f'\n採用的舊回覆訊息 #{source["message_id"]}'
+                if current := plan.get('current'):
+                    if current.get('source') is not None:
+                        current_label = {'found': '現行定案來源', 'withdrawn': '撤回來源'}.get(
+                            current['state'], '現行欄位紀錄')
+                        detail += f'\n{current_label}訊息 #{current["source"]}'
+                return {'label': '本機舊交付接續', 'detail': detail}
+            label = ('本機舊交付比較' if isinstance(plan, dict) and plan.get('schema') in chat_message_compare.HISTORICAL_SCHEMAS
+                     else '本機訊息逐行比較')
+            return {'label': label, 'detail': detail}
         if context.get('response_mode') == project_history.MODE:
             return {'label': '本機 Git 查閱', 'detail': '來源 · 本機專案的 Git 主線\n本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
         if context.get('response_mode') == project_source.MODE:
@@ -353,9 +387,27 @@ def answer_source(context, *, message_id=None):
         if context.get('response_mode') == project_sync.MODE:
             return {'label': 'Git 版本比對', 'detail': '來源 · 本機 HEAD 與 GitHub 預設分支\n本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
         if context.get('response_mode') == web_capabilities.MODE:
-            return {'label': '本機功能說明', 'detail': '來源 · 此網頁版本的功能\n本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
+            source = {'label': '本機功能說明', 'detail': '來源 · 此網頁版本的功能\n本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
+            receipt = context.get(web_capabilities.FIELD)
+            plan = receipt.get('plan') if isinstance(receipt, dict) else None
+            if web_capabilities.is_coding_plan(plan):
+                source['coding_help'] = True
+            if isinstance(plan, dict) and type(plan.get('parent')) is int:
+                source['detail'] += f'\n接續程式能力說明 #{plan["parent"]}'
+            return source
         if context.get('response_mode') == web_learning_status.MODE:
-            return {'label': '本機學習進度', 'detail': '來源 · 查詢當時已保存的本機驗收紀錄\n本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
+            detail = ['來源 · 查詢當時已保存的本機驗收紀錄', '本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens']
+            plan = context.get(web_learning_status.FIELD, {}).get('plan', {})
+            if entry := plan.get('correction', {}).get('entry'):
+                target = web_learning_status.correction_target(plan['request'])
+                detail.append(f'回答 #{target} · 更正第 {entry["revision"]} 版')
+            return {'label': '本機學習進度', 'detail': '\n'.join(detail)}
+        if context.get('response_mode') == web_ability_review.MODE:
+            report = context[web_ability_review.FIELD]['plan']['report']
+            detail = ['本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens']
+            if report is not None:
+                detail.extend(f'D{source["id"]} · {source["name"]}\nSHA-256 {source["sha256"]}' for source in report['sources'])
+            return {'label': '本機能力查閱', 'detail': '\n'.join(detail)}
         if context.get('response_mode') == web_exact_tools.MODE:
             return {'label': '本機精確試算', 'detail': '來源 · 公曆或精確單位換算\n本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
         if context.get('response_mode') == web_game.MODE:
@@ -368,8 +420,11 @@ def answer_source(context, *, message_id=None):
             receipt = context.get(tool.FIELD)
             plan = receipt.get('plan') if isinstance(receipt, dict) else None
             claims = plan.get('sources') if isinstance(plan, dict) else None
-            if tool is setting_followup and isinstance(plan, dict) and plan.get('parent'):
-                detail += '\n接續設定追問 #' + str(plan['parent'])
+            if tool is setting_followup and isinstance(plan, dict):
+                if plan.get('parent'):
+                    detail += '\n接續設定追問 #' + str(plan['parent'])
+                elif plan.get('focus_rule') in setting_followup.FOCUS_RULES and plan.get('owner') and plan.get('focus'):
+                    detail += '\n對象沿用訊息 #' + str(plan['focus'])
             if isinstance(claims, list):
                 ids = dict.fromkeys(row['id'] for row in claims if isinstance(row, dict) and type(row.get('id')) is int)
                 if ids:
@@ -479,6 +534,19 @@ def answer_source(context, *, message_id=None):
             plan = receipt.get('plan') if isinstance(receipt, dict) else None
             record = plan.get('record') if isinstance(plan, dict) and plan.get('state') == 'found' else None
             detail = '本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'
+            if isinstance(plan, dict) and plan.get('policy') == current_handoff_context.LOCAL_POLICY:
+                if message_id is not None:
+                    detail += f'\n交接答覆 #{message_id}'
+                return {'label': '本機交接核對',
+                        'detail': '\n'.join([detail, *current_handoff_context.source_lines(plan['scope'])])}
+            if isinstance(plan, dict) and plan.get('policy') in paired_handoff_export.POLICIES:
+                return {'label': '本機歷史交接匯出', 'detail': detail + f'\n原交接答覆 #{plan["source"]}',
+                        'paired_handoff_csv_source': str(plan['source']),
+                        'paired_handoff_csv_confirmed_only': plan['policy'] == paired_handoff_export.PARTIAL_POLICY}
+            if isinstance(plan, dict) and plan.get('policy') == current_handoff_reply.POLICY:
+                if message_id is not None:
+                    detail += f'\n交接答覆 #{message_id}'
+                return {'label': '本機交接補答', 'detail': detail + '\n' + current_handoff_reply.source_detail(plan)}
             if isinstance(plan, dict) and plan.get('policy') in personal_format_delivery.POLICIES:
                 source = personal_format_delivery.source_detail(plan)
                 label = '已確認偏好交付' if plan['state'] == 'found' else '已確認偏好核對'
@@ -521,6 +589,8 @@ def answer_source(context, *, message_id=None):
                 result = {'label': '對話現行欄位查閱', 'detail': detail + '\n' + current_chat_field.source_detail(plan)}
                 if current_chat_field.downloadable(plan):
                     result['current_field_download'] = True
+                elif current_chat_field.downloadable_partial_json(plan):
+                    result['current_field_partial_json_download'] = True
                 if current_chat_field.downloadable_csv(plan):
                     result['current_field_csv_download'] = True
                 return result
@@ -576,10 +646,12 @@ def answer_source(context, *, message_id=None):
                 result = {'label': '確認紀錄比較', 'detail': detail}
                 if message_id is not None and (choices := confirmed_answer_read.comparison_options(plan, message_id)):
                     result['comparison_options'] = choices
-                if confirmed_answer_read.comparison_json(plan) is not None:
-                    result['comparison_download'] = True
-                elif message_id is not None and confirmed_answer_read.comparison_pending_file(plan):
+                if message_id is not None and confirmed_answer_read.comparison_supports_json(plan):
                     result['comparison_recheck'] = f'重新核對比較 #{message_id}。'
+                    if confirmed_answer_read.comparison_json(plan) is not None:
+                        result['comparison_download'] = True
+                    elif confirmed_answer_read.comparison_partial_json(plan) is not None:
+                        result['comparison_partial_download'] = True
                 return result
             if isinstance(plan, dict) and type(plan.get('source_message_id')) is int:
                 detail += f'\n來源回答 #{plan["source_message_id"]}'
@@ -599,7 +671,18 @@ def answer_source(context, *, message_id=None):
                     detail += '\n來源為另一段對話的確認紀錄'
                 return {'label': '已確認答案', 'detail': detail}
             return {'label': '確認紀錄查閱', 'detail': detail}
-        if context.get('response_mode') in (WEB_QUICK_REPLY, WEB_ANSWER_READ_MODE, PREVIOUS_ANSWER_COPY_MODE):
+        if context.get('response_mode') == WEB_ANSWER_READ_MODE:
+            receipt = context.get(web_answer_read.FIELD)
+            plan = receipt.get('plan') if isinstance(receipt, dict) else None
+            source = {'label': '本機快速回覆', 'detail': '本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
+            if isinstance(plan, dict) and type(plan.get('source_message_id')) is int:
+                source_id = plan['source_message_id']
+                source['detail'] += f'\n查閱來源 · 回答 #{source_id}'
+                source['answer_read_source'] = str(source_id)
+                if type(plan.get('parent_message_id')) is int:
+                    source['detail'] += f'\n承接來源查詢 #{plan["parent_message_id"]}'
+            return source
+        if context.get('response_mode') in (WEB_QUICK_REPLY, PREVIOUS_ANSWER_COPY_MODE):
             return {'label': '本機快速回覆', 'detail': '本輪模型用量 · 輸入 0 tokens · 回覆 0 tokens'}
         if context.get('response_mode') == work_delivery.LOCAL_MODE:
             notes = pending_choices.describe(context)
@@ -608,6 +691,10 @@ def answer_source(context, *, message_id=None):
         return {'label': '本機工具'}
     reference = model_reference(context.get('engine_selection'))
     detail = '\n'.join(filter(None, (reference[2] if reference else '', tone_summary(context))))
+    if evidence := context.get(current_handoff_context.CHECK_FIELD, context.get(current_handoff_context.FIELD)):
+        if message_id is not None:
+            detail = '\n'.join(filter(None, (detail, f'交接答覆 #{message_id}')))
+        detail = '\n'.join(filter(None, (detail, *current_handoff_context.source_lines(evidence))))
     if (isinstance(topic, dict) and named_topics.CHOICE in topic
             and named_topics.valid_reference(context.get('current_request'), topic)):
         parent = topic[named_topics.CHOICE]['answer_id']
@@ -686,6 +773,20 @@ def selected_model_reply(selection, *, quota):
     return answer
 
 
+class UnavailableLoRA:
+    display_name = 'Qwen3.8-27B BF16 · LoRA 無法使用'
+    message = '上次選用的 LoRA 無法使用。請核對更正或手動選用有效版本。'
+
+    def __init__(self, batch):
+        self.batch = batch
+
+    def describe(self):
+        return engine_description(batch=self.batch)
+
+    def answer(self, prompt, cancel=None):
+        raise EngineError(self.message, 'local_adapter_source_changed')
+
+
 class ChatApp:
     def __init__(self, store, *, controlled=False, improvement_root=None):
         self.store = store
@@ -695,6 +796,7 @@ class ChatApp:
         self._power_owner = uuid.uuid4().hex if controlled else None
         self._power_permit = None
         self._sql_stop_pending = False
+        self._closing = False
         if self._power_owner is not None:
             with self.store.connect() as db:
                 db.execute("""INSERT INTO model_power(id,owner,mode,revision) VALUES(1,?,'off',0)
@@ -702,6 +804,7 @@ class ChatApp:
                            (self._power_owner,))
         self.switching = False
         self.guard = RLock()
+        self.learning_validation = Lock()
         self.cancel = Event()
         self.model_task = None
         self.worker = None
@@ -710,12 +813,21 @@ class ChatApp:
         self.draft_job = None
         self.choice = store.path.parent / 'local-engine-workspace' / 'qwen27-choice.json'
         self.warning = ''
+        self._saved_model_issue = None
+        model, batch = ALIAS, None
         try:
             choice = read_json(self.choice) if self.choice.is_file() else {}
-            self.set_engine(choice.get('model', ALIAS), choice.get('batch'))
-        except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError, sqlite3.Error):
-            self.set_engine(ALIAS)
-            self.warning = '無法核對已保存的模型，先選用 27B BF16 底座。'
+            model, batch = choice.get('model', ALIAS), choice.get('batch')
+            self.set_engine(model, batch)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError, sqlite3.Error) as exc:
+            if model == ALIAS and isinstance(batch, str) and re.fullmatch(r'[0-9a-f]{32}', batch):
+                cause = exc.__cause__
+                source = cause.state if isinstance(cause, qwen27_learning.ExampleSourceChanged) else None
+                self._bind_engine(model, batch, UnavailableLoRA(batch))
+                self._saved_model_issue = {'batch': batch, 'source_state': source, 'message': UnavailableLoRA.message}
+            else:
+                self.set_engine(ALIAS)
+                self.warning = '無法核對已保存的模型，先選用 27B BF16 底座。'
 
     def _read_power(self):
         if self._power_owner is None:
@@ -779,6 +891,10 @@ class ChatApp:
         if persist:
             self.choice.parent.mkdir(parents=True, exist_ok=True)
             learning_batches.save(self.choice, {'model': model, 'batch': batch})
+        self._bind_engine(model, batch, engine)
+        self._saved_model_issue = None
+
+    def _bind_engine(self, model, batch, engine):
         self.model = model
         self.batch = batch
         self.engine = engine
@@ -790,6 +906,10 @@ class ChatApp:
 
     def model_state(self):
         return {'id': self.model, 'batch': self.batch}
+
+    def require_saved_model(self):
+        if self._saved_model_issue is not None:
+            raise EngineError(UnavailableLoRA.message, 'local_adapter_source_changed')
 
     def documents(self, sid):
         sid = chat_history.session_id(sid)
@@ -880,6 +1000,16 @@ class ChatApp:
                     if file := confirmed_delivery_versions.download(db, sid, mid, context, row['content'], {}):
                         return file
         raise ValueError('找不到這段對話中可核對的工作單下載。')
+
+    def message_lines(self, sid, message_id, start):
+        sid = chat_history.session_id(sid)
+        if (type(message_id) is not int or not 0 < message_id < 2**63
+                or type(start) is not int or not 1 <= start <= 999999):
+            raise ValueError('訊息編號或起始行無效。')
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            chat_history.assert_active(db, sid)
+            return previous_reply.preview_lines(db, sid, message_id, start)
 
     def history_page(self, sid, *, before=None):
         with self.store.connect() as db:
@@ -1025,6 +1155,8 @@ class ChatApp:
                                 message['resource_plan_choices'] = choices
                     if permission_revision.available(context):
                         message['permission_revision_parent'] = str(row['id'])
+                    if numbered_handoff.pending(context):
+                        message['numbered_handoff_parent'] = str(row['id'])
                     if approval_ledger.pending(context):
                         message['approval_choice_parent'] = str(row['id'])
                     if (timing := answer_runs.checked_timing(context.get(answer_runs.TIMING_FIELD))) is not None:
@@ -1039,9 +1171,10 @@ class ChatApp:
                     target = answer_runs.retry_snapshot(db, sid)
                     retry = {key: target[key] for key in ('id', 'user_message_id', 'status')}
                     if (target.get(scoped_handoff_table.FIELD) is True
-                            or resource_planning.FIELD in target or permission_revision.FIELD in target
+                            or resource_planning.FIELD in target or permission_revision.FIELD in target or numbered_handoff.FIELD in target
                             or target.get('named_confirmation_parent') is not None
                             or target.get('current_field_reply_parent') is not None
+                            or target.get('paired_handoff_opening') is True
                             or target.get('personal_format_reply_parent') is not None
                             or is_local_chat_lookup(target['question'], store=self.store, sid=sid,
                                                     before=target['user_message_id'])
@@ -1061,8 +1194,9 @@ class ChatApp:
                     if work_delivery.matches_local_reply(target['question']):
                         if work_delivery.local_reply_parent(db, sid, target['question'], before=target['user_message_id']):
                             retry['local_lookup'] = True
-                    if target['error_code'] == 'local_generation_limit':
-                        retry['failure_reason'] = answer_runs.ERROR_LABELS[target['error_code']]
+                    if target['error_code'] in ('local_generation_limit', 'local_io', *answer_runs.CUDA_PROCESS_ERRORS):
+                        retry['failure_reason'] = answer_runs.failure_explanation(
+                            target['error_code'], target.get('process_diagnostic'))
                     if target['error_code'] == answer_runs.ConfirmedFeedbackChanged.code:
                         retry['feedback_changed'] = True
                     if 'plan_sources_changed' in target:
@@ -1092,6 +1226,9 @@ class ChatApp:
                 intent_parent = schedule_intent.anchor(db, sid)
                 keep_time_parent = schedule_intent.anchor(db, sid, keep_time=True)
                 current_field_parent = current_chat_field.anchor(db, sid)
+                paired_handoff = current_handoff_reply.pending(db, sid) if current_field_parent is None else None
+                current_single_pending = bool(current_field_parent and current_chat_field.pending_single(
+                    db, sid, verify_origin=False))
                 line_choice = current_line_delivery.pending_choice(db, sid)
                 current_field_handoff = current_chat_field.active_structured(db, sid)
                 current_field_scope = None
@@ -1116,10 +1253,13 @@ class ChatApp:
                               resource_plan_pending=last.get('resource_plan_pending'),
                               resource_plan_parent=last.get('resource_plan_parent'),
                               permission_revision_parent=last.get('permission_revision_parent'),
+                              numbered_handoff_parent=last.get('numbered_handoff_parent'),
                               approval_choice_parent=last.get('approval_choice_parent'),
                               schedule_intent_parent=str(intent_parent['answer']) if intent_parent else None,
                               schedule_keep_time_parent=str(keep_time_parent['answer']) if keep_time_parent else None,
                               current_field_parent=str(current_field_parent['answer']) if current_field_parent else None,
+                              current_handoff_reply_parent=str(paired_handoff[0]) if paired_handoff else None,
+                              current_field_single_pending=current_single_pending,
                               current_field_json_pending=current_field_pending,
                               current_field_json_scope=current_field_scope,
                               current_line_choice=str(line_choice[0]) if line_choice else None,
@@ -1158,10 +1298,12 @@ class ChatApp:
         with self.guard:
             mode = 'training' if kind == 'learning' and not interactive_evaluation else 'chat'
             allowed_modes = ('off', 'chat') if local_lookup and kind in ('chat', 'improvement', 'goal') else (mode,)
-            if not self.controlled or self.mode not in allowed_modes or self.switching:
+            if not self.controlled or self._closing or self.mode not in allowed_modes or self.switching:
                 raise ModelPowerRequired('請先在 IIS 網頁打開對應開關。')
             if self.job.get('running'):
                 raise ValueError('目前正在處理本機工作。可先按停止，等程序退出再操作。')
+            if mode == 'chat' and not (local_lookup or interactive_evaluation):
+                self.require_saved_model()
             retain_model = kind == 'chat' and not local_lookup
             permit = self._power_permit
             if not retain_model and not local_lookup:
@@ -1236,33 +1378,51 @@ class ChatApp:
                         if kind == 'improvement':
                             self.last_improvement = dict(job)
 
-            self.worker = Thread(target=run, daemon=True)
+            worker = Thread(target=run, daemon=True)
             try:
-                self.worker.start()
+                worker.start()
             except RuntimeError:
                 job.update(stage='failed', running=False, error='無法啟動本機背景工作。')
                 raise
+            self.worker = worker
             return dict(job)
 
     def status(self, *, details=True):
         with self.guard:
             state = {**self.job, 'mode': self.mode, 'selection': self.model_state()}
+            if details and self._saved_model_issue is not None:
+                state['model_issue'] = dict(self._saved_model_issue)
+            source_check = (getattr(self.engine, 'model_source_check', None)
+                            if details and self.batch is not None else None)
+            source_selection = self.engine.describe() if source_check is not None else None
             if state['mode'] == 'chat' and (not state.get('running') or state.get('local_lookup')):
                 loaded = getattr(self.engine, 'resident_loaded', None)
                 state['chat_model_loaded'] = loaded() if loaded is not None else False
             if self.last_improvement is not None:
                 state['last_improvement'] = dict(self.last_improvement)
             pending = self.draft_job
+            if (state.get('running') and state.get('kind') == 'learning' and state['stage'] == 'waiting'
+                    and state['mode'] == 'training' and self.model_task is not None):
+                with self.model_task.lock:
+                    if self.model_task.learning_wait is not None:
+                        state['learning_wait'] = dict(self.model_task.learning_wait)
             if state.get('running') and (state.get('kind') in ('chat', 'goal') or state.get('preview')) and self.model_task is not None:
                 with self.model_task.lock:
                     if state['stage'] == 'chat_loading' and self.model_task.load_percent is not None:
                         state['load_percent'] = self.model_task.load_percent
-                    if (state['stage'] == 'chat_completing' and not self.model_task.cancel.is_set()
+                    if (state['stage'] in CHAT_INPUT_BUDGET_STAGES and not self.model_task.cancel.is_set()
                             and self.model_task.input_budget is not None):
                         tokens, limit = self.model_task.input_budget
                         state['input_budget'] = {'tokens': tokens, 'limit': limit}
         if not details:
             return state
+        if source_check is not None:
+            try:
+                source_check(self.store, None, source_selection)
+            except answer_runs.AdapterSourceChanged as exc:
+                state['model_issue'] = {'batch': state['selection']['batch'],
+                                       'source_state': exc.source_state,
+                                       'message': '已選用的 LoRA 無法使用。請核對更正或改用有效版本。'}
         if pending is not None and state.get('id') == pending[0] and state.get('draft_submitted') is not True:
             _, sid, draft = pending
             try:
@@ -1335,14 +1495,7 @@ class ChatApp:
         question = correction_question(saved_answer_context(row['payload'])) if row is not None else None
         if question is None:
             raise ValueError('請選擇有原問題快照的助理文字回答。')
-        matching = []
-        for raw in db.execute(learning_queue.LATEST + " WHERE q.source_json<>'null'"):
-            entry = learning_queue.decode(raw)
-            if entry['source']['message_id'] == message_id:
-                matching.append(entry)
-        if len(matching) > 1:
-            raise ValueError('這則回覆有多個學習例子，請先從學習佇列核對。')
-        entry = matching[0] if matching else None
+        entry = learning_queue.latest_for_feedback(db, message_id)
         version = learning_queue.digest({'sid': sid, 'message_id': message_id, 'reply': dict(row),
                                          'example': entry['fingerprint'] if entry else None})
         state = learning_queue.observed(self.store, db, entry)['readiness'] if entry else 'new'
@@ -1404,9 +1557,10 @@ class ChatApp:
                     blocked_examples.append({**example, 'session_title': source[0] if source else '', 'source_state': issue})
         with self.guard:
             active = self.batch
+            active_unavailable = self._saved_model_issue is not None
         return {'examples': examples, 'blocked_examples': blocked_examples,
                 'jobs': qwen27_learning.recent_jobs(self.store, active=active),
-                'active': active}
+                'active': active, 'active_unavailable': active_unavailable}
 
     def learning_example(self, item_id, revision):
         with self.store.connect() as db:
@@ -1427,6 +1581,8 @@ class ChatApp:
         with self.guard:
             if expected_permit is not _NO_POWER_EXPECTATION and expected_permit != self._power_permit:
                 return {'mode': self.mode}
+            if self._closing and requested != 'off':
+                raise ValueError('本機橋接正在關閉，請重新連線後再開啟運算。')
             if self.switching:
                 raise ValueError('正在等候本機程序結束。')
             try:
@@ -1446,14 +1602,10 @@ class ChatApp:
             self.switching = True
             worker, task = self.worker, self.model_task
         try:
-            if task:
-                task.force_stop()
-            if worker:
-                worker.join(timeout=25)
-                if worker.is_alive():
-                    raise TimeoutError('尚未能確認模型程序已完全退出。')
-            self.release_chat_model()
+            self._stop_model_work(worker, task, timeout=25)
             with self.guard:
+                if self._closing and requested != 'off':
+                    raise ValueError('本機橋接正在關閉，請重新連線後再開啟運算。')
                 if requested == 'off' and self._read_power() is None:
                     self._sql_stop_pending = False
                     return {'mode': 'off'}
@@ -1462,12 +1614,66 @@ class ChatApp:
             with self.guard:
                 self.switching = False
 
+    def _stop_model_work(self, worker, task, *, timeout):
+        try:
+            if task:
+                task.force_stop()
+        finally:
+            if worker:
+                worker.join(timeout=timeout)
+                if worker.is_alive():
+                    raise TimeoutError('尚未能確認模型程序已完全退出。')
+            self.release_chat_model()
+
     def enforce_sql_power(self):
         with self.guard:
             permit = self._power_permit
-            if self.switching or (permit is None and not self._sql_stop_pending) or self._has_power(permit):
+            if self.switching or (permit is None and not self._sql_stop_pending):
                 return
-        self.change_mode('off', expected_permit=permit)
+            allowed = self._has_power(permit)
+            engine = self.engine if allowed and permit[0] == 'chat' and not self.job.get('running') else None
+        if not allowed:
+            self.change_mode('off', expected_permit=permit)
+        elif release := getattr(engine, 'release_stale_resident', None):
+            release()
+
+    def learning_request(self, route, body):
+        if not self.learning_validation.acquire(blocking=False):
+            raise ValueError('正在核對另一筆本機學習請求。')
+        try:
+            fields = set(body)
+            interactive = fields == {'job', 'resume_phase'} and body['resume_phase'] == 'candidate'
+            required_mode = 'chat' if interactive else 'training'
+            with self.guard:
+                mode = self.mode
+                if mode == 'stopping' or self.job.get('running'):
+                    raise ValueError('請等本機工作結束後再操作。')
+                if route == 'learn' and (not self.controlled or mode != required_mode):
+                    raise ValueError('請先打開使用模型開關。' if interactive else '請先打開訓練開關。')
+                permit = self._power_permit
+
+            if route == 'learn-check':
+                return qwen27_learning.preflight(self.store, **learning_batch_request(body))
+
+            resume = None
+            if fields == {'job'} or interactive:
+                resume = 'candidate'
+            elif fields == {'job', 'resume_phase'} and body['resume_phase'] in ('baseline', 'conversion', 'fit'):
+                resume = body['resume_phase']
+            if resume:
+                job_id = body['job']
+                qwen27_learning.require_resume(self.store, job_id, phase=resume)
+            else:
+                job_id = qwen27_learning.prepare(self.store, **learning_batch_request(body))
+
+            with self.guard:
+                if not self._has_power(permit):
+                    raise ModelPowerRequired('運算開關已變更。請核對目前狀態後重新送出。')
+                return self.start('learning', lambda cancel, progress: qwen27_learning.run(
+                    self.store, job_id, cancel, on_progress=progress, resume=resume,
+                    interactive_evaluation=interactive), job_id=job_id, interactive_evaluation=interactive)
+        finally:
+            self.learning_validation.release()
 
     def dispatch(self, route, body):
         if route == 'mode':
@@ -1493,6 +1699,8 @@ class ChatApp:
             if set(body) != {'revision', 'draft'}:
                 raise ValueError('請提供微調草稿及編輯時的版本。')
             return learning_draft.save(self.store, body['revision'], body['draft'])
+        if route in ('learn-check', 'learn'):
+            return self.learning_request(route, body)
         if route == 'profile':
             if set(body) != {'settings', 'revision'}:
                 raise ValueError('請提供完整夥伴設定和編輯時的版本。')
@@ -1659,6 +1867,8 @@ class ChatApp:
                     raise ValueError('請從網頁選擇要保存的遊戲。')
                 return web_game_export.export_project(self.store, body['sid'], body['message_id'])
             if route == 'select':
+                if 'expected_model' in body and body['expected_model'] != self.model_state():
+                    raise ValueError('其他分頁已變更模型。請核對頁首後再選用。')
                 if 'model' not in body and 'id' not in body:
                     raise ValueError('請選擇模型。')
                 if 'model' in body and body.get('id') is not None:
@@ -1666,8 +1876,6 @@ class ChatApp:
                 self.set_engine(body.get('model', ALIAS), body.get('id'), persist=True)
                 self.warning = ''
                 return {'model': self.engine.display_name, 'selection': self.model_state()}
-            if route == 'learn-check':
-                return qwen27_learning.preflight(self.store, **learning_batch_request(body))
             if route == 'create-improvement-preview':
                 from . import evolution, evolution_preview
 
@@ -1676,6 +1884,7 @@ class ChatApp:
                 provided, holdout = evolution_preview.web_examples(body)
                 if body['expected_model'] != self.model_state():
                     raise ValueError('其他分頁已變更模型。請核對頁首後再建立試跑。')
+                self.require_saved_model()
                 if self.batch is not None:
                     qwen27_learning.available_candidate(self.store, self.batch)
                 web_engine = self.driver.engine
@@ -1699,25 +1908,6 @@ class ChatApp:
                 return self.start('improvement', lambda cancel, progress: evolution_preview.apply_preview(
                     body['id'], body['fingerprint'], root=self.improvement_root, cancel=cancel, progress=progress
                 ), local_lookup=True)
-            if route == 'learn':
-                fields = set(body)
-                interactive = fields == {'job', 'resume_phase'} and body['resume_phase'] == 'candidate'
-                required_mode = 'chat' if interactive else 'training'
-                if not self.controlled or self.mode != required_mode:
-                    raise ValueError('請先打開使用模型開關。' if interactive else '請先打開訓練開關。')
-                resume = None
-                if fields == {'job'} or interactive:
-                    resume = 'candidate'
-                elif fields == {'job', 'resume_phase'} and body['resume_phase'] in ('baseline', 'conversion', 'fit'):
-                    resume = body['resume_phase']
-                if resume:
-                    job_id = body['job']
-                    qwen27_learning.require_resume(self.store, job_id, phase=resume)
-                else:
-                    job_id = qwen27_learning.prepare(self.store, **learning_batch_request(body))
-                return self.start('learning', lambda cancel, progress: qwen27_learning.run(
-                    self.store, job_id, cancel, on_progress=progress, resume=resume,
-                    interactive_evaluation=interactive), job_id=job_id, interactive_evaluation=interactive)
             if route in ('ask', 'retry'):
                 if not self.controlled or self.mode not in ('off', 'chat'):
                     raise ValueError('請先打開使用模型開關。')
@@ -1741,6 +1931,7 @@ class ChatApp:
                     question, before = target['question'], target['user_message_id']
                     quantity_parent = target.get('quantity_parent')
                     named_parent = target.get('named_confirmation_parent')
+                    local_lookup = local_lookup or target.get('paired_handoff_opening', False)
                 else:
                     learning_queue.text(question, MAX_QUESTION_CHARS, '問題')
                     normalized_question = question.strip()
@@ -1775,12 +1966,68 @@ class ChatApp:
                     expected_intent = intent_parent['answer']
                 current_field_parent = None
                 field_request = question.strip()
+                numbered_plan = None
+                if (route == 'ask' and numbered_handoff.matches(field_request)
+                        or route == 'retry' and numbered_handoff.FIELD in target):
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        numbered_plan = numbered_handoff.capture(db, sid, field_request, before or 2**63 - 1)
+                    if route == 'retry' and numbered_plan != target[numbered_handoff.FIELD]:
+                        raise ValueError(numbered_handoff.STALE)
+                if 'expected_numbered_handoff' in body and (
+                    route != 'ask' or numbered_plan is None or numbered_plan['parent'] is None
+                    or body['expected_numbered_handoff'] != str(numbered_plan['parent'])
+                ):
+                    raise ValueError(numbered_handoff.STALE)
+                ability_review = web_ability_review.references(field_request) is not None
+                cost_plan = None
+                cost_question = web_capabilities.cost_followup(field_request)
+                if cost_question:
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        cost_plan = web_capabilities.capture_cost_followup(db, sid, before or 2**63 - 1, field_request)
+                if 'expected_coding_help_parent' in body and (
+                    route != 'ask' or not cost_question
+                    or body['expected_coding_help_parent'] != (str(cost_plan['parent']) if cost_plan else None)
+                ):
+                    raise ValueError(web_capabilities.COST_SOURCE_CHANGED)
+                if cost_question and cost_plan is None and local_lookup:
+                    raise ValueError(web_capabilities.COST_SCOPE_REQUIRED)
+                local_lookup = local_lookup or cost_plan is not None or ability_review
+                provenance = None
+                if web_answer_read.pinned_request(field_request):
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        provenance = web_answer_read.capture(db, sid, before or 2**63 - 1, field_request)
+                    local_lookup = True
+                if 'expected_answer_read_parent' in body and (
+                    route != 'ask' or provenance is None or 'parent_message_id' not in provenance
+                    or body['expected_answer_read_parent'] != str(provenance['parent_message_id'])
+                ):
+                    raise ValueError(web_answer_read.UNAVAILABLE)
+                paired_handoff_opening = local_lookup and current_handoff_context.requested_fields(field_request) is not None
+                if paired_handoff_opening:
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        if current_handoff_context.capture_local(db, sid, field_request, before or 2**63 - 1) is None:
+                            raise ValueError(current_handoff_context.UNVERIFIED)
+                if paired_handoff_export.source(field_request):
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        if paired_handoff_export.capture(db, sid, field_request, before or 2**63 - 1) is None:
+                            raise ValueError(paired_handoff_export.error(field_request))
+                if current_chat_field.named_revision(field_request):
+                    with self.store.connect() as db:
+                        db.execute('BEGIN')
+                        current_chat_field.capture_named_revision(db, sid, field_request, before or 2**63 - 1)
                 if update_policy := current_chat_field.update_policy(field_request):
                     with self.store.connect() as db:
                         db.execute('BEGIN')
-                        prepared = current_chat_field.prepare_update(db, sid, field_request, before or 2**63 - 1, update_policy)
+                        prepared = current_chat_field.capture_update(db, sid, field_request, before or 2**63 - 1, update_policy)
+                        if prepared is None and update_policy == current_chat_field.JSON_REPLY_POLICY:
+                            prepared = current_handoff_reply.capture(db, sid, field_request, before or 2**63 - 1)
                     if prepared is not None:
-                        current_field_parent = prepared[0]
+                        current_field_parent = prepared['anchor']['answer']
                     if route == 'retry' and target.get('current_field_reply_parent') not in (None, current_field_parent):
                         raise ValueError(current_chat_field.PARENT_CHANGED)
                 elif current_chat_field.followup_field(field_request) is not None:
@@ -1982,6 +2229,14 @@ class ChatApp:
                     self.store, sid, question.strip(), before or 2**63 - 1)
                 if not current_field_handoff:
                     field_read_policy = current_chat_field.structured_read_policy(question.strip())
+                    if field_read_policy in (current_chat_field.REISSUE_REVISION_POLICY,
+                                             current_chat_field.REISSUE_MULTI_REVISION_POLICY,
+                                             current_chat_field.REISSUE_MIXED_EDITS_POLICY):
+                        raise ValueError('無法核對這次更正及重發。請確認交接編號、完整工作名稱和欄位，或補上其他欄位的原話。')
+                    if field_read_policy == current_chat_field.REISSUE_POLICY:
+                        if current_chat_field.reissue_source(question.strip()) is not None:
+                            raise ValueError('無法核對指定的交接或最新原話。請核對這段對話的原回答編號或補上原話。')
+                        raise ValueError('無法核對這段對話的交接格式或最新原話。請確認交接的完整名稱或補上原話。')
                     if field_read_policy == current_chat_field.SUMMARY_RESUME_CHANGE_POLICY:
                         if current_chat_field.resume_change(question.strip()) is None:
                             raise ValueError('請明確說明要更正的欄位和確定的新值，再匯出交接 CSV。')
@@ -2002,11 +2257,13 @@ class ChatApp:
                                 or named_parent is not None or handoff_parent is not None
                                 or current_field_parent is not None or personal_format_parent is not None
                                 or json_lookup or local_work_parent is not None or local_handoff is not None or resource_plan is not None
-                                or revised_permission is not None
+                                or revised_permission is not None or numbered_plan is not None
                                 or confirmed_answer_read.conversation_question(question.strip()) is not None
                                 or confirmed_answer_read.independent_lookup(question.strip())
-                                or previous_reply.numbered_copy_target(question) is not None
-                                or chat_message_compare.matches(question)
+                                or previous_reply.numbered_copy_matches(question, store=self.store, sid=sid,
+                                                                       before=before or 2**63 - 1)
+                                or chat_message_compare.matches(question, store=self.store, sid=sid,
+                                                                before=before or 2**63 - 1)
                                 or project_history.requested_count(question) is not None
                                 or github_public.requested_count(question) is not None
                                 or github_review.requested_listing(question) is not None
@@ -2022,15 +2279,17 @@ class ChatApp:
                                 or web_game.plan(question) is not None
                                 or web_game_revision.parse(question) is not None
                                 or quantity_parent is not None)
-                if not local_lookup and 'expected_model' in body and body['expected_model'] != self.model_state():
+                if (not local_lookup or ability_review) and 'expected_model' in body and body['expected_model'] != self.model_state():
                     raise ValueError('其他分頁已變更模型。請核對頁首後再送出。')
                 if not local_lookup and self.batch is not None:
+                    self.require_saved_model()
                     qwen27_learning.available_candidate(self.store, self.batch)
                 is_lookup = (scenario_search is not None or formal_pending is not None or tool_source is not None or named_parent is not None
                              or current_field_parent is not None or personal_format_parent is not None or current_field_handoff or current_line
                              or handoff_parent is not None or batch_parent is not None or approval_parent is not None
                              or json_lookup or local_work_parent is not None or local_handoff is not None or resource_plan is not None
-                             or revised_permission is not None
+                             or paired_handoff_opening or cost_plan is not None
+                             or revised_permission is not None or numbered_plan is not None
                              or is_local_chat_lookup(question, store=self.store, sid=sid, before=before or 2**63 - 1)
                              or (local_lookup and (confirmed_source_chat.local_document_request(question.strip())
                                  or confirmed_source_chat.prose_lookup(question.strip(), quantity_parent=quantity_parent))))
@@ -2056,6 +2315,18 @@ class ChatApp:
 
                 def answer(cancel, progress):
                     report_chat_stage('chat_context')
+                    if numbered_plan is not None:
+                        return numbered_handoff.deliver(self.store, sid, numbered_plan, cancel, submission,
+                                                       retry=target if route == 'retry' else None)
+                    if ability_review:
+                        return driver.read_ability_review(sid, field_request, cancel,
+                                                          retry=target if route == 'retry' else None, draft=submission)
+                    if cost_plan is not None:
+                        return driver.read_web_capability(sid, field_request, cost_plan, cancel,
+                                                          retry=target if route == 'retry' else None, draft=submission)
+                    if provenance is not None:
+                        return driver.read_answer_provenance(sid, field_request, provenance, cancel,
+                                                             retry=target if route == 'retry' else None, draft=submission)
                     if personal_format_parent is not None:
                         return driver.ask_confirmed_field(sid, question.strip(), None, cancel,
                                                           retry=target if route == 'retry' else None, draft=submission,
@@ -2095,8 +2366,9 @@ class ChatApp:
                     if json_lookup:
                         return driver.ask_confirmed_json(sid, question.strip(), json_parent, cancel,
                                                          retry=target if route == 'retry' else None, draft=submission)
-                    if any(parent is not None for parent in (named_parent, expected_intent, current_field_parent,
-                                                             line_choice_parent)):
+                    if paired_handoff_opening or any(parent is not None for parent in (
+                        named_parent, expected_intent, current_field_parent, line_choice_parent
+                    )):
                         return driver.ask_confirmed_field(sid, question.strip(), named_parent, cancel,
                                                           retry=target if route == 'retry' else None, draft=submission,
                                                           schedule_parent=expected_intent,
@@ -2123,23 +2395,20 @@ class ChatApp:
 
     def close(self):
         with self.guard:
+            self._closing = True
             try:
                 if self._read_power() is not None:
                     self._write_power('stopping')
             except (sqlite3.Error, ValueError):
-                pass
+                self._sql_stop_pending = True
             self._power_permit = None
             worker, task = self.worker, self.model_task
-        if task:
-            task.force_stop()
-        if worker:
-            worker.join(timeout=30)
-            if worker.is_alive():
-                raise TimeoutError('仍在等待本機程序退出。')
-        self.release_chat_model()
+        self._stop_model_work(worker, task, timeout=30)
         with self.guard:
             if self._read_power() is not None:
                 self._write_power('off')
+            else:
+                self._sql_stop_pending = False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2207,6 +2476,13 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('請指定同一對話中的工作單回答。')
                     return self.json(state.work_document(arguments['sid'][0], arguments['work_document'][0]))
                 return self.json(state.view(arguments.get('sid', [None])[0], before=arguments.get('before', [None])[0]))
+            if route == 'message-lines':
+                args = parse_qs(url.query, keep_blank_values=True, max_num_fields=3)
+                if (set(args) != {'sid', 'message_id', 'start'} or any(len(values) != 1 for values in args.values())
+                        or not re.fullmatch(r'[1-9][0-9]{0,18}', args['message_id'][0])
+                        or not re.fullmatch(r'[1-9][0-9]{0,5}', args['start'][0])):
+                    raise ValueError('請指定同一對話的訊息編號和起始行。')
+                return self.json(state.message_lines(args['sid'][0], int(args['message_id'][0]), int(args['start'][0])))
             if route == 'documents':
                 args = parse_qs(url.query, keep_blank_values=True)
                 if set(args) != {'sid'} or len(args['sid']) != 1:
@@ -2234,9 +2510,13 @@ class Handler(BaseHTTPRequestHandler):
             if route == 'goal' and state.controlled:
                 from . import web_goals
                 args = parse_qs(url.query, keep_blank_values=True)
-                if set(args) == {'sid', 'goal', 'name', 'sha256'} and all(len(values) == 1 for values in args.values()):
+                download_fields = {'sid', 'goal', 'name', 'sha256'}
+                if set(args) in (download_fields, download_fields | {'stage'}) and all(len(values) == 1 for values in args.values()):
+                    if 'stage' in args and args['stage'][0] != 'previous':
+                        raise ValueError('請選擇目前或直接上一階段的成果檔案。')
                     sid = chat_history.session_id(args['sid'][0])
-                    return self.json(web_goals.download(state.store, sid, args['goal'][0], args['name'][0], args['sha256'][0]))
+                    return self.json(web_goals.download(state.store, sid, args['goal'][0], args['name'][0],
+                                                        args['sha256'][0], previous_stage='stage' in args))
                 if set(args) != {'sid', 'goal'} or any(len(values) != 1 for values in args.values()):
                     raise ValueError('請選擇要查閱的目標。')
                 return self.json(web_goals.read(state.store, chat_history.session_id(args['sid'][0]), args['goal'][0]))
@@ -2253,7 +2533,9 @@ class Handler(BaseHTTPRequestHandler):
                         or not re.fullmatch(r'[1-9][0-9]{0,18}', args['message_id'][0])):
                     raise ValueError('請選擇要下載的遊戲版本。')
                 return self.json({'html': web_game_export.game_html(state.store, args['sid'][0], int(args['message_id'][0]))})
-            if route in ('schedule-json', 'current-field-json', 'current-field-csv'):
+            if route in ('schedule-json', 'current-field-json', 'current-field-partial-json', 'current-field-history-json',
+                         'current-field-csv', 'current-field-history-csv', 'comparison-json',
+                         'comparison-partial-json'):
                 schedule = route == 'schedule-json'
                 args = parse_qs(url.query, keep_blank_values=True)
                 if (set(args) != {'sid', 'message_id'} or any(len(values) != 1 for values in args.values())
@@ -2261,7 +2543,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('請選擇要下載的行程回答。' if schedule else '請選擇要下載的交接回答。')
                 download = {'schedule-json': schedule_lookup.download_json,
                             'current-field-json': current_chat_field.download_json,
-                            'current-field-csv': current_chat_field.download_csv}[route]
+                            'current-field-partial-json': current_chat_field.download_partial_json,
+                            'current-field-history-json': current_chat_field.download_historical_json,
+                            'current-field-csv': current_chat_field.download_csv,
+                            'current-field-history-csv': current_chat_field.download_historical_csv,
+                            'comparison-json': confirmed_answer_read.download_comparison_json,
+                            'comparison-partial-json': confirmed_answer_read.download_comparison_partial}[route]
                 content = download(state.store, args['sid'][0], int(args['message_id'][0]))
                 return self.json({'content': content})
             if route == 'improvement-previews' and not url.query:
@@ -2322,6 +2609,8 @@ class Handler(BaseHTTPRequestHandler):
         except (chat_drafts.DraftConflict, CorrectionConflict, answer_runs.RetryConflict, companion_profile.ProfileConflict,
                 StaleGuidance, StaleReply, document_lines.DocumentVersionChanged) as exc:
             return self.json({'error': str(exc)}, HTTPStatus.CONFLICT)
+        except qwen27_learning.SelectionRejected as exc:
+            return self.json({'error': str(exc), 'selection_issues': exc.issues}, HTTPStatus.BAD_REQUEST)
         except (ValueError, OSError, RuntimeError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
             return self.json({'error': str(exc)[:4000]}, HTTPStatus.BAD_REQUEST)
 

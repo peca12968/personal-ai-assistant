@@ -857,12 +857,13 @@ def _export_rows(db, sid, answer_id, context):
     return opening, fields, rows, sources
 
 
-def download_csv(db, sid, answer_id, context):
-    if not csv_availability(context):
+def download_csv(db, sid, answer_id, context, *, historical=False):
+    availability = csv_availability(context)
+    if not availability or (historical and availability != 'complete'):
         raise ValueError('請先釐清這份交接的補答。')
     validate_saved(db, answer_id, context)
     opening, fields, rows, sources = _export_rows(db, sid, answer_id, context)
-    if _later_handoff(db, sid, opening, answer_id, 2**63 - 1):
+    if not historical and _later_handoff(db, sid, opening, answer_id, 2**63 - 1):
         raise ValueError('交接已有較新的版本。請從最新交接下載。')
     if not any(value is not None for _, values in rows for value in values.values()):
         raise ValueError('這份交接還沒有已確認欄位可下載。')

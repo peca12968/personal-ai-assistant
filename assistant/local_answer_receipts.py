@@ -77,7 +77,7 @@ def read(store, mid, mode, field, validate, *, document_based=False, validate_or
 
 
 def validate_saved(db, specs, *, scope_validators=None):
-    from . import named_topics, scoped_handoff_reply, scoped_handoff_table, scoped_named_topics
+    from . import current_handoff_context, historical_handoff_context, named_topics, scoped_handoff_reply, scoped_handoff_table, scoped_named_topics
     from .companion_profile import TONE_SCOPE, validate_tone_saved
 
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -103,3 +103,7 @@ def validate_saved(db, specs, *, scope_validators=None):
                 scoped_handoff_reply.validate_saved(db, mid, context)
             if scoped_handoff_table.FIELD in context:
                 scoped_handoff_table.validate_saved(db, mid, context)
+            if historical_handoff_context.FIELD in context:
+                historical_handoff_context.validate_saved(db, mid, context)
+            if current_handoff_context.FIELD in context or current_handoff_context.CHECK_FIELD in context:
+                current_handoff_context.validate_saved(db, mid, context)

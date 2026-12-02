@@ -10,6 +10,8 @@ let token = takeDesktopKey() || sessionStorage.getItem('chatKey');
 let connected = false;
 let sid = null;
 let retryAttempt = null;
+let answerReadParent = null;
+let codingHelpParent = null;
 let scenarioSearchId = null;
 let documentQuantityParent = null;
 let formalPending = null;
@@ -26,6 +28,8 @@ let settingFollowupParent = null;
 let scheduleIntentParent = null;
 let scheduleKeepTimeParent = null;
 let currentFieldParent = null;
+let currentHandoffReplyParent = null;
+let currentFieldSinglePending = false;
 let currentFieldJsonPending = false;
 let currentFieldJsonScope = null;
 let currentLineChoice = null;
@@ -58,6 +62,7 @@ let scopedHandoffPending = null;
 let resourcePlanPending = null;
 let resourcePlanParent = null;
 let permissionRevisionParent = null;
+let numberedHandoffParent = null;
 let pending = false;
 let mode = 'off';
 let powerSync = 'pending';
@@ -73,6 +78,7 @@ const powerWriteTimeout = 45000;
 const powerUpdates = typeof BroadcastChannel === 'function' ? new BroadcastChannel('personal-ai-power') : null;
 let models = {};
 let selection = null;
+let modelIssue = null;
 let selecting = false;
 let modelRevision = 0;
 let draftBase = null;
@@ -83,6 +89,7 @@ let draftReview = null;
 let draftSubmission = null;
 let preparingDraft = false;
 let baselineReplacement = null;
+let continuationParent = null;
 let learningDraftRevision = null;
 let learningDraftConflict = false;
 let unavailableLearningSelection = [];
@@ -143,6 +150,26 @@ const githubChangeLookup = /^(?:請 *)?(?:查看|查詢|檢查) *GitHub *公開�
 const githubChangeDiff = /^(?:(?:那|這)筆 *GitHub *提交(?:到底)?改了什麼|(?:請 *)?(?:比較|列出) *GitHub *變更 *#[1-9][0-9]{0,18})(?: *, *第 *[1-9][0-9]{0,2} *頁)?[。?!]?$/iu;
 const webCapabilityLookup = /^(?:那 *)?你 *(?:(?:現在|目前)? *(?:能做什麼|可以做什麼|有哪些功能)[。?]?|(?:有辦法|能|可以) *(?:(?:存取|看到|查看|看|讀取) *(?:我的 *)?GitHub|(?:做|製作|開發) *遊戲) *(?:嗎[。?]?|\?))$/iu;
 const toolCapabilityLookup = /^(?:那 *)?你 *(?:(?:現在|目前) *)?(?:(?:有|能用|可以用) *(?:哪些|什麼)工具[。?]?|(?:能|可以|有辦法) *做任何(?:事|事情)嗎[。?]?)$/u;
+const capabilityModelOff = '(?:模型(?:關閉|關著|關掉)|(?:不(?:開|啟用|使用)|沒開)模型)(?:(?:的)?(?:時(?:候)?|情況下))?[, ]*';
+const capabilityCan = '(?:(?:那 *)?你 *)?(?:還能|能不能|可不可以|有辦法|能|可以) *';
+const capabilityYesNo = String.raw`(?:嗎[。?]?|\?)`;
+const codingHelpLookup = new RegExp(
+  `^(?:${capabilityModelOff})?(?:${capabilityCan}|你 *會 *)(?:(?:幫我|協助我) *)?` +
+  `(?:(?:寫|撰寫)程式(?:碼)?|(?:解說|解釋|看懂|讀懂)程式碼) *${capabilityYesNo}$`, 'u');
+const capabilityCost = '(?:要不要錢|要錢|是否收費|(?:會|要)?收費|(?:需不需要|需要|會|要|有)?(?:付費|花錢|費用))';
+const codingCostLookup = new RegExp(
+  '^(?:用|使用) *(?:這個(?:個人|本機)?(?:AI *)?助理|這個網頁(?:的本機模型)?) *' +
+  `(?:寫(?:程式碼|程式)|撰寫程式(?:碼)?|解說程式碼) *${capabilityCost} *${capabilityYesNo}$`, 'iu');
+const codingCostFollowup = new RegExp(`^(?:(?:那(?:麼)?|這樣)[, ]*)?${capabilityCost} *${capabilityYesNo}$`, 'u');
+const handoffCsvHelpLookup = new RegExp(
+  `^(?:${capabilityModelOff})?${capabilityCan}(?:先 *)?(?:只 *)?(?:(?:把|將) *)?` +
+  '(?:已(?:確認|核對)(?:的)? *交接(?:工作|項目|資料|部分)?|交接(?:裡|內|中)?(?:的)?已(?:確認|核對)(?:的)?(?:工作|項目|資料|部分))' +
+  ` *(?:先 *)?(?:匯出|下載)(?:成|為)? *CSV *${capabilityYesNo}$`, 'iu');
+const handoffHelpLookup = new RegExp(
+  `^(?:${capabilityModelOff}${capabilityCan}(?:(?:做|完成|處理) *)?(?:具名)?交接 *${capabilityYesNo}` +
+  '|(?:請問[, ]*)?(?:要)?(?:怎麼|如何)(?:開始|做|完成)(?:具名)?交接[。?]?' +
+  '|(?:請問[, ]*)?(?:要)?(?:怎麼|如何)(?:補答|補上)交接(?:裡|中|的)?(?:缺少的|待補的)?(?:欄位|資料)[。?]?' +
+  '|交接(?:缺|少)(?:一)?(?:欄|資料)[, ]*(?:怎麼|如何)補(?:答|上)?[。?]?)$', 'u');
 const skillCatalogLookup = /^(?:(?:請 *)?列出 *(?:可用 *)?(?:技能|skills?)|你 *(?:目前 *)?有 *(?:哪些|什麼) *(?:技能|skills?))[。?]?$/iu;
 const skillDate = '[0-9]{4}-[0-9]{2}-[0-9]{2}';
 const weekdayLookup = new RegExp(`^(?:請 *)?(?:查詢? *)?${skillDate} *(?:是 *)?(?:星期|週)幾[。?]?$`, 'u');
@@ -152,6 +179,10 @@ const dateOffsetLookup = new RegExp(
 const unitLookup = /^(?:請 *)?(?:(?:將|把) *)?-?[0-9]{1,18}(?:[./][0-9]{1,18})? *(?<source>[A-Za-z\p{Script=Han}]{1,4}) *換算 *(?:成|為) *(?<target>[A-Za-z\p{Script=Han}]{1,4})[。?]?$/u;
 const convertibleUnits = new Set('t 公噸 kg 公斤 g 克 公克 mg 毫克 km 公里 千米 m 公尺 米 dm 分米 cm 公分 厘米 mm 公釐 毫米 L l 公升 升 mL ml 毫升 h 小時 min 分鐘 s 秒'.split(' '));
 const learningStatusLookup = /^(?:請 *(?:查詢|查看|查) *)?(?:(?:目前|現在) *)?(?:本機模型|本機|LoRA) *(?:(?:目前|現在) *)?(?:學習進度|微調進度|重載驗收進度|驗收進度|學(?:習)?到(?:哪裡|哪一步))(?: *如何)?[。.!?]?$/iu;
+const abilityReviewPrompt = '(?:目前|現在) *(?:我的 *)?(?:(?:個人 *)?(?:AI *)?助理|AI) *(?:整體 *)?(?:能力|強度)(?: *如何)?';
+const abilityReviewLookup = new RegExp(`^(?:用已完成的本機驗收說明 *|(?:請 *)?依評測報告 *\\[D[1-9][0-9]{0,11}\\] *(?:和|及|與) *案例集 *\\[D[1-9][0-9]{0,11}\\] *說明 *)?${abilityReviewPrompt}[。.!?]?$`, 'iu');
+const learningAdoptionLookup = /^(?:請 *(?:查詢|查看|查) *)?(?:(?:本機|目前) *)?有(?:哪些|哪一個|沒有)?(?:可採用|已通過驗收)的(?:本機)?(?:微調|LoRA)版本(?:嗎)?[。.!?]?$/iu;
+const learningRejectionLookup = /^(?:請問 *)?最近(?:一次|一個|的)? *(?:本機 *)?(?:微調|LoRA)(?:批次|版本)? *為什麼(?:沒有|沒|未)(?:被)?(?:採用|通過(?:驗收)?)[。.!?]?$/iu;
 const reactionGameRequest = /^(?:請)? *製作 *(?:HTML *)?反應遊戲 *「([^「」\r\n]{1,40})」 *[，,] *時限 *([0-9０-９]{1,2}) *秒[。.]?$/iu;
 const memoryGameRequest = /^(?:請)? *製作 *(?:HTML *)?記憶遊戲 *「([^「」\r\n]{1,40})」 *[，,] *共 *[3-8３-８] *關[。.]?$/iu;
 const snakeGameRequest = /^(?:請 *)?(?:幫我 *)?(?:製作|做) *(?:一(?:款|個) *)?(?:HTML *)?貪食蛇(?:遊戲)?(?: *「(?<title>[^「」\r\n]{1,40})」)?(?: *[，,] *棋盤 *(?<width>[0-9０-９]{1,2}) *[×xX] *(?<height>[0-9０-９]{1,2}))?(?: *[，,] *目標 *(?<goal>[0-9０-９]{1,2}) *分)?(?: *[，,] *(?:慢速|一般|快速))?[。.!！]?$/iu;
@@ -164,6 +195,13 @@ const gameRevision = new RegExp(
   '(?:名稱|名字) *(?:改成|改為) *「(?<title>[^「」\\r\\n]{1,40})」)[。.]?$', 'u');
 const documentCalculationHistory = /^(?:請)?(?:比較文件試算回答 *#|接續文件試算 *#[1-9][0-9]{0,18} *,|沿用文件試算[ \t]*#[1-9][0-9]{0,18},[ \t]*核對正式更正與一次試算。|沿用正式結果[ \t]*#[1-9][0-9]{0,18},|以正式結果[ \t]*#[1-9][0-9]{0,18}[ \t]*為準,|(?:查(?:詢|找)?|找|搜尋)文件試算紀錄[:,]|(?:回到|改用|依照|依|按照|按|用|沿用)(?:文件試算回答 *#|(?:文件原值|原文件數值)[, ]*(?:重算|重新計算|重新算)[。!?]?$))/u;
 const formalPendingQuantity = /^(?:這個量|(?:剛才)?(?:還缺|缺少|待補|待確認)的(?:那筆|那欄|那個值))[ \t]*(?:補(?:上|成|為)?|填(?:上|為))[ \t]*-?[0-9]{1,18}(?:\.[0-9]{1,8})?[ \t]*(?:[\u4e00-\u9fff]{1,8}|[A-Za-z]{1,8})(?:,[ \t]*(?:幫我|請)?(?:把(?:差額|合計|總額|結果))?(?:接著|繼續|再)?(?:算完|重算|計算))?。?$/u;
+const namedFormalFollowup = /^(?:請)?沿用「[^「」\x00-\x1f]{1,100}」的工作,[ \t]*[^\r\n]+$/u;
+const savedFormalTrial = /^(?:請)?只查正式結果[ \t]*#[1-9][0-9]{0,18}[ \t]*當時的一次試算。?$/u;
+const formalReference = new RegExp(
+  String.raw`^(?:(?:請)?(?:沿用正式結果[ \t]*#[1-9][0-9]{0,18}|以正式結果[ \t]*#[1-9][0-9]{0,18}[ \t]*為準|沿用「[^「」\x00-\x1f]{1,100}」的工作),[ \t]*)?` +
+  String.raw`(?:我確認(?:『那筆』|「那筆」)(?:改)?指(?:[ \t]+\[D[1-9][0-9]{0,11}:L[1-9][0-9]{0,11}\][ \t]*的[ \t]*「[\u3400-\u9fffA-Za-z0-9_]{1,24}」[ \t]*正式值|[ \t]*一次試算[ \t]*#[1-9][0-9]{0,18})。?` +
+  String.raw`|我撤回(?:『那筆』|「那筆」)的指代。?|那筆(?:先|暫時)?取消,[ \t]*現在(?:還)?可以(?:交單|交件)嗎\?)$`, 'u');
+const quotedLineRead = /^(?:請)?逐字讀回這句引文「[^「」\x00-\x1f]{1,160}」。?$/u;
 const trialOrdinal = String.raw`(?:請)?(?:我選|選擇|選|用|查看|看)?\s*(?:文件試算清單(?:中的?|的))?\s*第\s*(?:[0-9]{1,2}|十[一二三四五六七八九]?|[零一二三四五六七八九])\s*(?:個|筆|項)[。!?]?`;
 const trialSelection = new RegExp(String.raw`^(?:${trialOrdinal}|(?:請)?比較 *${trialOrdinal} *(?:和|與|及) *${trialOrdinal}|(?:請)?(?:改用|用|依照|依|按) *${trialOrdinal} *的文件原值[ ,]*(?:重算|重新計算|重新算)[。!?]?)$`, 'u');
 const calculationPrefix = /^(?:(?:請(?:幫我)?|幫我)?\s*(?:精確計算|計算|算出)|(?:please\s+)?calculate\b)/iu;
@@ -172,12 +210,18 @@ const priorAnswerPrefix = '(?:上一[則輪]|上一次|上次|剛才(?:的|那�
 const priorModelQuery = '(?:是用|使用了?|用(?:了|的是|的)?|是)(?:哪個|哪一個|什麼)模型';
 const priorUsageQuery = String.raw`(?:用(?:了)?|花(?:了)?|消耗(?:了)?)多少\s*tokens?`;
 const priorQueryJoin = String.raw`[ \t]*(?:[，,、]|以及|[和及與])[ \t]*`;
-const priorAnswerLookup = new RegExp(`^${priorAnswerPrefix}(?:${[
+const priorAnswerQuery = `(?:${[
   priorModelQuery, priorUsageQuery,
   priorModelQuery + priorQueryJoin + priorUsageQuery,
   priorUsageQuery + priorQueryJoin + priorModelQuery,
   '的模型' + priorQueryJoin + String.raw`\s*tokens?\s*用量`
-].join('|')})[？?]?$`, 'iu');
+].join('|')})`;
+const answerTimingQuery = '(?:哪(?:個|一個)階段(?:最久|花(?:了)?最久)|耗時最久的是哪(?:個|一個)階段|' +
+  '各階段(?:耗時|用了多久|花了多久)|每個階段(?:用了多久|花了多久))';
+const priorAnswerLookup = new RegExp(`^${priorAnswerPrefix}${priorAnswerQuery}[？?]?$`, 'iu');
+const priorTimingLookup = new RegExp(`^${priorAnswerPrefix}${answerTimingQuery}[？?]?$`, 'u');
+const sameAnswerLookup = new RegExp(
+  String.raw`^(?:同一[則輪筆]|同一次)(?:(?:的)?(?:回答|回覆))?[ \t]*(?:${priorAnswerQuery}|${answerTimingQuery})[？?]?$`, 'iu');
 const savedTone = '(?:我)?(?:目前|現在)(?:已)?(?:儲存|存下)的(?:夥伴)?(?:回覆風格|說話風格|語氣)';
 const readSavedTone = `(?:請)?(?:逐字|完整)?(?:列出|照錄|寫出|讀出)${savedTone}(?:的?原文)?[。！]?`;
 const askSavedTone = `${savedTone}(?:原文|的完整措辭)?(?:是什麼|是哪一項)[？?]` +
@@ -190,6 +234,13 @@ const namedAssistantField = `(?:${namedAssistantTone}|語氣|訓練起步方案|
 const namedAssistantSetting = new RegExp(
   `^(?:(?:請)?逐字查閱${namedAssistantOwner}的助理${namedAssistantField}(?:[。；，]缺資料只回「未提供」)?` +
   `|${namedAssistantOwner}預設的${namedAssistantTone}，依(?:他|她)那張設定卡怎麼寫[？?]只貼(?:說話方式|設定原文))[。！]?$`, 'u');
+
+const namedAssistantUpdate = new RegExp(
+  `^(?:(?:請)?撤回${namedAssistantOwner}的(?:助理)?(?:預設)?${namedAssistantField}(?:設定)?` +
+  `|(?:先記|記錄|正式紀錄|更正[：:，]?)${namedAssistantOwner}的(?:助理)?(?:預設|平常)?${namedAssistantField}(?:設定)?` +
+  String.raw`(?:是|為|設定為|選定為|改為|改成|換成)[：:]?「[^「」\x00-\x1f]{1,100}」` +
+  `|${namedAssistantOwner}的(?:助理)?(?:預設|平常)?${namedAssistantField}(?:設定)?(?:改為|改成|換成)[：:]?` +
+  String.raw`「[^「」\x00-\x1f]{1,100}」)。?$`, 'u');
 
 const settingFollowupQuestion = /^(?:那)?(?:[他她](?:平常(?:的)?(?:說話方式|回覆語氣|聊天口吻)|平常怎麼說話)|[他她]的(?:開頭方式|訓練起點|訓練起步方案))(?:呢|怎麼寫)?[？?](?:\s*有定案就貼原句[，,]缺資料回「未提供」[，,]若不知道指誰就只問我是哪一位[。！]?)?$/u;
 const settingReplyPrefix = '(?:我指(?:的)?(?:是)?|這次說的是)?';
@@ -206,6 +257,7 @@ const literalRead = '(?:請)?(?:逐字|照原文|照原句|原封不動)(?:寫�
 const trainingField = '(?:(?:(?:個人|自己的|我的)?(?:AI[ ]?)?(?:助理|模型))的?訓練方案' +
   '|(?:模型)?底座(?:和|與|及|、)訓練環境(?:的?(?:安排|方案|設定))?)';
 const trainingIntro = String.raw`(?:(?:我要|我準備|我打算)(?:開始)?(?:微調|訓練)(?:自己的|我的)(?:AI[ ]?)?(?:助理|模型)[。．.!！][ \t]*)?`;
+const learningTiming = '本機(?:模型)?(?:持續)?學習的?(?:時機|開始條件)';
 const toneField = '(?:(?:回覆|說話|回答)風格|(?:回覆|說話)?語氣)';
 const toneDefault = '(?:平常|平時|日常|預設)的?';
 const toneCondition = String.raw`(?:平常|平時|日常)(?:沒有|沒|未)(?:特別|另外|另行)(?:交代|指定|要求)(?:回覆|說話)?語氣(?:時)?[，,][ \t]*`;
@@ -262,6 +314,8 @@ const personalConfirmationLookup = new RegExp(`^(?:${[
   '(?:平常|平時)(?:沒有|未)另外指定語氣時[，,]我希望這位 ?AI ?夥伴' +
     '(?:用什麼方式回話|用什麼語氣回答)[？?]' + personalWording,
   trainingIntro + approvedOriginal(trainingField),
+  approvedOriginal(learningTiming),
+  `(?:請問[，,]?)?${approved}${learningTiming}(?:是什麼|為何|是何時|是什麼時候)[？?]`,
   handoffRecall,
   reinstallRecall,
   rebuildRecall,
@@ -278,6 +332,41 @@ const personalHandoffField = String.raw`([A-Za-z_][A-Za-z0-9_]{0,31})[ \t]*(?:�
 const personalHandoffLookup = new RegExp(
   String.raw`^(?:交付|匯出)我的(?:個人)?助理設定(?:交接)?[ \t]*JSON。[ \t\r\n]*鍵名[ \t]*${personalHandoffField}` +
   String.raw`[，,、][ \t]*${personalHandoffField}。[ \t\r\n]*無法確認的欄位填[ \t]*null[。．.]?$`, 'u'
+);
+const quotedPersonalHandoff = /^(?:請)?(?:交接|匯出)我的(?:個人)?助理設定[，,][ \t]*(?:請)?只(?:交|回|輸出)(?:一行|單行)[ \t]*JSON。[ \t\r\n]*([^。\r\n]{1,240})。[ \t\r\n]*(?:(?:缺資料|無法確認的欄位)填[ \t]*null|缺資料只問缺少的欄位)[。．.]?$/u;
+const personalHandoffKey = String.raw`「([\u3400-\u9fffA-Za-z_][\u3400-\u9fffA-Za-z0-9_]{0,31})」`;
+const quotedPersonalSettings = {
+  '日常語氣': 'tone', '回覆語氣': 'tone', '平常的回覆風格': 'tone',
+  '訓練方案': 'training', '底座與訓練方式': 'training', '底座來源與本機訓練做法': 'training',
+  '本機學習時機': 'timing', '本機學習開始條件': 'timing',
+};
+const quotedPersonalTopics = '(' + Object.keys(quotedPersonalSettings).join('|') + ')';
+const quotedPersonalField = new RegExp(
+  String.raw`^(?:${personalHandoffKey}[ \t]*(?:填|為)${approved}${quotedPersonalTopics}` +
+  String.raw`|填${personalHandoffKey}[ \t]*為${approved}${quotedPersonalTopics})$`, 'u');
+function matchesQuotedPersonalHandoff(declarations) {
+  const fields = declarations.split(/[，,、][ \t]*(?:並[ \t]*)?/u);
+  if (fields.length > 3) return false;
+  const keys = new Set();
+  const topics = new Set();
+  for (const field of fields) {
+    const match = quotedPersonalField.exec(field);
+    if (!match) return false;
+    keys.add(match[1] ?? match[3]);
+    topics.add(quotedPersonalSettings[match[2] ?? match[4]]);
+  }
+  return keys.size === fields.length && topics.size === fields.length;
+}
+const personalSettingsTone = '(?:(?:平常|平時|日常|預設)的?)?(?:回覆方式|說話方式|(?:回覆|說話|回答)風格|(?:回覆|說話)?語氣)';
+const personalSettingsTraining = '(?:(?:本機|原定)的?)?(?:訓練|微調)(?:方案|安排|設定)';
+const personalSettingsTopics = [personalSettingsTone, personalSettingsTraining, learningTiming];
+const personalSettingsField = '(?:' + personalSettingsTopics.join('|') + ')';
+const personalSettingsJoin = String.raw`[ \t]*(?:以及|和|與|跟|及|、)[ \t]*`;
+const personalSettingsLookup = new RegExp(
+  String.raw`^(?:(?:請問[，,]?)|(?<list>(?:請)?(?:分別列出|列出|讀回|讀出)))?[ \t]*` +
+  '我(?:已經|早已|已|先前|之前|原先)(?:正式)?(?:確認|確定|定案|核定|定下)的' +
+  `(?<first>${personalSettingsField})${personalSettingsJoin}(?<second>${personalSettingsField})` +
+  '(?<question>(?:各|分別)?(?:是什麼|為何))?[。．！？.!?]?$', 'u'
 );
 const personalDeliveryTone = '(?:平常|平時|日常)(?:回覆方式|說話方式|語氣|回覆風格)';
 const personalDeliveryTraining = '(?:長期|原定)(?:訓練|微調)方案';
@@ -302,6 +391,9 @@ function personalFormatReplySource(question) {
   } else if (!reply.value.trim() || [...reply.value].length > 2000 || /[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]/u.test(reply.value)) {
     return null;
   }
+  if (personalFormatParent.format === 'settings_json') {
+    return !reply.position && reply.scope === personalFormatParent.key ? personalFormatParent.id : null;
+  }
   if (reply.scope) {
     const {work, key, topic} = personalFormatParent;
     const label = new RegExp(`^${topic === 'tone' ? personalDeliveryTone : personalDeliveryTraining}$`, 'u');
@@ -310,6 +402,16 @@ function personalFormatReplySource(question) {
   return personalFormatParent.id;
 }
 function matchesPersonalConfirmation(question) {
+  const settings = personalSettingsLookup.exec(question)?.groups;
+  if (settings) {
+    const same = personalSettingsTopics.some(topic => {
+      const label = new RegExp(`^${topic}$`, 'u');
+      return label.test(settings.first) && label.test(settings.second);
+    });
+    return Boolean(settings.list || settings.question) && !same;
+  }
+  const quoted = quotedPersonalHandoff.exec(question);
+  if (quoted) return matchesQuotedPersonalHandoff(quoted[1]);
   if (question.length <= 360) {
     if (personalCsvDelivery.test(question)) return true;
     const line = personalLineDelivery.exec(question);
@@ -333,6 +435,10 @@ const currentFieldResume = new RegExp(
   String.raw`^(?:請)?(?:接回|接續|找回)「${currentItem}」(?:上一次|上次|之前|先前)的交接摘要` +
   String.raw`[，,。][ \t]*(?:(?:先)?(?:把|將)?[^\r\n]{1,180}?[，,。；;][ \t]*)?` +
   String.raw`(?:請)?(?:並|再)?(?:匯出|下載)(?:成|為)?(?:最新版|最新的|新版)?[ \t]*[Cc][Ss][Vv][。.！!]?$`, 'u');
+const currentFieldReissue = new RegExp(
+  String.raw`^(?:請)?(?:把|將)「${currentItem}」的交接[，, \t]*` +
+  String.raw`(?:格式照舊|照(?:原|上次的)格式)[，, \t]*(?:再交(?:付)?一份|重新交付)[。.！!]?$`, 'u');
+const currentFieldNumberedReissue = /^(?:請)?(?:照|按|沿用)交接[ \t]+#[1-9][0-9]{0,18}[ \t]*的格式[，, \t]*(?:再交(?:付)?一份|重新交付)[。.！!]?$/u;
 const currentFieldJson = new RegExp(
   String.raw`^(?:${currentFieldQuestion}|(?:要交班了[，,])?(?:請)?幫我填「${currentItem}」的${currentFieldList}現在各是什麼[。？?])` +
   String.raw`[ \t\r\n]*(?:請以單行 JSON 回覆|(?:請)?只(?:交|回)一行 JSON)[，,][ \t]*(?:包含|鍵為|欄位為)` +
@@ -341,16 +447,46 @@ const currentFieldJson = new RegExp(
   '有生效定案就填值；沒定案、撤回或資料衝突就填「待確認」。' +
   '原話逐字貼足以證明現況的整句（含標點），找不到原話填空字串。' +
   '「追問」是尚需請我確認的欄名陣列，沒有則空陣列。)?' +
-  '(?:若有兩個仍有效的選項，另加「候選」鍵，值為按原話依序列出的選項陣列。)?$', 'u');
+  '(?:若有兩個仍有效的選項，另加「候選」鍵，值為按原話依序列出的選項陣列。|候選請按欄名分組。)?$', 'u');
 const currentFieldFollowup = /^(?:那|那麼)[ \t]*「[\u3400-\u9fff]{2,20}」(?:呢|目前生效的是什麼)[？?]$/u;
+const currentFieldNamedRevision = new RegExp(
+  String.raw`^(?:請)?(?:回到|接回|回來看)「${currentItem}」的${currentField}` +
+  String.raw`[，,。；;][ \t]*(?:我(?:已|確認)?|請|就)?(?:改用|改為|改成)[ \t]*` +
+  String.raw`「([^「」\x00-\x1f\x7f-\x9f\u2028\u2029]{1,100})」[。.]?$`, 'u');
+const currentFieldRevisionPart = new RegExp(currentFieldNamedRevision.source.slice(1, -1), 'uy');
+const currentFieldWithdrawalPart = new RegExp(
+  String.raw`(?:我)?(?:先|已)?(?:撤回|撤銷)「${currentItem}」的(?:${currentField}|[\u3400-\u9fff]{2,20})[。.]?`, 'uy');
+const currentFieldReissuePart = new RegExp(currentFieldNumberedReissue.source.slice(1, -1), 'uy');
+const currentFieldRevisionSeparator = /[ \t]*(?:[；;，,]|\r?\n)[ \t\r\n]*/uy;
+const currentPairedHandoff = new RegExp(
+  String.raw`^(?:(?:交班|交接)前[，,]?[ \t]*)?(?:(?:請|麻煩)[ \t]*)?(?:(?:幫我|替我)[ \t]*)?` +
+  String.raw`(?:核對|查核|查閱|確認)「${currentItem}」(?:和|與|及|、)「${currentItem}」的(?:目前(?:生效)?的|現行的)?` +
+  String.raw`(?:${currentField}|[\u3400-\u9fff]{2,20})[。.]\s*` +
+  String.raw`(?:(?:按|照|按照)(?:這個|上述|所列)(?:順序|次序)[，,]?[ \t]*)?(?:請)?` +
+  String.raw`(?:給|回|輸出)(?:我)?(?:一行|單行)[ \t]*JSON[，,][ \t]*` +
+  String.raw`(?:工作名稱當欄名|用工作名稱當鍵名)[，,][ \t]*另加「追問」[。.]\s*` +
+  String.raw`(?:沒定案的欄填|待確認欄填)[ \t]*null[，,][ \t]*只問(?:還缺的那件|缺少的工作與欄位)[。.]?$`, 'iu');
+const pairedHandoffExport = /^(?:請)?(?:把|將)交接[ \t]+#[1-9][0-9]{0,18}(?:[ \t]*的已確認工作)?[ \t]*(?:匯出成|匯出為|下載成|下載為)[ \t]*CSV[。.，,；;][ \t]*(?:依序|按順序)(?:保留|列出)工作、欄位、交付值、來源訊息編號[。.]?$/iu;
+const currentFieldReplyVerb = String.raw`(?:我)?(?:就用|確認用|用|就選|選用|選(?:擇)?)`;
+const currentFieldQuotedValue = String.raw`「[^「」\x00-\x1f\x7f-\x9f\u2028\u2029]{1,100}」`;
+const currentFieldReplyValue = currentFieldReplyVerb +
+  String.raw`(?:${currentFieldQuotedValue}|第[ \t]*[一二12][ \t]*(?:個|筆|項))[。.]?`;
 const currentFieldJsonReply = new RegExp(
-  String.raw`^(?:${currentField}[ \t]*(?:[，,][ \t]*)?)?(?:我)?(?:就用|確認用|用|就選|選用|選(?:擇)?)` +
-  String.raw`(?:「[^「」\x00-\x1f\x7f-\x9f\u2028\u2029]{1,100}」|第[ \t]*[一二12][ \t]*(?:個|筆|項))[。.]?$`, 'u');
+  String.raw`^(?:${currentField}[ \t]*(?:[，,][ \t]*)?)?${currentFieldReplyValue}$`, 'u');
+const currentHandoffLiteralReply = new RegExp(
+  String.raw`^(?:${currentField}[ \t]*(?:[，,][ \t]*)?)?${currentFieldReplyVerb}${currentFieldQuotedValue}[。.]?$`, 'u');
+const currentFieldNumberedReply = new RegExp(
+  String.raw`^(?:請)?(?:接回|接續|續填)交接[ \t]+#([1-9][0-9]{0,18})[ \t]*[，,][ \t]*` +
+  String.raw`(?:(?:${currentField}|[\u3400-\u9fff]{2,20}?)[ \t]*(?:[，,][ \t]*)?)?${currentFieldReplyValue}$`, 'u');
 const currentFieldJsonRevision = new RegExp(
   String.raw`^(?:我)?(?:已)?(?:確認|核准)「${currentItem}」的(${currentField}|[\u3400-\u9fff]{2,20})(?:改成|改為)` +
   String.raw`「([^「」\r\n\x00-\x1f]{1,100})」[。.]?$`, 'u');
 const currentFieldJsonWithdrawal = new RegExp(
   String.raw`^(?:我)?(?:先|已)?(?:撤回|撤銷)「${currentItem}」的(${currentField}|[\u3400-\u9fff]{2,20})[。.]$`, 'u');
+const currentFieldJsonCandidates = new RegExp(
+  String.raw`^「${currentItem}」的([\u3400-\u9fff]{2,20}?)(?:有兩份都還有效的記載|有兩筆仍有效的(?:紀錄|記錄))[，,]分別是` +
+  String.raw`「([^「」\r\n\x00-\x1f]{1,100})」(?:與|和|、)「([^「」\r\n\x00-\x1f]{1,100})」[，,]` +
+  String.raw`(?:目前沒有指定採哪份|尚未指定採用哪一筆)[。.]?$`, 'u');
 const currentFieldSummaryChange = new RegExp(
   String.raw`^(?:我確認[ \t]*)?(?<field>${currentField}|[\u3400-\u9fff]{2,20}?)[ \t]*(?:改到|改成|改為|就定在)[ \t]*` +
   String.raw`(?:「(?<quoted>[^「」\x00-\x1f\x7f-\x9f\u2028\u2029]{1,100})」|(?<plain>[A-Za-z0-9\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff \t:：-]{0,99}))` +
@@ -359,6 +495,13 @@ const ambiguousSummaryChange = /或|還是|可能|也許|尚未|還沒|(?:待|�
 const summaryCsvUpdate = /^([^\r\n]{1,180}?)[。.；;，,][ \t\r\n]*(?:請)?(?:並|再)?(?:把|將)(?:整份|這份|這次)交接(?:摘要)?(?:做成|匯出成|匯出)(?:可下載的)?[ \t]*[Cc][Ss][Vv][。.！!]?$/u;
 function revisesCurrentField(question) {
   if (!currentFieldJsonScope) return false;
+  const candidates = currentFieldJsonPending && !currentFieldJsonScope.summary &&
+    currentFieldJsonCandidates.exec(question);
+  if (candidates) {
+    const [, item, field, first, second] = candidates;
+    return item === currentFieldJsonScope.item && currentFieldJsonScope.fields.includes(field) &&
+      Boolean(first.trim() && second.trim() && first !== second);
+  }
   const revision = currentFieldJsonRevision.exec(question);
   const withdrawal = currentFieldJsonScope.summary ? null : currentFieldJsonWithdrawal.exec(question);
   const change = withdrawal ?? revision;
@@ -375,12 +518,65 @@ function changesCurrentSummary(question) {
     currentFieldJsonScope.fields.includes(change.field.replace(/^「|」$/gu, '')));
 }
 function repliesToCurrentField(question) {
+  if (currentHandoffReplyParent) return currentHandoffLiteralReply.test(question);
   return currentFieldParent && (currentFieldFollowup.test(question) ||
-    (currentFieldJsonPending && currentFieldJsonReply.test(question)) ||
+    ((currentFieldSinglePending || currentFieldJsonPending) && currentFieldJsonReply.test(question)) ||
     revisesCurrentField(question) || changesCurrentSummary(question));
 }
+function matchesCompoundFieldReissue(question) {
+  if (question.length > 1400 || !question.includes('#')) return false;
+  let offset = 0;
+  let edits = 0;
+  let hasRevision = false;
+  let hasSource = false;
+  while (offset < question.length && edits <= 6) {
+    currentFieldRevisionPart.lastIndex = offset;
+    currentFieldWithdrawalPart.lastIndex = offset;
+    currentFieldReissuePart.lastIndex = offset;
+    const revision = currentFieldRevisionPart.exec(question);
+    const withdrawal = revision ? null : currentFieldWithdrawalPart.exec(question);
+    const delivery = !revision && !withdrawal && !hasSource && currentFieldReissuePart.exec(question);
+    if (revision?.[1].trim() && revision[2].trim()) {
+      hasRevision = true;
+      edits++;
+    } else if (withdrawal?.[1].trim()) edits++;
+    else if (delivery) hasSource = true;
+    else return false;
+    const clause = (revision || withdrawal || delivery)[0];
+    const end = offset + clause.length;
+    if (end === question.length) return edits >= 2 && edits <= 6 && hasSource && hasRevision;
+    if ('。.！!'.includes(clause.at(-1))) {
+      offset = question.length - question.slice(end).trimStart().length;
+    } else {
+      currentFieldRevisionSeparator.lastIndex = end;
+      if (!currentFieldRevisionSeparator.exec(question)) return false;
+      offset = currentFieldRevisionSeparator.lastIndex;
+    }
+  }
+  return false;
+}
 function matchesCurrentChatFields(question) {
+  if (currentFieldNumberedReply.test(question) || (question.length <= 180 && pairedHandoffExport.test(question))) return true;
+  const paired = question.length <= 360 ? currentPairedHandoff.exec(question) : null;
+  if (paired && paired[1] !== paired[2] && paired.slice(1).every(name => name.trim() && name !== '追問')) return true;
+  const revision = currentFieldNamedRevision.exec(question);
+  if (revision?.[1].trim() && revision[2].trim()) return true;
+  if (question.length <= 420 && question.includes('#')) {
+    let matches = 0;
+    for (const separator of question.matchAll(/[。.;；，,\n]/gu)) {
+      const start = separator.index;
+      const left = question.slice(0, start + ('。.'.includes(separator[0]) ? 1 : 0)).trim();
+      const right = question.slice(start + 1).trim();
+      for (const [edit, delivery] of [[left, right], [right, left]]) {
+        const change = currentFieldNamedRevision.exec(edit);
+        if (change?.[1].trim() && change[2].trim() && currentFieldNumberedReissue.test(delivery)) matches++;
+      }
+    }
+    if (matches === 1) return true;
+  }
+  if (matchesCompoundFieldReissue(question)) return true;
   if (currentFieldResume.exec(question)?.[1].trim()) return true;
+  if (currentFieldReissue.exec(question)?.[1].trim() || currentFieldNumberedReissue.test(question)) return true;
   const json = currentFieldJson.exec(question);
   const summary = currentFieldSummary.exec(question);
   const match = json || summary || currentChatFieldLookup.exec(question);
@@ -679,12 +875,14 @@ async function api(route, data, signal) {
     }
     const error = new Error(payload.error || ('本機網站回報 HTTP ' + response.status + '。'));
     error.status = response.status;
+    if (Array.isArray(payload.selection_issues)) error.selectionIssues = payload.selection_issues;
     throw error;
   }
   return payload;
 }
 function showDesktopConnectionError(status, message) {
   connected = false;
+  modelIssue = null;
   if (status === 401) {
     invalidatePowerRead();
     hasPowerStatus = false;
@@ -990,6 +1188,8 @@ function permissionRevisionSource(question) {
   return /^(?:改用\s*「[^「」。\r\n]{2,44}」|(?:更正[：:]\s*)?(?:我(?:自己|本人)?的|本人的|[\u3400-\u9fff]{2,4}(?:操作|使用|匯出|借用|拍照|用|進入|複製)))/u.test(question)
     ? permissionRevisionParent : null;
 }
+const numberedHandoffOpening = /^(?:回到|接續)(?:剛才|剛剛)「[^」]+」(?:那份|的交接)[，,]\s*(?:給我|回(?:我)?|輸出)(?:一行|單行)「(?:完整)?工作名稱｜地點｜時段｜原始單號」[。.]\s*(?:如果|若)(?:還|仍)?有兩份(?:適用|可用)[，,]\s*只問(?:我)?(?:要)?選哪(?:個|一個)單號[。.]?$/u;
+const numberedHandoffReply = /^(?:(?:請用|我選|選|就用)\s*(?:單號\s*)?)?(?:[A-Za-z]{1,8}-[0-9]{1,12}|「[A-Za-z]{1,8}-[0-9]{1,12}」)[。.]?$/u;
 const documentRepair = new RegExp(
   String.raw`^接續文件核對[ \t]*#[1-9][0-9]{0,18}[，,][ \t]*補[ \t]*${documentLineRange}[ \t]*為[ \t]*${documentLineRange}[。.]?$`, 'iu');
 const inlineDocumentScope = new RegExp(
@@ -1002,8 +1202,12 @@ function isDocumentRepairRequest(question) {
     /(?:缺資料|缺欄|缺項|有缺|沒定案|讀不到)[^。！？；]{0,40}(?:先|仍)(?:交|列|保留|提供)/u.test(task) &&
     !/JSON|Markdown|表格|逐字引用/u.test(task) && inlineDocumentScope.test(task.normalize('NFKC'));
 }
+function selectedModelIssue() {
+  return selection?.batch && modelIssue?.batch === selection.batch ? modelIssue.message : '';
+}
 function canSubmitQuestion(question) {
   if (powerSync !== 'ready') return false;
+  if (mode === 'chat' && selectedModelIssue() && !$('zero-model-tokens').checked) return false;
   if (personalFormatParent && personalFormatOrdinal.test(question)) {
     return ['chat', 'off'].includes(mode) && Boolean(personalFormatReplySource(question));
   }
@@ -1019,7 +1223,14 @@ function canSubmitQuestion(question) {
   if (question === briefMessagePrefix || question.match(selectedMessagePrefix)?.[0] === question) return false;
   // The bridge validates the whole question before admitting a local lookup.
   const lookup = /^(?:請)?(?:查|查閱|讀取)已確認的答案[：:][ \t]*(?:[^\r\n]+[?？]|「[^「」\x00]{1,2000}」|『[^『』\x00]{1,2000}』)$/u;
-  const conversationLookup = /^(?:請問[，, \t]*)?(?:在)?(?:這段|這個|本)對話(?:裡|內|中)?[，, \t]*(?:「[^「」\r\n\x00]{1,2000}」|『[^『』\r\n\x00]{1,2000}』)[，, \t]*(?:之前|先前|已)?確認(?:過)?的答案(?:是什麼|為何)[？?]$/u;
+  const dialogue = '(?:這段|這個|本)對話(?:裡|內|中)?';
+  const dialoguePrefix = String.raw`(?:在)?${dialogue}[，, \t]*`;
+  const quotedQuestion = String.raw`(?:「[^「」\r\n\x00]{1,2000}」|『[^『』\r\n\x00]{1,2000}』)`;
+  const conversationLookup = new RegExp(String.raw`^(?:請問[，, \t]*)?${dialoguePrefix}${quotedQuestion}[，, \t]*(?:之前|先前|已)?確認(?:過)?的答案(?:是什麼|為何)[？?]$`, 'u');
+  const spokenSubject = String.raw`(?:(?:${dialoguePrefix})?我|我在${dialogue}[ \t]*)`;
+  const spokenConfirmedAnswer = new RegExp(
+    String.raw`^(?:請問[，, \t]*)?${spokenSubject}(?:對|針對)[ \t]*${quotedQuestion}[，, \t]*` +
+    String.raw`(?:這(?:道|個|一)題[，, \t]*)?(?:之前|先前|最後|已)?(?:正式)?(?:確認(?:過)?|定案|核定)的(?:答案|答覆|原話)(?:是什麼|為何)[？?]$`, 'u');
   const normalized = question.normalize('NFKC');
   const scopedDocumentLookup = /^(?:(?:請|麻煩)\s*)?(?:只|僅|單純)(?:根據|依據|依照|依|參考|使用|用|看)\s*(?:[^\r\n\[，,。]{0,48}(?:文件|檔案)|\[D\d{1,12}:L\d{1,12})/iu;
   const scopedDocumentFollowup = /^(?:沿用上則的確認更正和指定文件行。|(?:(?:請|麻煩)\s*)?(?:(?:只|僅)\s*)?(?:沿用|使用)\s*(?:上則|上一則)(?:的)?(?:(?:指定|所選)(?:的)?)?(?:文件(?:行)?|檔案)[\s，,。:：]*)(?=(?:(?:請\s*)?(?:分別|逐一)?\s*(?:回答|列出|核對|查出|提供)|[^。\r\n]{1,40}(?:多少|呢)[。!?]*$))/u;
@@ -1047,10 +1258,14 @@ function canSubmitQuestion(question) {
     ($('zero-model-tokens').checked || isScopedHandoffOpening(question) || scopedHandoffReplySource(question) ||
       isScopedHandoffRevision(question) || isScopedHandoffResume(question) ||
       isResourcePlanOpening(question) || resourcePlanReplySource(question) || permissionRevisionSource(question) ||
-      canReplyToTool(question) || lookup.test(question) || conversationLookup.test(question) || priorAnswerLookup.test(question) ||
+      (question.length <= 200 && numberedHandoffOpening.test(question)) || (numberedHandoffParent && numberedHandoffReply.test(question)) ||
+      canReplyToTool(question) || lookup.test(question) || conversationLookup.test(question) ||
+      spokenConfirmedAnswer.test(question) || priorAnswerLookup.test(question) ||
+      (question.length <= 120 && (sameAnswerLookup.test(question) || priorTimingLookup.test(question))) ||
       (question.length <= 200 && (numberedMessageCopy.test(normalized) || numberedFieldCopy.test(normalized))) ||
       (question.length <= 200 && (numberedMessageComparison.test(normalized) || nextMessageComparison.test(normalized))) ||
       canCopyLiteralField(question) || savedToneLookup.test(question) || namedAssistantSetting.test(question) || settingFollowupQuestion.test(question) ||
+      (question.length <= 160 && namedAssistantUpdate.test(question)) ||
       (settingFollowupParent && settingFollowupReply.test(question)) || matchesBatchChoice(question) || batchFollowup(question) ||
       matchesPersonalConfirmation(question) || personalFormatReplySource(question) || namedConfirmationLookup.test(question) ||
       matchesCurrentChatFields(question) || matchesCurrentLineDelivery(question) || repliesToLineChoice(question) ||
@@ -1071,6 +1286,10 @@ function canSubmitQuestion(question) {
       quantityFollowupSource(question) || namedConfirmationSource(question) ||
       nextDocumentComparison.test(normalized) || reviseDocumentComparison.test(normalized) || isCalculation(normalized) ||
       documentCalculation.test(normalized) || documentCalculationHistory.test(normalized) ||
+      (question.length <= 360 && namedFormalFollowup.test(normalized)) ||
+      (question.length <= 64 && savedFormalTrial.test(normalized)) ||
+      (question.length <= 360 && formalReference.test(normalized)) ||
+      (question.length <= 180 && quotedLineRead.test(question)) ||
       isPendingFormalQuantity(question) ||
       ([...question].length <= 640 && documentProjection.test(question)) ||
       projectHistoryLookup.test(normalized) || projectSourceLookup.test(question) || githubSourceLookup.test(question) ||
@@ -1078,8 +1297,11 @@ function canSubmitQuestion(question) {
       (question.length <= 160 && githubChangeDiff.test(normalized)) || review?.owner || review?.repo || review?.project ||
       (question.length <= 80 && (githubPublicLookup.test(normalized) || projectSyncLookup.test(normalized))) ||
       (capabilityQuestion.length <= 80 && (webCapabilityLookup.test(capability) || toolCapabilityLookup.test(capability) ||
-        skillCatalogLookup.test(capability))) || exactSkill ||
-      (question.length <= 100 && learningStatusLookup.test(capability)) ||
+        skillCatalogLookup.test(capability) || handoffCsvHelpLookup.test(capability) || handoffHelpLookup.test(capability) ||
+        codingHelpLookup.test(capability) || codingCostLookup.test(capability) || codingCostFollowup.test(capability))) || exactSkill ||
+      (question.length <= 100 && (learningStatusLookup.test(capability) || learningAdoptionLookup.test(capability) ||
+        learningRejectionLookup.test(capability))) ||
+      (question.length <= 140 && abilityReviewLookup.test(capability)) ||
       canCreateGame(question) ||
       canReviseGame(question) ||
       canSelectTrial(normalized)));
@@ -1105,6 +1327,7 @@ function powerStatusText() {
   const isTraining = mode === 'training';
   const prefix = isTraining ? '訓練已開啟' : '使用模型已開啟';
   if (!current?.running || current.local_lookup || (isTraining && current.kind !== 'learning')) {
+    if (!isTraining && selectedModelIssue()) return prefix + ' · 所選 LoRA 無法使用';
     if (!isTraining && current?.chat_model_loaded === true) return prefix + ' · 模型已載入';
     if (!isTraining && current?.chat_model_loaded === false) return prefix + ' · 送出訊息後載入';
     return prefix + ' · 待命';
@@ -1112,7 +1335,7 @@ function powerStatusText() {
   const fit = job?.id === current.id && job?.started_at === current.started_at &&
     job?.stage === current.stage && job?.mode === mode ? job?.training_progress : null;
   const stage = current.kind === 'improvement' ? improvementJobText(current) :
-    current.kind === 'learning' && current.stage === 'training' ? trainingFitText(fit) :
+    current.kind === 'learning' ? learningStageText(current.stage, current.learning_wait, fit) :
     current.stage === 'chat_loading' ? `${stages.chat_loading} · ${loadingProgressText(current.load_percent)}` :
     stages[current.stage];
   return prefix + ' · ' + (stage || '工作處理中');
@@ -1131,13 +1354,25 @@ function powerProgressText() {
 }
 function chatInputBudgetText(job) {
   const budget = job.input_budget;
-  return job.stage === 'chat_completing' && Number.isSafeInteger(budget?.tokens) &&
+  return ['chat_completing', 'chat_prefill', 'chat_generating'].includes(job.stage) && Number.isSafeInteger(budget?.tokens) &&
     Number.isSafeInteger(budget?.limit) && budget.tokens > 0 && budget.tokens <= budget.limit
     ? `已分詞 ${budget.tokens.toLocaleString('zh-TW')} / ${budget.limit.toLocaleString('zh-TW')} tokens` : '';
 }
+function learningStageText(stage, wait, fit) {
+  if (stage === 'training') return trainingFitText(fit);
+  if (stage === 'waiting' && Number.isInteger(wait?.idle_seconds) && Number.isInteger(wait.required_seconds)) {
+    const elapsed = `Windows 已閒置 ${wait.idle_seconds} / ${wait.required_seconds} 秒`;
+    if (wait.reason === 'gpu_lease') return '已達閒置門檻 · 等候本機 GPU 鎖釋放';
+    if (wait.reason === 'idle') return elapsed;
+  }
+  return stages[stage] || stage;
+}
 function trainingFitText(progress) {
   if (!progress) return '正在準備本機微調';
-  if (progress.phase === 'loading') return '正在載入 BF16 訓練權重';
+  if (progress.phase === 'loading') {
+    const total = Number.isInteger(progress.total) ? ` · 預計 ${progress.total} 步` : '';
+    return '正在載入 BF16 訓練權重' + total;
+  }
   return `${stages.training} · 已完成 ${progress.step}/${progress.total} 步`;
 }
 function busyState() {
@@ -1146,10 +1381,20 @@ function busyState() {
   const editor = $('question');
   const brief = $('brief-message');
   const zeroTokens = $('zero-model-tokens');
+  const modelNotice = $('model-availability');
+  const modelProblem = selectedModelIssue();
+  const sourceState = exampleSourceState[modelIssue?.source_state];
+  const availability = modelProblem && sourceState ? modelProblem + ' · ' + sourceState : modelProblem;
+  modelNotice.hidden = !modelProblem;
+  if (modelNotice.textContent !== availability) modelNotice.textContent = availability;
+  $('model-recovery').hidden = !modelProblem;
+  $('model-source-details').disabled = !connected;
+  $('model-recover-base').disabled = !connected || inProgress || mode === 'stopping' ||
+    models[selection?.id]?.available === false;
   zeroTokens.disabled = !connected || inProgress || viewLoading || !['off', 'chat'].includes(mode);
   $('send').disabled = !connected || inProgress || viewLoading || draftConflict || !canSubmitQuestion(editor.value.trim());
   $('retry').disabled = !connected || powerSync !== 'ready' || inProgress || viewLoading || zeroTokens.checked || Boolean(retryAttempt?.plan_sources_changed) ||
-    !(mode === 'chat' || (mode === 'off' && retryAttempt?.local_lookup));
+    !((mode === 'chat' && !modelProblem) || (mode === 'off' && retryAttempt?.local_lookup));
   editor.placeholder = namedConfirmation?.records ? '可以輸入「選第1筆」，或按上方按鈕…' :
     namedConfirmation?.kind === 'schedule' ? '回覆可區分的日期、時間或定案編號…' :
     namedConfirmation?.kind === 'subject' ? '請回覆上一則列出的完整對象名稱…' :
@@ -1157,6 +1402,7 @@ function busyState() {
     settingFollowupParent ? '回覆你指的對象，例如「陸小姐」' :
     approvalChoiceParent ? '回覆上一則列出的文件編號，例如 [D3]' :
     personalFormatParent?.choices ? '可回覆「選第 1 個」，或提供這次要填的原句。' :
+    personalFormatParent?.format === 'settings_json' ? `可回覆 這次「${personalFormatParent.key}」填「完整原句」。` :
     personalFormatParent ? '可接著回 這次填「完整原句」。' :
     scenarioSearchId ? '可輸入「第二筆」查看剛才清單中的試算' :
     batchLookupParent?.missing === 'value' ? '可回覆 正式核定為「新值」。' :
@@ -1198,7 +1444,7 @@ function busyState() {
   $('improvement-open').disabled = !connected;
   $('improvement-holdout-style').disabled = !$('improvement-holdout').value.trim();
   $('improvement-submit').disabled = !connected || powerSync !== 'ready' || !selection || inProgress || mode !== 'chat' ||
-    !$('improvement-example').value.trim() || !$('improvement-style').value;
+    Boolean(modelProblem) || !$('improvement-example').value.trim() || !$('improvement-style').value;
   $('improvement-apply').disabled = !connected || inProgress || reviewedPreview?.ready !== true ||
     !['off', 'chat'].includes(mode);
   $('improvement-stop').hidden = !(job?.kind === 'improvement' && job.running &&
@@ -1233,6 +1479,13 @@ function busyState() {
   $('save-learning-draft').disabled = $('load-learning-draft').disabled || learningDraftRevision === null || learningDraftConflict;
   $('clear-learning-baseline').hidden = !baselineReplacement;
   $('clear-learning-baseline').disabled = !connected || inProgress;
+  const startingModel = continuationParent
+    ? `微調起點為已驗收的 LoRA 批次 ${continuationParent.slice(0, 8)}。`
+    : '微調起點為原始 Qwen3.8-27B BF16。';
+  const startingModelNotice = $('learning-starting-model');
+  if (startingModelNotice.textContent !== startingModel) startingModelNotice.textContent = startingModel;
+  $('clear-learning-continuation').hidden = !continuationParent;
+  $('clear-learning-continuation').disabled = !connected || inProgress;
   $('check-learning').disabled = !connected || inProgress || mode === 'stopping';
   $('start-learning').disabled = !canStartLearning('training');
   for (const button of $('candidates').querySelectorAll('[data-resume-learning]')) {
@@ -1251,7 +1504,9 @@ function timingNotes(timing) {
   if (!timing) return [];
   const notes = ['本輪耗時 ' + durationText(timing.total_ms), ...timing.stages.map(phase => {
     const label = (stages[phase.stage] || phase.stage).replace(/^正在/, '');
-    return label + ' · ' + durationText(phase.elapsed_ms);
+    const duration = label + ' · ' + durationText(phase.elapsed_ms);
+    return phase.stage === 'chat_loading' && Number.isInteger(phase.load_percent)
+      ? duration + ` · 最後回報 ${phase.load_percent}%` : duration;
   })];
   if (timing.inference) {
     notes.push(inferenceTimingText(timing.inference));
@@ -1365,10 +1620,16 @@ function messageNode(row, sourceSid, retry = null) {
   const label = row.source?.label ? name + ' · ' + row.source.label : name;
   const notes = [row.source?.detail].filter(Boolean);
   if (row.source?.usage) {
-    const {input_tokens, output_tokens, model_calls} = row.source.usage;
+    const {input_tokens, output_tokens, model_calls, initial_input_tokens} = row.source.usage;
     const input = input_tokens.toLocaleString('zh-TW');
     const output = output_tokens.toLocaleString('zh-TW');
     notes.push(`本輪用量 · 輸入 ${input} tokens · 回覆 ${output} tokens`);
+    if (Number.isSafeInteger(initial_input_tokens) && initial_input_tokens >= input_tokens) {
+      const initial = initial_input_tokens.toLocaleString('zh-TW');
+      const saved = initial_input_tokens - input_tokens;
+      const percent = (saved / initial_input_tokens * 100).toLocaleString('zh-TW', {maximumFractionDigits: 1});
+      notes.push(`提示版面 · 初版 ${initial} → ${input} tokens · 少 ${saved.toLocaleString('zh-TW')}（${percent}%）`);
+    }
     if (model_calls > 1) notes.push('模型呼叫 ' + model_calls + ' 次');
   }
   notes.push(...timingNotes(row.source?.timing));
@@ -1376,6 +1637,17 @@ function messageNode(row, sourceSid, retry = null) {
     const source = element('details', undefined, 'message-source');
     if (sourceSid === sid && currentLineChoice === String(row.id)) source.open = true;
     source.append(element('summary', label, 'speaker'), element('div', notes.join('\n'), 'source-detail'));
+    if (row.source?.current_field_download === true) {
+      addVerifiedDownload(source, row, sourceSid, 'current-field-history-json', '下載歷史版交接 JSON',
+        `交接歷史版-${row.id}.json`);
+    }
+    if (row.source?.current_field_csv_download === true || row.source?.scoped_handoff_csv === 'complete') {
+      addVerifiedDownload(source, row, sourceSid, 'current-field-history-csv', '下載歷史版交接 CSV',
+        `交接歷史版-${row.id}.csv`, 'text/csv');
+    }
+    if (row.source?.current_field_download === true || row.source?.current_field_csv_download === true) {
+      source.append(action('沿用此交接格式', () => fillComparisonReply(sourceSid, `照交接 #${row.id} 的格式，再交一份。`)));
+    }
     article.append(source);
   } else {
     article.append(element('div', label, 'speaker'));
@@ -1403,8 +1675,11 @@ function messageNode(row, sourceSid, retry = null) {
     article.append(action('填入定案草稿', () => fillComparisonReply(sourceSid, row.source.schedule_confirmation_draft)));
   }
   if (row.source?.comparison_download === true) {
-    article.append(action('下載 JSON', () => downloadBlob(
-      '確認紀錄比較.json', new Blob([row.content], {type: 'application/json;charset=utf-8'}))));
+    addVerifiedDownload(article, row, sourceSid, 'comparison-json', '下載 JSON', '確認紀錄比較.json');
+  }
+  if (row.source?.comparison_partial_download === true) {
+    addVerifiedDownload(article, row, sourceSid, 'comparison-partial-json', '下載已核對欄位 JSON',
+      `確認紀錄比較待核對-${row.id}.json`);
   }
   if (row.source?.schedule_download === true) {
     addVerifiedDownload(article, row, sourceSid, 'schedule-json', '下載行程 JSON', `行程-${row.id}.json`);
@@ -1412,11 +1687,20 @@ function messageNode(row, sourceSid, retry = null) {
   if (row.source?.current_field_download === true) {
     addVerifiedDownload(article, row, sourceSid, 'current-field-json', '下載交接 JSON', `交接-${row.id}.json`);
   }
+  if (row.source?.current_field_partial_json_download === true) {
+    addVerifiedDownload(article, row, sourceSid, 'current-field-partial-json', '下載待確認交接 JSON', `交接待確認-${row.id}.json`);
+  }
   if (row.source?.current_field_csv_download === true || row.source?.scoped_handoff_csv) {
     const partial = row.source.scoped_handoff_csv === 'partial';
     const label = partial ? '下載已確認欄位 CSV' : '下載交接 CSV';
     const name = partial ? `交接待確認-${row.id}.csv` : `交接-${row.id}.csv`;
     addVerifiedDownload(article, row, sourceSid, 'current-field-csv', label, name, 'text/csv');
+  }
+  if (row.source?.paired_handoff_csv_source) {
+    const confirmedOnly = row.source.paired_handoff_csv_confirmed_only === true;
+    const label = confirmedOnly ? '下載已確認工作 CSV' : '下載原版交接 CSV';
+    const filename = `交接${confirmedOnly ? '已確認' : '原版'}-${row.source.paired_handoff_csv_source}.csv`;
+    addVerifiedDownload(article, row, sourceSid, 'current-field-history-csv', label, filename, 'text/csv');
   }
   if (row.work_json_download === true) {
     article.append(action('下載此版 JSON', () => downloadBlob(
@@ -1720,6 +2004,9 @@ function showView(state, modelAtRequest) {
   if (sid !== state.sid && $('document-reader-dialog').open) $('document-reader-dialog').close();
   sid = state.sid;
   retryAttempt = state.retry;
+  const last = state.messages.at(-1);
+  answerReadParent = last?.role === 'assistant' && last.source?.answer_read_source ? String(last.id) : null;
+  codingHelpParent = last?.role === 'assistant' && last.source?.coding_help === true ? String(last.id) : null;
   scenarioSearchId = state.scenario_search;
   documentQuantityParent = state.document_quantity_parent;
   formalPending = state.formal_pending ?? null;
@@ -1733,12 +2020,15 @@ function showView(state, modelAtRequest) {
   resourcePlanPending = state.resource_plan_pending;
   resourcePlanParent = state.resource_plan_parent;
   permissionRevisionParent = state.permission_revision_parent;
+  numberedHandoffParent = state.numbered_handoff_parent;
   batchLookupParent = state.batch_lookup_parent;
   approvalChoiceParent = state.approval_choice_parent;
   settingFollowupParent = state.setting_followup_parent;
   scheduleIntentParent = state.schedule_intent_parent;
   scheduleKeepTimeParent = state.schedule_keep_time_parent;
   currentFieldParent = state.current_field_parent;
+  currentHandoffReplyParent = state.current_handoff_reply_parent ?? null;
+  currentFieldSinglePending = state.current_field_single_pending === true;
   currentFieldJsonPending = state.current_field_json_pending === true;
   currentFieldJsonScope = state.current_field_json_scope ?? null;
   currentLineChoice = state.current_line_choice ?? null;
@@ -1801,10 +2091,12 @@ const stages = {
   chat_checking: '正在核對模型設定與本機資源',
   chat_preflight: '載入權重前核對輸入 token',
   chat_launch: '正在啟動本機推理程序',
+  chat_listening: '正在等待本機推理服務開始回應',
   chat_runtime: '正在初始化推理環境',
   chat_assets: '正在核對模型權重檔案',
   chat_tokenizing: '正在套用提示格式並計算 token',
   chat_loading: '正在將模型載入 RAM 與顯存',
+  chat_initializing: '權重已載入 · 正在準備推理環境',
   chat_prefill: '正在處理輸入並建立快取',
   chat_generating: '正在逐步生成回覆',
   chat_completing: '正在處理輸入與生成回覆',
@@ -1834,6 +2126,7 @@ const resumeBlocked = {
   checkpoint_unverified: '已保存的驗收進度無法核對。',
   fit_unverified: '已保存的 LoRA 訓練結果無法核對。',
   fit_restart_unverified: '上次微調的檔案位置或完成狀態無法核對。',
+  fit_checkpoint_unverified: '上次微調的檢查點無法核對。',
   adapter_unverified: 'GGUF 適配器檔案遺失或內容已變更。',
   training_artifacts_present: '批次已有訓練檔案，請重新核對目前階段。',
   conversion_inputs_unverified: '已保存的 LoRA 權重或轉檔設定無法核對。',
@@ -1936,11 +2229,13 @@ async function pollJobStatus() {
   if (readingJobStatus) return;
   readingJobStatus = true;
   const powerAtRequest = powerRevision;
+  const modelAtRequest = modelRevision;
   const jobAtRequest = job;
   try {
     const current = await api('status', undefined, AbortSignal.timeout(powerReadTimeout));
     if (!connected || powerAtRequest !== powerRevision || current.mode !== mode || job !== jobAtRequest) return;
     job = current;
+    if (modelAtRequest === modelRevision) modelIssue = current.model_issue ?? null;
     busyState();
     void updateJobStatus(current);
   } catch {
@@ -1969,7 +2264,7 @@ async function updateJobStatus(job) {
     const state = job.kind === 'improvement' ? improvementJobText(job) :
       job.running && job.local_lookup ? '正在由本機處理 · 0 模型 tokens' :
       job.kind === 'goal' && job.running ? stages[job.stage] || '正在處理目標' :
-      job.kind === 'learning' && job.running && job.stage === 'training' ? trainingFitText(job.training_progress) :
+      job.kind === 'learning' && job.running ? learningStageText(job.stage, job.learning_wait, job.training_progress) :
       job.running && job.draft_submitted === false ? '正在整理輸入與對話背景' :
       (job.stage ? stages[job.stage] || job.stage : '');
     const submitted = !viewLoading && job.id === draftSubmission?.id ? draftSubmission : null;
@@ -2191,6 +2486,8 @@ $('chat-form').addEventListener('submit', async event => {
   const resourcePlanSource = resourcePlanParent ? {expected_resource_plan: resourcePlanParent} : {};
   const permissionSource = permissionRevisionSource(question);
   const permissionRevision = permissionSource ? {expected_permission_revision: permissionSource} : {};
+  const numberedHandoffSource = numberedHandoffParent && numberedHandoffReply.test(question)
+    ? {expected_numbered_handoff: numberedHandoffParent} : {};
   const batchSource = batchFollowup(question) || {};
   const approvalSource = approvalChoiceParent && approvalChoiceReply.test(question)
     ? {expected_approval_parent: approvalChoiceParent} : {};
@@ -2199,8 +2496,14 @@ $('chat-form').addEventListener('submit', async event => {
   const previewParent = scheduleKeepTime.test(question) ? scheduleKeepTimeParent : scheduleIntentParent;
   const scheduleIntentSource = previewParent && matchesScheduleIntent(question)
     ? {expected_schedule_intent: previewParent} : {};
-  const currentFieldSource = repliesToCurrentField(question)
-    ? {expected_current_field: currentFieldParent} : {};
+  const explicitFieldParent = currentFieldNumberedReply.exec(question)?.[1];
+  const answerSource = question.length <= 120 && sameAnswerLookup.test(question)
+    ? {expected_answer_read_parent: answerReadParent} : {};
+  const costText = question.startsWith(briefMessagePrefix) ? question.slice(briefMessagePrefix.length).trimStart() : question;
+  const costSource = costText.length <= 80 && codingCostFollowup.test(costText.normalize('NFKC'))
+    ? {expected_coding_help_parent: codingHelpParent} : {};
+  const fieldParent = explicitFieldParent ?? (repliesToCurrentField(question) ? (currentHandoffReplyParent ?? currentFieldParent) : null);
+  const currentFieldSource = fieldParent ? {expected_current_field: fieldParent} : {};
   const lineChoiceSource = repliesToLineChoice(question) ? {expected_line_choice: currentLineChoice} : {};
   const formatParent = personalFormatReplySource(question);
   const trialSource = !namedAnchor && canSelectTrial(question.normalize('NFKC')) ? {expected_scenario_search: scenarioSearchId} : {};
@@ -2210,8 +2513,8 @@ $('chat-form').addEventListener('submit', async event => {
   const quantitySource = quantityAnchor ? {expected_document_quantity: quantityAnchor} : {};
   const source = formatParent ? {expected_personal_format: formatParent} : {
     ...trialSource, ...formalSource, ...toolSource, ...quantitySource, ...namedSource, ...jsonSource, ...workSource, ...handoffSource,
-    ...scopedHandoffSource, ...resourcePlanSource, ...permissionRevision, ...batchSource, ...approvalSource,
-    ...settingSource, ...scheduleIntentSource, ...currentFieldSource, ...lineChoiceSource
+    ...scopedHandoffSource, ...resourcePlanSource, ...permissionRevision, ...numberedHandoffSource, ...batchSource, ...approvalSource,
+    ...settingSource, ...scheduleIntentSource, ...currentFieldSource, ...lineChoiceSource, ...answerSource, ...costSource
   };
   preparingDraft = true;
   busyState();
@@ -2248,17 +2551,92 @@ $('message-diff').addEventListener('click', () => {
   queueDraft();
   busyState();
 });
+function reflectMessageLineRange() {
+  const start = $('message-lines-start').valueAsNumber;
+  const end = $('message-lines-end').valueAsNumber || start;
+  for (const row of $('message-lines-preview').children) {
+    const number = Number(row.dataset.line);
+    row.setAttribute('aria-pressed', String(number >= start && number <= end));
+  }
+}
+function chooseMessageLine(draft, number) {
+  if (lineScopeDraft !== draft || sid !== draft.sid) return;
+  const status = $('message-lines-status');
+  status.textContent = '';
+  if (draft.anchor === null) {
+    $('message-lines-start').value = number;
+    $('message-lines-end').value = '';
+    draft.anchor = number;
+  } else {
+    if (Math.abs(draft.anchor - number) >= 200) {
+      status.textContent = '每次最多 200 行，請選較近的結束位置。';
+      return;
+    }
+    $('message-lines-start').value = Math.min(draft.anchor, number);
+    $('message-lines-end').value = number === draft.anchor ? '' : Math.max(draft.anchor, number);
+    draft.anchor = null;
+  }
+  reflectMessageLineRange();
+}
+async function previewMessageLines(draft, start) {
+  if (!draft || draft.sid !== sid || !Number.isInteger(start) || start < 1 || start > 999999) return;
+  draft.previewRequest?.abort();
+  const request = draft.previewRequest = new AbortController();
+  const caption = $('message-lines-caption');
+  const list = $('message-lines-preview');
+  const previous = $('message-lines-previous');
+  const next = $('message-lines-next');
+  caption.textContent = '正在讀取原文行…';
+  list.replaceChildren();
+  previous.disabled = next.disabled = true;
+  const current = () => lineScopeDraft === draft && draft.previewRequest === request && draft.sid === sid;
+  try {
+    const params = new URLSearchParams({sid: draft.sid, message_id: draft.selected[1], start: String(start)});
+    const page = await api('message-lines?' + params, undefined, request.signal);
+    if (!current() || page.sid !== draft.sid || page.message_id !== draft.selected[1] || page.start !== start) return;
+    draft.page = page;
+    caption.textContent = `訊息 #${page.message_id} · 共 ${page.line_count.toLocaleString('zh-TW')} 行`;
+    if (!page.lines.length && page.line_count) caption.textContent += ' · 這個起始行超出範圍';
+    for (const line of page.lines) {
+      const row = action('', () => chooseMessageLine(draft, line.number));
+      row.dataset.line = String(line.number);
+      row.append(element('span', String(line.number)), element('span', line.text ? line.text + (line.clipped ? '…' : '') : '（空行）'));
+      list.append(row);
+    }
+    list.scrollTop = 0;
+    previous.disabled = page.previous === null;
+    next.disabled = page.next === null;
+    reflectMessageLineRange();
+  } catch (error) {
+    if (current()) caption.textContent = error.message;
+  }
+}
+$('message-lines-previous').addEventListener('click', () => previewMessageLines(lineScopeDraft, lineScopeDraft?.page?.previous));
+$('message-lines-next').addEventListener('click', () => previewMessageLines(lineScopeDraft, lineScopeDraft?.page?.next));
+for (const id of ['message-lines-start', 'message-lines-end']) {
+  $(id).addEventListener('input', () => {
+    if (lineScopeDraft) lineScopeDraft.anchor = null;
+    $('message-lines-status').textContent = '';
+    reflectMessageLineRange();
+  });
+}
+$('message-lines-start').addEventListener('change', () => previewMessageLines(lineScopeDraft, $('message-lines-start').valueAsNumber));
 $('message-lines').addEventListener('click', () => {
   const editor = $('question');
   const selected = editor.value.match(selectedMessagePrefix);
   if (!selected || selected[2] || editor.readOnly || draftConflict) return;
-  lineScopeDraft = {sid, text: editor.value, selected};
+  lineScopeDraft = {sid, text: editor.value, selected, anchor: null, page: null};
   $('message-lines-start').value = selected[3] ?? '1';
   $('message-lines-end').value = selected[4] ?? '';
   $('message-lines-status').textContent = '';
   $('message-lines-dialog').showModal();
+  previewMessageLines(lineScopeDraft, $('message-lines-start').valueAsNumber);
 });
-$('message-lines-dialog').addEventListener('close', () => { lineScopeDraft = null; });
+$('message-lines-dialog').addEventListener('close', () => {
+  lineScopeDraft?.previewRequest?.abort();
+  lineScopeDraft = null;
+  $('message-lines-preview').replaceChildren();
+});
 $('message-lines-form').addEventListener('submit', event => {
   event.preventDefault();
   const editor = $('question');
@@ -2271,6 +2649,10 @@ $('message-lines-form').addEventListener('submit', event => {
   }
   if (!Number.isInteger(start) || !Number.isInteger(end) || !(1 <= start && start <= end && end <= 999999 && end - start < 200)) {
     status.textContent = '請指定由小到大的行號，每次最多 200 行。';
+    return;
+  }
+  if (lineScopeDraft.page && end > lineScopeDraft.page.line_count) {
+    status.textContent = '指定行超出這則訊息的原文行數。';
     return;
   }
   const [prefix, messageId] = lineScopeDraft.selected;
@@ -2603,6 +2985,11 @@ async function learningData(savedSelection = null) {
     progress.dataset.evaluationJob = row.id;
     progress.hidden = !progress.textContent;
     summary.append(element('span', label.filter(Boolean).join(' · ')), progress);
+    if (row.continues_from) summary.append(element('small', `接續自 LoRA ${row.continues_from.slice(0, 8)}`));
+    if (row.request_comparison) {
+      const {matched, total, different} = row.request_comparison;
+      summary.append(element('small', `模型輸入相同 ${matched}/${total} 題` + (different ? ` · ${different} 題不同` : '')));
+    }
     const activity = evaluationActivityText(row.evaluation_activity);
     if (activity && ['cancelled', 'interrupted', 'failed', 'stale'].includes(row.status)) {
       summary.append(element('small', activity));
@@ -2619,7 +3006,8 @@ async function learningData(savedSelection = null) {
       buttons.append(action('換一道驗收題', () => replaceHoldout(row)));
     }
     if (row.resumable) {
-      const phaseLabels = {baseline: '續做底座驗收與微調', conversion: '續做轉檔與驗收', fit: '重做微調'};
+      const fitLabel = row.fit_checkpoint_step ? `從第 ${row.fit_checkpoint_step} 步後續做微調` : '重做微調';
+      const phaseLabels = {baseline: '續做底座驗收與微調', conversion: '續做轉檔與驗收', fit: fitLabel};
       const request = {job: row.id};
       if (Object.hasOwn(phaseLabels, row.resume_phase)) request.resume_phase = row.resume_phase;
       const waiting = row.resume_phase === 'baseline' && row.interrupted_stage === 'waiting' &&
@@ -2635,14 +3023,48 @@ async function learningData(savedSelection = null) {
         buttons.append(verify);
       }
     }
-    if (row.status === 'validated' && row.id !== state.active) {
-      buttons.append(action('選用', () => selectVersion(row.id)));
+    if (row.status === 'validated' && (row.id !== state.active || state.active_unavailable)) {
+      buttons.append(action(row.id === state.active ? '重新選用' : '選用', () => selectVersion(row.id)));
+    }
+    if (row.replay_examples?.length) {
+      buttons.append(action('沿用確認更正', () => includeBatchExamples(row)));
+      if (row.can_continue) {
+        buttons.append(action('從此 LoRA 接續', () => includeBatchExamples(row, {continueFrom: true})));
+      }
     }
     line.append(summary, buttons);
     return line;
   });
   if (state.active) candidates.unshift(action('改用原始 BF16 底座', () => selectVersion(null)));
   $('candidates').replaceChildren(...candidates);
+  busyState();
+}
+function includeBatchExamples(batch, {continueFrom = false} = {}) {
+  if (pending || switching || job?.running || $('learning-edit-fields').inert) return;
+  const requested = new Map(batch.replay_examples.map(row => [row.id, String(row.revision)]));
+  const matching = [...$('examples').querySelectorAll('input[type=checkbox]')]
+    .filter(box => requested.get(box.value) === box.dataset.revision);
+  const status = $('learning-status');
+  if (matching.length !== requested.size || unavailableLearningSelection.some(row => requested.has(row.id))) {
+    status.textContent = '原批次的更正版本已無法全部核對。請重新整理待學清單。';
+    return;
+  }
+  const additions = matching.filter(box => !box.checked);
+  if (selectedLearningExamples().length + additions.length > 8) {
+    status.textContent = '每批最多 8 筆。請先取消部分勾選，再沿用這批更正。';
+    return;
+  }
+  for (const box of additions) box.checked = true;
+  if (continueFrom) {
+    continuationParent = batch.id;
+    baselineReplacement = null;
+    status.textContent = `已選擇 LoRA ${batch.id.slice(0, 8)}，原批次的確認更正已全部選取。`;
+    $('holdout-question').focus();
+  } else {
+    status.textContent = additions.length
+      ? `已加入 ${additions.length} 筆原批次更正。可再選新更正，送出前請核對題目。`
+      : '這批的確認更正已全部選取。';
+  }
   busyState();
 }
 function replaceHoldout(batch) {
@@ -2656,6 +3078,7 @@ function replaceHoldout(batch) {
   for (const box of boxes) box.checked = matching.includes(box);
   unavailableLearningSelection = [];
   showUnavailableLearningExamples();
+  continuationParent = batch.continues_from ?? null;
   const saved = batch.holdout_retry_retention;
   const retention = Array.isArray(saved) ? saved : saved ? [saved] : [];
   baselineReplacement = batch.baseline_reuse_available ? {id: batch.id, selected, retention} : null;
@@ -2667,9 +3090,8 @@ function replaceHoldout(batch) {
   $('second-holdout-options').open = false;
   setLearningCase(null, 'holdout-question-2', 'holdout-answer-2');
   $('holdout-question').focus();
-  $('learning-status').textContent = baselineReplacement
-    ? '已帶入原批次的確認更正。沿用底座紀錄，請輸入新的驗收問答。'
-    : '已帶入原批次的確認更正。請輸入新的驗收問答。';
+  const prior = baselineReplacement ? '沿用底座紀錄，' : continuationParent ? '保留原 LoRA 起點，' : '';
+  $('learning-status').textContent = '已帶入原批次的確認更正。' + prior + '請輸入新的驗收問答。';
   busyState();
 }
 function evaluationActivityText(activity, running = false) {
@@ -2735,7 +3157,7 @@ function evaluationCase(row) {
   }
   const entry = element('details', undefined, 'evaluation-case');
   const missing = row.missing_source ? `缺少${row.missing_source}` : '';
-  entry.append(element('summary', [label, source, missing, '底座 ' + evaluationResult(row.baseline),
+  entry.append(element('summary', [label, row.recall ? '無提示回想' : '', source, missing, '底座 ' + evaluationResult(row.baseline),
     '重載後 ' + evaluationResult(row.candidate)].filter(Boolean).join(' · ')));
   const turns = learningHistoryTurns(row.history);
   turns.forEach((turn, index) => {
@@ -2853,6 +3275,7 @@ async function changeModel(body) {
   busyState();
   try {
     const state = await api('select', body);
+    modelIssue = null;
     showModel(state.selection);
     return true;
   } finally {
@@ -2867,6 +3290,16 @@ $('model-select').addEventListener('change', async event => {
   if (!models[selected]) return;
   try {
     if (await changeModel({model: selected})) showStatus('已儲存聊天模型。');
+  } catch (error) { showStatus(error.message); }
+});
+$('model-source-details').addEventListener('click', () => {
+  if (selectedModelIssue()) void openEvaluation(selection.batch, {reviewOnly: true});
+});
+$('model-recover-base').addEventListener('click', async () => {
+  if (!selectedModelIssue()) return;
+  const expectedModel = selection;
+  try {
+    if (await changeModel({id: null, expected_model: expectedModel})) showStatus('已改用原始 BF16 底座。');
   } catch (error) { showStatus(error.message); }
 });
 $('learning').addEventListener('click', async () => {
@@ -2908,6 +3341,11 @@ $('clear-learning-baseline').addEventListener('click', () => {
   $('learning-status').textContent = '此表單將重新驗收底座。';
   busyState();
 });
+$('clear-learning-continuation').addEventListener('click', () => {
+  continuationParent = null;
+  $('learning-status').textContent = '已改從原始 BF16 開始。';
+  busyState();
+});
 function learningCase(question, answer, {draft = false} = {}) {
   const prompt = $(question).value;
   const expected = $(answer).value;
@@ -2917,6 +3355,7 @@ function learningCase(question, answer, {draft = false} = {}) {
   const result = draft ? {prompt, answer: expected} : {prompt: prompt.trim(), answer: expected.trim()};
   const alternateAnswer = draft ? alternate : alternate.trim();
   if (alternateAnswer) result.alternate_answer = alternateAnswer;
+  if ($(question + '-recall')?.checked) result.recall = true;
   const hasText = turn => Object.values(turn).some(text => draft ? text : text.trim());
   if (hasText(earlier)) result.history = [earlier, history];
   else if (hasText(history)) result.history = history;
@@ -2927,6 +3366,8 @@ function setLearningCase(saved, questionField, answerField) {
   $(answerField).value = saved?.answer ?? '';
   $(questionField + '-alternate').value = saved?.alternate_answer ?? '';
   $(questionField + '-alternate-options').open = Boolean(saved?.alternate_answer);
+  const recall = $(questionField + '-recall');
+  if (recall) recall.checked = saved?.recall === true;
   const turns = learningHistoryTurns(saved?.history);
   const earlier = turns.length === 2 ? turns[0] : null;
   const latest = turns.at(-1);
@@ -2938,7 +3379,7 @@ function setLearningCase(saved, questionField, answerField) {
   $(questionField + '-earlier').open = earlier !== null;
 }
 function hasLearningCase(row) {
-  return Boolean(row.prompt || row.answer || row.alternate_answer || row.history);
+  return Boolean(row.prompt || row.answer || row.alternate_answer || row.history || row.recall);
 }
 $('add-withdrawal-controls').addEventListener('click', () => {
   if (pending || $('learning-edit-fields').inert) return;
@@ -2970,6 +3411,7 @@ function fillLearningDraftFields(draft) {
   draft.retention.forEach((row, index) => setLearningCase(row, ...retentionFields[index]));
   $('second-holdout-options').open = hasLearningCase(draft.second_holdout);
   $('retention-options').open = draft.retention.some(hasLearningCase);
+  continuationParent = draft.continue_from ?? null;
   const baseline = draft.baseline;
   baselineReplacement = baseline ? {id: baseline.id, retention: baseline.retention,
     kind: baseline.kind,
@@ -2986,7 +3428,7 @@ async function rebuildLearningForm(draft, request, button) {
     await learningData(draft.selection);
     fillLearningDraftFields(draft);
     if (request === evaluationRequest) $('evaluation-dialog').close();
-    const baseline = draft.baseline?.kind === 'fixed_controls'
+    const baseline = draft.continue_from ? '保留原批次指定的 LoRA 起點。' : draft.baseline?.kind === 'fixed_controls'
       ? '可沿用已核對的固定底座對照。' : '新批次將重新驗收底座。';
     $('learning-status').textContent = '已帶入原批次題目。請確認更正版本與預期答案，再核對題目。' + baseline;
   } catch (error) {
@@ -3010,6 +3452,7 @@ async function loadLearningDraft() {
     const draft = state.draft;
     await learningData(draft?.selection);
     if (draft) fillLearningDraftFields(draft);
+    else continuationParent = null;
     learningDraftRevision = state.revision;
     learningDraftConflict = false;
     $('learning-status').textContent = draft ? `已載入本機草稿版本 ${state.revision}。` : '';
@@ -3030,6 +3473,7 @@ $('save-learning-draft').addEventListener('click', async () => {
   const draft = {selection: selectedLearningExamples(), holdout: learningCase('holdout-question', 'holdout-answer', {draft: true}),
     second_holdout: learningCase('holdout-question-2', 'holdout-answer-2', {draft: true}),
     retention: retentionFields.map(fields => learningCase(...fields, {draft: true})), baseline};
+  if (continuationParent) draft.continue_from = continuationParent;
   pending = true;
   busyState();
   try {
@@ -3051,7 +3495,9 @@ async function checkLearning(body) {
   busyState();
   try {
     const result = await api('learn-check', body);
-    const summary = `已核對 ${result.examples} 筆確認更正、${result.holdouts} 道未見題及 ${result.controls} 道對照。題目可進入模型作答流程。`;
+    if (body.continue_from && result.continues_from !== body.continue_from) throw new Error('網站未確認選定的 LoRA 起點。');
+    const recall = result.recall_cases ? `其中 ${result.recall_cases} 道通過無提示回想的輸入核對。` : '';
+    const summary = `已核對 ${result.examples} 筆確認更正、${result.holdouts} 道未見題及 ${result.controls} 道對照。題目可進入模型作答流程。` + recall;
     const lengths = result.training_input_tokens;
     const training = Array.isArray(lengths)
       ? `確認更正依序使用 ${lengths.join('、')} tokens（每筆上限 ${result.training_token_limit}，含角色格式）。`
@@ -3059,9 +3505,16 @@ async function checkLearning(body) {
     const reuse = result.reused_fixed_controls
       ? `可沿用 ${result.reused_fixed_controls} 道固定底座對照。其餘題目會重新驗收。`
       : result.reuses_baseline ? '可沿用相同的底座對照結果。' : '';
-    $('learning-status').textContent = summary + training + reuse;
+    const origin = result.continues_from ? `將從 LoRA ${result.continues_from.slice(0, 8)} 接續。` : '';
+    $('learning-status').textContent = summary + training + reuse + origin;
   } catch (error) {
     $('learning-status').textContent = error.message;
+    if (error.selectionIssues) {
+      try { await learningData(); }
+      catch (refreshError) {
+        $('learning-status').textContent += '\n無法重新整理待學清單。' + refreshError.message;
+      }
+    }
   } finally {
     pending = false;
     busyState();
@@ -3088,7 +3541,7 @@ async function startLearning(body) {
 }
 $('learning-form').addEventListener('submit', event => {
   event.preventDefault();
-  if (unavailableLearningSelection.length) {
+  if (unavailableLearningSelection.length && event.submitter !== $('check-learning')) {
     $('learning-status').textContent = '請先解除或重新選取已改版、撤回或待核對的更正。';
     $('clear-unavailable-learning').focus();
     return;
@@ -3116,7 +3569,9 @@ $('learning-form').addEventListener('submit', event => {
   }
   if (retention.length) body.retention = retention;
   const previousRetention = baselineReplacement?.retention ?? [];
-  if (baselineReplacement?.kind === 'fixed_controls') {
+  if (continuationParent) {
+    body.continue_from = continuationParent;
+  } else if (baselineReplacement?.kind === 'fixed_controls') {
     body.reuse_controls = baselineReplacement.id;
   } else if (baselineReplacement && selection.length === baselineReplacement.selected.size &&
       selection.every(row => baselineReplacement.selected.get(row.id) === String(row.revision)) &&
@@ -3699,7 +4154,9 @@ function syncWorkGoalControls() {
       Boolean(fingerprint && review.fingerprint !== fingerprint);
   }
   $('work-goal-supplement-upload').disabled = !idle || workGoalReplying || !(review?.supplement || review?.stage_file_supplement);
-  for (const withdraw of document.querySelectorAll('#work-goal-confirmed-list .work-goal-withdraw, #work-goal-stage-sources-list .work-goal-withdraw')) {
+  for (const withdraw of document.querySelectorAll(
+    '#work-goal-confirmed-list .work-goal-withdraw, #work-goal-stage-sources-list .work-goal-withdraw, #work-goal-parent-files-list .work-goal-withdraw'
+  )) {
     withdraw.disabled = !idle || workGoalReplying;
   }
   $('work-goal-run-hint').textContent = !retry.hidden ? (diskBlocked ? '處理標示的磁碟檔案後即可重試。' :
@@ -3712,17 +4169,18 @@ function syncWorkGoalControls() {
     $('zero-model-tokens').checked ? '執行目標會使用模型。請先取消本輪 0 模型 tokens。' :
     '每次執行保留最多 6 步。可停止，或稍後接續。';
 }
-async function downloadWorkGoalFile(review, file) {
+async function downloadWorkGoalFile(review, file, previousStage = false) {
   const current = () => review === workGoalReview && sid === review.sid && $('work-goals-dialog').open;
   if (!current()) return;
   try {
     const saved = await api('goal?' + new URLSearchParams({sid: review.sid, goal: review.goal,
-      name: file.name, sha256: file.sha256}));
+      name: file.name, sha256: file.sha256, ...(previousStage ? {stage: 'previous'} : {})}));
     if (!current()) return;
     if (saved.name !== file.name || saved.sha256 !== file.sha256 || typeof saved.content !== 'string') {
       throw new Error('檔案與目前交付版本不符。');
     }
-    downloadBlob(saved.name, new Blob([saved.content], {type: 'application/octet-stream'}));
+    const filename = previousStage ? '上一階段-' + saved.name : saved.name;
+    downloadBlob(filename, new Blob([saved.content], {type: 'application/octet-stream'}));
   } catch (error) {
     if (!current()) return;
     if (error.status === 409) await readWorkGoal(review.goal);
@@ -3812,8 +4270,26 @@ async function readWorkGoal(goal) {
     parent.textContent = result.previous_stage ? '上一階段 · ' + result.previous_stage.objective : '';
     parent.hidden = !result.previous_stage;
     const previousFiles = result.previous_stage?.files || [];
+    const previousReceipts = new Map((result.previous_stage?.file_receipts || []).map(file => [file.name, file]));
+    const previousActive = new Set(result.previous_stage?.active_files || []);
     $('work-goal-parent-files').hidden = !previousFiles.length;
-    $('work-goal-parent-files-list').replaceChildren(...previousFiles.map(name => element('li', name)));
+    $('work-goal-parent-files-list').replaceChildren(...previousFiles.map(name => {
+      const file = previousReceipts.get(name);
+      const item = element('li');
+      item.append(element('span', name));
+      if (file?.sha256) {
+        const button = action('下載上一階段檔案', () => downloadWorkGoalFile(result, file, true));
+        button.setAttribute('aria-label', '下載上一階段 ' + name);
+        button.title = 'SHA-256 ' + file.sha256;
+        item.append(button);
+      }
+      if (result.can_add_guidance && previousActive.has(name)) {
+        const withdraw = action('準備撤回引用', () => draftWorkGoalFileWithdrawal(result, name), 'work-goal-withdraw');
+        withdraw.setAttribute('aria-label', '準備撤回引用 ' + name);
+        item.append(withdraw);
+      }
+      return item;
+    }));
     const confirmation = result.stage_confirmation;
     $('work-goal-stage-confirmation').hidden = !confirmation;
     $('work-goal-stage-confirmation-list').replaceChildren(
@@ -3889,6 +4365,25 @@ async function recoverWorkGoalFile(review, row) {
     syncWorkGoalControls();
   }
 }
+function draftWorkGoalFileWithdrawal(review, name) {
+  if (workGoalReview !== review || !review.can_add_guidance) return;
+  const editor = $('work-goal-guidance-edit');
+  const input = $('work-goal-guidance-input');
+  const clause = '本階段不用再讀上一階段已交付的「' + name + '」。';
+  const current = input.value;
+  if (!current.split('\n').includes(clause)) {
+    const next = current + (current && !current.endsWith('\n') ? '\n' : '') + clause;
+    if (next.length > input.maxLength) {
+      $('work-goals-status').textContent = '補充草稿已接近字數上限，請先精簡後再加入。';
+      return;
+    }
+    input.value = next;
+    input.dispatchEvent(new Event('input'));
+  }
+  editor.open = true;
+  input.focus();
+}
+
 function renderWorkGoalManifest(review) {
   const manifest = review.delivery_manifest;
   $('work-goal-delivery-manifest').hidden = !manifest;

@@ -341,10 +341,11 @@ _NOMINAL_RESET_PREFIX = re.compile(
     r"i\s+have|i\s+have\s+an?)\s+)*", re.I)
 
 
+_CURRENT_MESSAGE_SOURCE = r'(?:(?:我[ \t]*)?這一?則|本則|本輪)(?:訊息|消息)'
 _CURRENT_MESSAGE_INSTRUCTION = re.compile(
     rf'(?:^|(?<=[。.!！?\n]))[ \t]*(?P<clause>{re.escape(BRIEF_MESSAGE_PREFIX[:-1])}|'
-    r'(?:這題[ \t]*)?(?:請[ \t]*)?只(?:根據|依據|用)[ \t]*(?:這一則|這則|本則|本輪)'
-    r'(?:訊息|消息)[ \t]*(?:回答|作答)'
+    rf'(?:這題[ \t]*)?(?:請[ \t]*)?(?:只(?:根據|依據|用)[ \t]*{_CURRENT_MESSAGE_SOURCE}[ \t]*'
+    rf'|只看[ \t]*{_CURRENT_MESSAGE_SOURCE}[ \t]*(?:,[ \t]*)?(?:直接[ \t]*)?)(?:回答|作答)'
     r'|(?:please[ \t]+)?(?:answer[ \t]+(?:using|based on)[ \t]+only[ \t]+'
     r'(?:this|the current)[ \t]+message|use[ \t]+only[ \t]+(?:this|the current)'
     r'[ \t]+message[ \t]+to answer))'

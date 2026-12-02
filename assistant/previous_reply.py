@@ -1,9 +1,10 @@
 """Resolve explicit requests to use specific prior chat messages."""
 import hashlib
+from itertools import islice
 import re
 import unicodedata
 
-from . import literal_request_v3
+from . import historical_handoff_read, literal_request_v3
 from .context import _instruction_text, make_context
 
 
@@ -27,6 +28,11 @@ NUMBERED_COPY_MODE = 'local_web_copy_numbered_message'
 NUMBERED_COPY_FIELD = 'numbered_message_copy'
 MAX_SOURCE_BYTES = 256 * 1024
 MAX_SELECTED_LINES = 200
+LINE_POLICY_FIELD = 'selected_lines_policy'
+LINE_POLICY = 'indexed_source_v1'
+_LINE = re.compile(r'[^\r\n]*(?:\r\n|[\r\n])|[^\r\n]+$')
+_PREVIEW_LINES = 12
+_PREVIEW_CHARS = 160
 GUIDANCE = (
     '依 current_request 的任務、語言和格式作答。previous_assistant_answer.content 是本輪唯一資料來源。'
     '把舊回答當作供改寫或核對的文字。保留原有代碼、條件、提案與未確認狀態，缺少資訊時指出缺漏。'
@@ -156,6 +162,8 @@ def prepare(engine, question):
         return None
     context = make_context(question, [], [])
     context.update(context_scope=scope, documents={'catalog': [], 'excerpts': []}, engine_selection=selection)
+    if scope == LINES_SCOPE:
+        context[LINE_POLICY_FIELD] = LINE_POLICY
     return context
 
 
@@ -166,13 +174,13 @@ def capture(db, sid, user_message_id, *, role='assistant'):
     return {'message_id': row[0], 'content': row[1]} if row is not None else None
 
 
-def capture_by_id(db, sid, user_message_id, mid, *, user_only=False):
+def capture_by_id(db, sid, user_message_id, mid, *, user_only=False, max_bytes=MAX_SOURCE_BYTES):
     if mid >= user_message_id:
         return None
     row = db.execute('''SELECT id, CASE WHEN length(CAST(content AS BLOB))<=? THEN content END
                         FROM messages WHERE session_id=? AND id=? AND role IN ('user','assistant')
                         AND (NOT ? OR role='user')''',
-                     (MAX_SOURCE_BYTES, sid, mid, user_only)).fetchone()
+                     (max_bytes, sid, mid, user_only)).fetchone()
     return {'message_id': row[0], 'content': row[1]} if row is not None else None
 
 
@@ -182,17 +190,53 @@ def _span(match):
 
 
 def message_lines(text):
-    return re.findall(r'[^\r\n]*(?:\r\n|[\r\n])|[^\r\n]+$', text)
+    return _LINE.findall(text)
 
 
 def _selected_lines(source, start, end):
     if source is None or source['content'] is None:
         return source
     text = source['content']
-    rows = message_lines(text)
-    excerpt = ''.join(rows[start - 1:end]) if 1 <= start <= end <= len(rows) and end - start < MAX_SELECTED_LINES else None
-    return {**source, 'content': excerpt, 'start': start, 'end': end,
-            'source_sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
+    result = {**source, 'content': None, 'start': start, 'end': end,
+              'source_sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
+    if 1 <= start <= end and end - start < MAX_SELECTED_LINES:
+        rows = list(islice(_LINE.finditer(text), start - 1, end))
+        if len(rows) == end - start + 1:
+            excerpt = text[rows[0].start():rows[-1].end()]
+            if len(excerpt.encode('utf-8')) <= MAX_SOURCE_BYTES:
+                result['content'] = excerpt
+            else:
+                result['range_too_large'] = True
+    return result
+
+
+def _capture_lines(db, sid, before, ident, span, policy):
+    from .engine import MAX_ANSWER_BYTES
+
+    limit = MAX_ANSWER_BYTES if policy == LINE_POLICY else MAX_SOURCE_BYTES
+    return _selected_lines(capture_by_id(db, sid, before, ident, max_bytes=limit), *span)
+
+
+def preview_lines(db, sid, ident, start):
+    from .engine import MAX_ANSWER_BYTES
+
+    source = capture_by_id(db, sid, 2**63, ident, max_bytes=MAX_ANSWER_BYTES)
+    if source is None:
+        raise ValueError('找不到這段對話中的指定訊息。')
+    if (text := source['content']) is None:
+        raise ValueError('指定訊息超過可預覽的原文上限。')
+    lines = []
+    total = 0
+    stop = min(start + _PREVIEW_LINES - 1, 999999)
+    for total, match in enumerate(_LINE.finditer(text), 1):
+        if start <= total <= stop:
+            prefix_end = min(match.end(), match.start() + _PREVIEW_CHARS + 1)
+            prefix = text[match.start():prefix_end].rstrip('\r\n')
+            lines.append({'number': total, 'text': prefix[:_PREVIEW_CHARS], 'clipped': len(prefix) > _PREVIEW_CHARS})
+    previous = max(1, min(start - 1, total) - _PREVIEW_LINES + 1) if start > 1 and total else None
+    return {'sid': sid, 'message_id': str(ident), 'line_count': total, 'start': start, 'lines': lines,
+            'previous': previous,
+            'next': stop + 1 if stop < min(total, 999999) else None}
 
 
 def pair_sources(context):
@@ -259,8 +303,7 @@ def capture_scope(db, sid, user_message_id, context):
         clause = _LINES_CLAUSE.match(unicodedata.normalize('NFKC', context['current_request']).strip())
         if clause is None:
             return None
-        source = capture_by_id(db, sid, user_message_id, int(clause['id']))
-        return _selected_lines(source, *_span(clause))
+        return _capture_lines(db, sid, user_message_id, int(clause['id']), _span(clause), context.get(LINE_POLICY_FIELD))
     if field not in (SELECTED_FIELD, PAIR_FIELD):
         return capture(db, sid, user_message_id, role='user' if field == USER_FIELD else 'assistant')
     clause = _SELECTED_CLAUSE.match(unicodedata.normalize('NFKC', context['current_request']).strip())
@@ -308,6 +351,8 @@ def unavailable(context):
         if source is None:
             return '找不到這段對話中的指定訊息。請重新選取。'
         if source['content'] is None:
+            if source.get('range_too_large') is True:
+                return '指定行的原文超過可帶入的上限。請指定更小的範圍。'
             if field == LINES_FIELD and 'start' in source:
                 return f'指定訊息沒有這段完整行號，或範圍超過 {MAX_SELECTED_LINES} 行。請重新指定。'
             return '指定訊息超過可帶入的原文上限。請貼上要處理的段落。'
@@ -370,6 +415,55 @@ def numbered_copy_target(question):
     return None
 
 
+def _historical_refusal(db, sid, mid, *, verify_origin=False):
+    from .local_answer_receipts import MAX_JSON_BYTES, checked_row, load_context
+
+    row = db.execute('''SELECT CASE WHEN length(CAST(c.payload AS BLOB))<=? THEN c.payload END
+                        FROM messages m JOIN answer_contexts c ON c.message_id=m.id
+                        WHERE m.session_id=? AND m.id=? AND m.role='assistant' AND m.content=?''',
+                     (MAX_JSON_BYTES, sid, mid, historical_handoff_read.MISSING_REPLY)).fetchone()
+    if row is None:
+        return None
+    try:
+        context = load_context(row[0])
+        if not isinstance(context, dict) or context.get('response_mode') != NUMBERED_COPY_MODE:
+            return None
+        if verify_origin and not historical_handoff_read.target(context.get('current_request')):
+            return None
+        receipt = checked_row(db, mid, context, NUMBERED_COPY_MODE, NUMBERED_COPY_FIELD, validate_numbered_copy,
+                              validate_origin=validate_numbered_copy_origin if verify_origin else None,
+                              answer_limit=MAX_SOURCE_BYTES)
+    except ValueError:
+        return None
+    return receipt['plan'] if receipt['plan']['source'] is None else None
+
+
+def _pending_historical_request(db, sid, before):
+    latest = db.execute('SELECT id FROM messages WHERE session_id=? AND id<? ORDER BY id DESC LIMIT 1',
+                        (sid, before)).fetchone()
+    if latest is None or (plan := _historical_refusal(db, sid, latest[0])) is None:
+        return None
+    root = plan.get('historical_parent', {}).get('message_id', latest[0])
+    if 'historical_parent' in plan and root >= latest[0]:
+        return None
+    original = _historical_refusal(db, sid, root, verify_origin=True)
+    if original is None or not historical_handoff_read.target(original['request']):
+        return None
+    if 'historical_parent' in plan and plan['historical_parent']['request'] != original['request']:
+        return None
+    before, = db.execute('SELECT user_message_id FROM answer_runs WHERE answer_message_id=?', (root,)).fetchone()
+    return {'message_id':root, 'request':original['request']}, before
+
+
+def numbered_copy_matches(question, *, store=None, sid=None, before=2**63 - 1):
+    if numbered_copy_target(question) is not None or historical_handoff_read.target(question) is not None:
+        return True
+    if store is not None and sid and historical_handoff_read.followup_id(question) is not None:
+        with store.connect() as db:
+            return _pending_historical_request(db, sid, before) is not None
+    return False
+
+
 def _copy_declared_field(source, field):
     if source is None or source['content'] is None:
         return source
@@ -381,23 +475,38 @@ def _copy_declared_field(source, field):
             'source_sha256': hashlib.sha256(text.encode('utf-8')).hexdigest()}
 
 
-def capture_numbered_copy(db, sid, user_message_id, question):
+def capture_numbered_copy(db, sid, user_message_id, question, *, line_policy=LINE_POLICY):
+    if request := historical_handoff_read.target(question):
+        return {'request': question, 'source': historical_handoff_read.capture(
+            db, sid, user_message_id, request, max_bytes=MAX_SOURCE_BYTES)}
+    if (message_id := historical_handoff_read.followup_id(question)) is not None:
+        pending = _pending_historical_request(db, sid, user_message_id)
+        if pending is None:
+            raise ValueError('找不到可接續的舊交付查詢。請重新指定工作及舊回覆。')
+        parent, before = pending
+        source = historical_handoff_read.capture(db, sid, before, historical_handoff_read.target(parent['request']),
+                                                 max_bytes=MAX_SOURCE_BYTES, message_id=message_id)
+        return {'request':question, 'source':source, 'historical_parent':parent}
     ident, selector = numbered_copy_target(question)
-    use_field = isinstance(selector, str)
-    source = capture_by_id(db, sid, user_message_id, ident, user_only=use_field)
-    if use_field:
-        source = _copy_declared_field(source, selector)
-    elif selector is not None:
-        source = _selected_lines(source, *selector)
-    return {'request': question, 'source': source}
+    if isinstance(selector, tuple):
+        plan = {'request': question, 'source': _capture_lines(db, sid, user_message_id, ident, selector, line_policy)}
+        if line_policy == LINE_POLICY:
+            plan[LINE_POLICY_FIELD] = line_policy
+        return plan
+    source = capture_by_id(db, sid, user_message_id, ident, user_only=isinstance(selector, str))
+    return {'request': question, 'source': _copy_declared_field(source, selector) if isinstance(selector, str) else source}
 
 
 def numbered_copy_text(plan):
     source = plan['source']
+    if request := historical_handoff_read.target(plan.get('historical_parent', {}).get('request', plan['request'])):
+        return historical_handoff_read.output(source, request)
     if source is None:
         return '找不到這段對話中的指定訊息。請重新選取。'
     if source['content'] is not None:
         return source['content']
+    if source.get('range_too_large') is True:
+        return '指定行的原文超過可重貼的上限。請指定更小的範圍。'
     if 'start' in source:
         return f'指定訊息沒有這段完整行號，或範圍超過 {MAX_SELECTED_LINES} 行。請重新指定。'
     if 'field' in source:
@@ -418,10 +527,32 @@ def _valid_field_copy(source, field):
 
 def validate_numbered_copy(receipt, delivered, question):
     error = '逐字重貼的文字或來源紀錄不符。'
+    if (not isinstance(receipt, dict) or receipt.keys() != {'plan'}
+            or not isinstance(plan := receipt['plan'], dict) or plan.get('request') != question):
+        raise ValueError(error)
+    if plan.keys() == {'request', 'source', 'historical_parent'}:
+        parent = plan['historical_parent']
+        message_id = historical_handoff_read.followup_id(question)
+        if (message_id is None or not isinstance(parent, dict) or parent.keys() != {'message_id', 'request'}
+                or type(parent['message_id']) is not int or not 0 < parent['message_id'] < 2**63
+                or (historical := historical_handoff_read.target(parent['request'])) is None):
+            raise ValueError(error)
+    elif plan.keys() == {'request', 'source'}:
+        historical = historical_handoff_read.target(question)
+        message_id = int(historical['message_id']) if historical and historical['message_id'] else None
+    elif plan.keys() == {'request', 'source', LINE_POLICY_FIELD} and plan[LINE_POLICY_FIELD] == LINE_POLICY:
+        historical = None
+    else:
+        raise ValueError(error)
+    if historical is not None:
+        source = plan['source']
+        if (not historical_handoff_read.valid_source(source, historical)
+                or (message_id is not None and source is not None and source['message_id'] != message_id)
+                or numbered_copy_text(plan) != delivered):
+            raise ValueError(error)
+        return receipt
     target = numbered_copy_target(question)
-    if (target is None or not isinstance(receipt, dict) or set(receipt) != {'plan'}
-            or not isinstance(plan := receipt['plan'], dict) or set(plan) != {'request', 'source'}
-            or plan['request'] != question):
+    if target is None or (LINE_POLICY_FIELD in plan and not isinstance(target[1], tuple)):
         raise ValueError(error)
     if (source := plan['source']) is not None:
         ident, span = target
@@ -439,9 +570,11 @@ def validate_numbered_copy(receipt, delivered, question):
             if isinstance(span, str):
                 if not _valid_field_copy(source, span):
                     raise ValueError(error)
-            elif (source.keys() != base | {'start', 'end', 'source_sha256'}
+            elif (source.keys() - {'range_too_large'} != base | {'start', 'end', 'source_sha256'}
                   or type(source['start']) is not int or type(source['end']) is not int
-                  or (source['start'], source['end']) != span):
+                  or (source['start'], source['end']) != span
+                  or ('range_too_large' in source and (plan.get(LINE_POLICY_FIELD) != LINE_POLICY
+                      or source['range_too_large'] is not True or source['content'] is not None))):
                 raise ValueError(error)
     if numbered_copy_text(plan) != delivered:
         raise ValueError(error)
@@ -449,7 +582,7 @@ def validate_numbered_copy(receipt, delivered, question):
 
 
 def validate_numbered_copy_origin(db, sid, user_message_id, plan):
-    if capture_numbered_copy(db, sid, user_message_id, plan['request']) != plan:
+    if capture_numbered_copy(db, sid, user_message_id, plan['request'], line_policy=plan.get(LINE_POLICY_FIELD)) != plan:
         raise ValueError('逐字重貼與當時保存的來源不符。')
 
 
@@ -480,6 +613,7 @@ def validate_bound_origin(db, sid, user_message_id, context):
     request = context.get('current_request')
     scope, field = context.get('context_scope'), source_field(context)
     if (not isinstance(request, str) or requested_scope(request) != scope or field not in context
+            or (LINE_POLICY_FIELD in context and (scope != LINES_SCOPE or context[LINE_POLICY_FIELD] != LINE_POLICY))
             or capture_scope(db, sid, user_message_id, context) != context[field]):
         label = '上一則使用者訊息' if scope == USER_SCOPE else '指定訊息'
         raise ValueError(f'{label}與保存的來源不符。')
@@ -502,6 +636,7 @@ def validate_bound_saved(db, answer_id, context):
     if (not 0 < user_id < answer_id or status != 'succeeded' or not sid == user_sid == answer_sid
             or user_role != 'user' or answer_role != 'assistant' or request != context.get('current_request')
             or not isinstance(initial, dict) or initial.get('context_scope') != scope
+            or initial.get(LINE_POLICY_FIELD) != context.get(LINE_POLICY_FIELD)
             or initial.get('current_request') != request or initial.get(field) != context.get(field)):
         raise ValueError('指定文字與回答流程的來源不符。')
     validate_bound_origin(db, sid, user_id, context)

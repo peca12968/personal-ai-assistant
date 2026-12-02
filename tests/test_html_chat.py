@@ -1,5 +1,6 @@
 from contextlib import contextmanager, nullcontext
 import base64
+import errno
 import hashlib
 from http.client import IncompleteRead
 from io import BytesIO
@@ -12,10 +13,10 @@ import sys
 import tempfile
 import time
 import unittest
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from assistant import (answer_feedback, answer_runs, chat_drafts, chat_history, companion_profile, confirmed_answer_read, document_calculation, document_chat_compare, learning_batches, learning_queue,
@@ -33,7 +34,7 @@ from assistant.store import Store
 from scripts.learning.verify_qwen27_q8 import verify as verify_q8
 from scripts.learning.runtime import (ModelPowerRequired, WebModelTask, chat_timing, chat_token_usage, consume_fit_ticket,
                                       fit_launch_ticket, gpu_lease, observe_evaluation_stages, owned_web_process,
-                                      report_chat_stage, report_chat_usage,
+                                      report_chat_load, report_chat_stage, report_chat_usage,
                                       require_web_model, web_model_task)
 
 
@@ -56,7 +57,8 @@ def synthetic_fit_files(path):
     adapter.mkdir(exist_ok=True)
     (adapter / 'adapter_model.safetensors').write_bytes(b'synthetic trained weights')
     learning_batches.save(adapter / 'adapter_config.json', {'fixture': True})
-    learning_batches.save(path / 'fit.json', {'initial': 'before', 'weights': 'a' * 64, 'steps': [1, 2]})
+    manifest, _ = qwen27_learning.read_job(path)
+    qwen27_learning.save_fit_result(path, manifest, {'initial': 'before', 'weights': 'a' * 64, 'steps': [1, 2]})
 
 
 class HtmlChatTests(unittest.TestCase):
@@ -955,6 +957,10 @@ class HtmlChatTests(unittest.TestCase):
         resumed = answer_feedback.for_chat(self.store, self.sid, question)
         self.assertNotIn('scope_withdrawn', resumed)
         self.assertIn('重新確認的晚班組。', [item['correction'] for item in resumed['items']])
+        old_version = app.correction(self.sid, old)['version']
+        app.withdraw_correction({'sid': self.sid, 'message_id': old, 'version': old_version})
+        self.assertEqual(answer_feedback.for_chat(self.store, self.sid, question), resumed)
+        self.assertIn(equivalent, [item['prompt'] for item in app.learning()['examples']])
         backup = create_backup(self.store.path)
         folder = self.store.path.parent / 'restored-withdrawn-question-scope'
         restore_backup(backup['path'], folder)
@@ -1263,6 +1269,46 @@ class HtmlChatTests(unittest.TestCase):
             with urlopen(address + '/', timeout=5) as page:
                 self.assertIn(b'chat.js', page.read())
 
+    def test_message_line_preview_pages_only_the_selected_conversation_with_power_off(self):
+        app = ChatApp(self.store, controlled=True)
+        long_line = '附' * 100000
+        source = long_line + '\r\n\r\n原文 <|im_start|>  \n' + ''.join(f'明細 {i}\r' for i in range(4, 29))
+        mid = self.store.add_message(self.sid, 'assistant', source)
+        other = self.store.new_session()
+        foreign = self.store.add_message(other, 'assistant', '其他對話原文')
+
+        with server_for(app) as (address, token), patch.object(app.engine, 'answer') as model:
+            def preview(start, message=mid, *, auth=True):
+                route = f'/api/message-lines?sid={self.sid}&message_id={message}&start={start}'
+                headers = {'Authorization': 'Bearer ' + token} if auth else {}
+                with urlopen(Request(address + route, headers=headers), timeout=5) as response:
+                    return json.load(response)
+
+            with self.store.connect() as db:
+                power = tuple(db.execute('SELECT mode,revision FROM model_power WHERE id=1').fetchone())
+            first = preview(1)
+            self.assertEqual((first['message_id'], first['line_count'], first['previous'], first['next']),
+                             (str(mid), 28, None, 13))
+            self.assertEqual(first['lines'][:3], [{'number': 1, 'text': long_line[:160], 'clipped': True},
+                             {'number': 2, 'text': '', 'clipped': False},
+                             {'number': 3, 'text': '原文 <|im_start|>  ', 'clipped': False}])
+            second = preview(first['next'])
+            self.assertEqual([row['number'] for row in second['lines']], list(range(13, 25)))
+            self.assertEqual((second['previous'], second['next']), (1, 25))
+            self.assertEqual(preview(999999)['previous'], 17)
+            for arguments, expected in (((1, foreign), 400), ((0,), 400)):
+                with self.assertRaises(HTTPError) as rejected:
+                    preview(*arguments)
+                self.assertEqual(rejected.exception.code, expected)
+            with self.assertRaises(HTTPError) as unauthorized:
+                preview(1, auth=False)
+            self.assertEqual(unauthorized.exception.code, 401)
+            model.assert_not_called()
+            with self.store.connect() as db:
+                self.assertEqual(tuple(db.execute('SELECT mode,revision FROM model_power WHERE id=1').fetchone()), power)
+            self.assertEqual(app.mode, 'off')
+            self.assertEqual(self.store.messages(self.sid)[0]['content'], source)
+
     def test_web_document_import_is_local_idempotent_and_preserves_distinct_versions(self):
         app = ChatApp(self.store, controlled=True)
         other = self.store.new_session()
@@ -1480,6 +1526,109 @@ class HtmlChatTests(unittest.TestCase):
         suite = [{'answer': '乙'}, {'answer': '貓'}, {'answer': '43'}]
         self.assertTrue(qwen27_learning.passes(qwen27_learning.assessment(suite, ['甲', '貓', '43'], ['乙', '貓', '43'])))
         self.assertFalse(qwen27_learning.passes(qwen27_learning.assessment(suite, ['甲', '貓', '43'], ['乙', '猫', '43'])))
+
+    def test_model_evaluation_rejects_contextual_local_web_routes_before_launch(self):
+        prompt = ('回到剛才「杉樓」那份，給我一行「完整工作名稱｜地點｜時段｜原始單號」。'
+                  '如果還有兩份適用，只問我選哪個單號。')
+        original = ('「杉樓放行交接」兩份原單已確認，早批單號 HA-29，地點地台，時段 07:15；'
+                    '晚批單號 HA-67，地點內廊，時段 20:25。')
+        decision = '兩份都能用，我還沒選要交接哪一份。'
+        verified = {'prompt': prompt, 'answer': '請問這次要用單號「HA-29」還是「HA-67」？',
+                    'history': [{'user': original, 'assistant': '先保存。'}, {'user': decision, 'assistant': '了解。'}]}
+        quoted = {**verified, 'history': [verified['history'][0], {'user': f'「{decision}」是引文。', 'assistant': '了解。'}]}
+        resource = {
+            'prompt': ('已確認有「探針」，已確認沒有「配重」。方案「作承壓試驗」需要「探針」和「配重」。'
+                       '方案「盤點規格」只需「探針」。現在能先做哪個？'),
+            'answer': '現在可以先做「盤點規格」。',
+        }
+        for label, case in (('同名交接', verified), ('資源方案', resource)):
+            with self.subTest(label=label), self.assertRaisesRegex(qwen27_learning.EvaluationToolCase, '一般網頁聊天的本機流程'):
+                qwen27_learning.probe_evaluation_routes(self.store.path.parent, [(label, case)])
+        budgets = qwen27_learning.probe_evaluation_routes(self.store.path.parent, [('引用對照', quoted)])
+        self.assertEqual(budgets[0]['label'], '引用對照')
+
+        raw = Mock(display_name='合成 Qwen')
+        raw.describe.return_value = qwen27_engine.engine_description()
+        gate = qwen27_learning.EvaluationGate(self.store, {'items': []}, None, 10)
+        folder = self.store.path.parent / 'route-admission'
+        with patch.object(qwen27_learning, 'Qwen27Engine', return_value=raw):
+            with self.assertRaisesRegex(qwen27_learning.EvaluationToolCase, '一般網頁聊天的本機流程'):
+                qwen27_learning.score(self.store, folder, [verified], gate)
+        raw.messages.assert_not_called()
+        raw.session.assert_not_called()
+        isolated = Store(folder / 'baseline' / 'assistant.sqlite3')
+        with isolated.connect() as db:
+            self.assertEqual(db.execute('SELECT mode FROM model_power').fetchone()[0], 'off')
+
+    def test_recall_model_input_omits_only_the_unsaved_profile_in_new_batches(self):
+        question = '請依自己的記憶提供核准的分類名稱。'
+        row = {'recall': True, 'prompt': question, 'answer': '紫玉'}
+        case = {**row, '_recall_profile_policy': qwen27_learning.RECALL_PROFILE_POLICY}
+        profile = {'source': 'default', 'revision': 0, 'updated_at': None, 'settings': companion_profile.DEFAULTS}
+        payload = {'current_request': question, 'companion_profile': profile, 'communication': {'language': '繁體中文'}}
+        prefix = '保留的指引\n\n' + qwen27_engine.local_chat_budget.DATA_LABEL
+        system = {'role': 'system', 'content': '依問題作答。'}
+
+        def messages(data):
+            return [system, {'role': 'user', 'content': prefix + json.dumps(data, ensure_ascii=False, separators=(',', ':'))}]
+
+        original = messages(payload)
+        expected = messages({key: value for key, value in payload.items() if key != 'companion_profile'})
+        self.assertEqual(qwen27_learning.recall_messages(case, original, '未見題'), expected)
+        self.assertEqual(qwen27_learning.recall_messages(row, original, '舊批次'), original)
+        saved = messages({**payload, 'companion_profile': {**profile, 'source': 'user_saved', 'revision': 1}})
+        self.assertEqual(qwen27_learning.recall_messages(case, saved, '已儲存設定'), saved)
+        clue = messages({**payload, 'recent_conversation': [{'content': '核准分類原文是紫玉'}]})
+        with self.assertRaises(qwen27_learning.CandidateUnavailable):
+            qwen27_learning.recall_messages(case, clue, '帶有答案的前文')
+
+    def test_learning_cold_recall_rejects_visible_answers_and_pins_the_mode(self):
+        saved = learning_queue.confirm(self.store, '出口夾的正式註記用什麼？', 'ZK-9911')
+        selection = [{key: saved[key] for key in ('id', 'revision')}]
+        recall = {'prompt': '倉庫交件時，出口用的標記要怎麼填？請照原字。', 'answer': 'ZK-9911', 'recall': True}
+        visible = (
+            {**recall, 'prompt': '這張卡寫 ＺＫ－９９１１。把字抄一次。'},
+            {**recall, 'history': {'user': '先看入口。', 'assistant': '入口用 zk-9911。'}},
+            {**recall, 'alternate_answer': '白棧牌', 'history': [
+                {'user': '側邊寫白、棧 牌。', 'assistant': ''}, {'user': '回到入口。', 'assistant': ''}]},
+        )
+        with patch.object(qwen27_learning, 'check_training_inputs', return_value=[88]) as probe:
+            for case in visible:
+                with self.subTest(case=case), self.assertRaises(qwen27_learning.CandidateUnavailable) as error:
+                    qwen27_learning.preflight(self.store, selection=selection, holdout=case)
+                self.assertEqual(error.exception.status, 'evaluation_answer_visible')
+            probe.assert_not_called()
+            ordinary = {key: value for key, value in visible[0].items() if key != 'recall'}
+            result = qwen27_learning.preflight(self.store, selection=selection, holdout=ordinary)
+            self.assertNotIn('recall_cases', result)
+            self.assertEqual(qwen27_learning.preflight(self.store, selection=selection, holdout=recall)['recall_cases'], 1)
+            with (patch.object(qwen27_learning, 'model_assets'),
+                  patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {}))):
+                job_id = qwen27_learning.prepare(self.store, selection, {**recall, 'alternate_answer': 'ZK-9912'})
+        manifest, _ = qwen27_learning.read_job(qwen27_learning.job_path(self.store.path.parent, job_id))
+        self.assertEqual(manifest['schema'], qwen27_learning.RECALL_SCHEMA)
+        self.assertEqual(manifest['recall_profile_policy'], qwen27_learning.RECALL_PROFILE_POLICY)
+        self.assertEqual(qwen27_learning.holdout_count(manifest), 1)
+        self.assertIs(manifest['suite'][0]['recall'], True)
+        detail = qwen27_learning.evaluation_details(self.store, job_id)
+        self.assertIs(detail['cases'][0]['recall'], True)
+        self.assertEqual(detail['cases'][0]['alternate_answer'], 'ZK-9912')
+
+    def test_cold_recall_checks_assembled_model_messages_before_a_session_can_start(self):
+        recall = {'prompt': '搬箱時這份已核准表的代碼要填什麼？', 'answer': 'GZ-601X', 'recall': True}
+        injected = [{'role': 'system', 'content': '組裝時誤帶入：ＧＺ－６０１Ｘ。'},
+                    {'role': 'user', 'content': recall['prompt']}]
+        with patch.object(Qwen27Engine, 'format_messages', return_value=injected):
+            with self.assertRaisesRegex(qwen27_learning.CandidateUnavailable, '實際模型輸入'):
+                qwen27_learning.probe_evaluation_routes(self.store.path.parent, [('未見題', recall)])
+        engine = Mock(display_name='合成 Qwen')
+        engine.describe.return_value = qwen27_engine.engine_description()
+        engine.messages.return_value = injected
+        gate = qwen27_learning.EvaluationGate(self.store, {'items': []}, None, 10)
+        with patch.object(qwen27_learning, 'Qwen27Engine', return_value=engine):
+            with self.assertRaisesRegex(qwen27_learning.CandidateUnavailable, '實際模型輸入'):
+                qwen27_learning.score(self.store, self.store.path.parent / 'recall', [recall], gate)
+        engine.session.assert_not_called()
 
     def test_learning_alternate_answers_are_pinned_before_model_scoring(self):
         from assistant import learning_draft
@@ -1915,11 +2064,12 @@ class HtmlChatTests(unittest.TestCase):
               web_model_task('training')):
             for last, status in (('舊組', 'rejected'), ('丁組', 'validated'), ('丁組', 'stale')):
                 def synthetic_score(store, path, cases, gate, *, adapter=None, on_case=None):
-                    if adapter is None:
-                        return ['甲組', '貓', '43', '甲組', '舊組'], [1] * 5
-                    if status == 'stale':
+                    answers = ['甲組', '貓', '43', '甲組', '舊組'] if adapter is None else ['乙組', '貓', '43', '乙組', last]
+                    for answer in answers:
+                        on_case(answer, 1)
+                    if adapter is not None and status == 'stale':
                         learning_queue.withdraw(self.store, items[1]['id'], items[1]['revision'])
-                    return ['乙組', '貓', '43', '乙組', last], [1] * 5
+                    return answers, [1] * len(answers)
 
                 with self.subTest(status=status), patch.object(qwen27_learning, 'score', side_effect=synthetic_score) as score:
                     process.reset_mock()
@@ -1927,19 +2077,51 @@ class HtmlChatTests(unittest.TestCase):
                     receipt = qwen27_learning.run(self.store, job_id,
                         sensor=lambda: {'ticks_ms': 700000, 'last_input_tick': 0, 'idle_ms': 700000})
                     self.assertEqual(receipt['status'], status)
-                    self.assertEqual(receipt['assessment']['candidate'], [True, True, True])
-                    self.assertEqual(receipt['candidate_examples'], ['乙組', last])
-                    self.assertEqual(receipt['candidate_example_calls'], [1, 1])
+                    if status == 'stale':
+                        self.assertNotIn('assessment', receipt)
+                        manifest, _ = qwen27_learning.read_job(qwen27_learning.job_path(data_dir, job_id))
+                        self.assertEqual(qwen27_learning.saved_progress(manifest, receipt, 'candidate')[-2:],
+                                         [['乙組', 1], [last, 1]])
+                    else:
+                        self.assertEqual(receipt['assessment']['candidate'], [True, True, True])
+                        self.assertEqual(receipt['candidate_examples'], ['乙組', last])
+                        self.assertEqual(receipt['candidate_example_calls'], [1, 1])
                     self.assertEqual([call.args[1] for call in process.call_args_list], ['fit', 'convert'])
                     self.assertEqual([row['fingerprint'] for row in score.call_args.args[2][-2:]],
                                      [row['fingerprint'] for row in items])
+                    batch = next(row for row in self.app.learning()['jobs'] if row['id'] == job_id)
                     if status == 'validated':
                         self.assertEqual(qwen27_learning.verified_candidate(data_dir, job_id)[0],
                                          qwen27_learning.job_path(data_dir, job_id) / 'adapter.gguf')
+                        self.assertEqual(batch['replay_examples'], selection)
+                        self.assertIs(batch['can_continue'], True)
+                        prior_validated = job_id
+                        with patch.object(qwen27_learning, 'probe_evaluation_routes') as probe:
+                            child = qwen27_learning.checked_batch(self.store, selection, holdout, continue_from=job_id)
+                            pin = child['parent_adapter']
+                            self.assertEqual(pin['trained_weights_sha256'], receipt['trained_weights_sha256'])
+                            self.assertEqual(probe.call_args.kwargs['description']['adapter_sha256'], pin['adapter_sha256'])
+                            self.assertEqual(qwen27_learning.continuation_adapter(self.store, child),
+                                             qwen27_learning.job_path(data_dir, job_id) / 'adapter.gguf')
+                            with self.assertRaisesRegex(ValueError, '所有有效更正版次'):
+                                qwen27_learning.checked_batch(self.store, selection[:1], holdout, continue_from=job_id)
+                            child_job = qwen27_learning.prepare(self.store, selection, holdout, continue_from=job_id)
+                        child_path = qwen27_learning.job_path(data_dir, child_job)
+                        with patch.object(qwen27_learning, '_recent_job_paths', return_value=[child_path]):
+                            lineage = {row['id']: row for row in qwen27_learning.recent_jobs(self.store, active=child_job)}
+                        self.assertEqual(lineage[child_job]['continues_from'], job_id)
+                        self.assertEqual(lineage[job_id]['status'], 'validated')
                     else:
+                        self.assertNotIn('replay_examples', batch)
                         self.assertIn('已確認更正未答對' if status == 'rejected' else '撤回狀態已變更', receipt['error'])
                         with self.assertRaises(qwen27_learning.CandidateUnavailable):
                             qwen27_learning.verified_candidate(data_dir, job_id)
+        prior = next(row for row in self.app.learning()['jobs'] if row['id'] == prior_validated)
+        self.assertEqual(prior['status'], 'source_changed')
+        self.assertNotIn('replay_examples', prior)
+        self.assertNotIn('can_continue', prior)
+        with self.assertRaises(qwen27_learning.CandidateUnavailable):
+            qwen27_learning.continuation_adapter(self.store, child)
 
     def test_learning_resumes_only_unchecked_cases_with_the_frozen_adapter_and_source(self):
         item = learning_queue.confirm(self.store, '紫標收件組是？', '乙組')
@@ -2119,10 +2301,15 @@ class HtmlChatTests(unittest.TestCase):
             self.assertNotIn('training_progress', self.app.status())
             records = (
                 ({'phase': 'loading', 'step': 0}, True),
+                ({'phase': 'loading', 'step': 0, 'total': 8}, True),
+                ({'phase': 'training', 'step': 0, 'total': 8}, True),
                 ({'phase': 'training', 'step': 2, 'total': 8}, True),
                 ({'phase': 'training', 'step': 9, 'total': 8}, False),
+                ({'phase': 'training', 'step': -1, 'total': 8}, False),
+                ({'phase': 'training', 'step': 0, 'total': 0}, False),
                 ({'phase': 'loading', 'step': False}, False),
-                ({'phase': 'loading', 'step': 0, 'total': 8}, False),
+                ({'phase': 'loading', 'step': 1, 'total': 8}, False),
+                ({'phase': 'loading', 'step': 0, 'total': 0}, False),
             )
             for progress, valid in records:
                 with self.subTest(progress=progress):
@@ -2133,6 +2320,99 @@ class HtmlChatTests(unittest.TestCase):
             (path / 'progress.json').write_text('{"phase":"training","step":8,"total":8}', encoding='utf-8')
             self.app.job['stage'] = receipt['status'] = 'converting'
             self.assertNotIn('training_progress', self.app.status())
+
+    def test_running_learning_wait_reports_idle_and_gpu_lease_in_lightweight_status(self):
+        from scripts.learning.runtime import GpuLeaseBusy
+
+        app = ChatApp(self.store, controlled=True)
+        item = learning_queue.confirm(self.store, '合成標籤交給哪組？', '灰組')
+        request = {'selection': [{key: item[key] for key in ('id', 'revision')}],
+                   'holdout': {'prompt': '備份分流要放哪個櫃？', 'answer': '第二櫃'}}
+        ready = Event()
+        original_run = qwen27_learning.run
+
+        def sensor():
+            elapsed = 600023 if ready.is_set() else 27523
+            return {'ticks_ms': 700000, 'last_input_tick': 700000 - elapsed, 'idle_ms': elapsed}
+
+        def wait_status(reason):
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                state = app.status(details=False)
+                if state.get('learning_wait', {}).get('reason') == reason:
+                    return state
+                time.sleep(0.04)
+            self.fail(f'Waiting status did not report {reason}')
+
+        with (patch.object(qwen27_learning, 'run',
+                           side_effect=lambda *args, **kwargs: original_run(*args, **kwargs, sensor=sensor)),
+              patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
+              patch.object(qwen27_learning, 'gpu_lease', side_effect=GpuLeaseBusy('synthetic lock')) as lease,
+              patch.object(qwen27_learning, 'record_scores', side_effect=AssertionError('Unexpected model'))):
+            app.change_mode('training')
+            try:
+                job = app.dispatch('learn', request)
+                idle = wait_status('idle')
+                self.assertEqual((idle['id'], idle['stage']), (job['id'], 'waiting'))
+                self.assertEqual(idle['learning_wait'], {'reason': 'idle', 'idle_seconds': 27, 'required_seconds': 600})
+                self.assertEqual(app.status()['learning_wait'], idle['learning_wait'])
+                lease.assert_not_called()
+                ready.set()
+                busy = wait_status('gpu_lease')
+                self.assertEqual(busy['learning_wait']['idle_seconds'], 600)
+                lease.assert_called()
+            finally:
+                app.change_mode('off')
+        stopped = app.status(details=False)
+        self.assertEqual((stopped['mode'], stopped['stage'], stopped['running']), ('off', 'cancelled', False))
+        self.assertNotIn('learning_wait', stopped)
+
+    def test_learning_lookups_preserve_the_expiration_of_a_single_reply_tone(self):
+        from assistant import web_learning_status
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        companion_profile.save_profile(
+            self.store, {**companion_profile.DEFAULTS, 'tone': 'direct'}, expected_revision=0)
+        override = '這次用活潑語氣回我。請寫一句展覽開放通知。'
+        review = '最近一次 LoRA 為什麼沒採用？'
+        followup = '接續原公告，只交一行，請寫展覽週五上午九點開放。'
+
+        def ask(sid, question):
+            app.dispatch('ask', {'sid': sid, 'question': question})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            return self.store.messages(sid)[-1]
+
+        with patch.object(app.engine, 'answer', return_value='展覽公告。') as model:
+            app.change_mode('chat')
+            ask(self.sid, override)
+            app.change_mode('off')
+            lookup = ask(self.sid, review)
+            self.assertIn('沒有可核對的本機微調批次', lookup['content'])
+            self.assertEqual(model.call_count, 1)
+            app.change_mode('chat')
+            last = ask(self.sid, followup)
+            ids = [row['id'] for row in self.store.messages(self.sid) if row['role'] == 'user']
+            self.assertEqual(self.store.answer_context(last['id'])[companion_profile.TONE_SCOPE],
+                             {'kind': 'profile_after_one_turn_v3', 'tone': 'direct', 'revision': 1,
+                              'expired_message_id': ids[0], 'lookup_message_ids': [ids[1]]})
+            self.assertEqual(model.call_count, 2)
+            self.assertIn('本輪語氣預設為「沉穩簡潔、偏重效率」', model.call_args.args[0])
+            other = self.store.new_session()
+            ask(other, override)
+            with patch.object(web_learning_status, 'matches', return_value=False):
+                self.assertEqual(ask(other, review)['content'], '展覽公告。')
+            ordinary = ask(other, followup)
+            self.assertNotIn(companion_profile.TONE_SCOPE, self.store.answer_context(ordinary['id']))
+            app.change_mode('off')
+
+        archived = create_backup(self.store.path)['path']
+        target = self.store.path.parent / 'restored-tone-through-status'
+        restore_backup(archived, target)
+        restored = Store(target / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(last['id']), self.store.answer_context(last['id']))
 
     def test_chat_learning_status_reads_verified_scores_without_changing_batches(self):
         row = learning_queue.confirm(self.store, '備件由哪班簽收？', '乙班')
@@ -2190,6 +2470,131 @@ class HtmlChatTests(unittest.TestCase):
         restored_app = ChatApp(Store(restored / 'assistant.sqlite3'), controlled=True)
         self.assertEqual(restored_app.history_page(self.sid)['messages'], messages)
 
+    def test_chat_tracks_exact_correction_revision_through_fit_reload_and_restore(self):
+        from assistant import web_learning_status
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+
+        def ask(sid, text):
+            app.dispatch('ask', {'sid': sid, 'question': text})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(sid)['messages'][-1]
+
+        prompt = '北門標籤由哪班簽收？'
+        app.change_mode('chat')
+        source = ask(self.sid, prompt)
+        app.change_mode('off')
+        target = {'sid': self.sid, 'message_id': source['id']}
+        question = f'回答 #{source["id"]} 的更正學了嗎？'
+
+        def confirm(answer):
+            version = app.correction(self.sid, source['id'])['version']
+            return app.confirm({**target, 'version': version, 'prompt': prompt, 'answer': answer})
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected model')) as model:
+            self.assertIn('沒有已確認的學習更正', ask(self.sid, question)['content'])
+            correction = confirm('乙班')
+            self.assertIn('沒有可核對且納入這一版', ask(self.sid, question)['content'])
+            with (patch.object(qwen27_learning, 'model_assets'),
+                  patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {}))):
+                job = qwen27_learning.prepare(self.store, [correction],
+                                              {'prompt': '北門補發標籤要把簽收班組登記成哪一班？', 'answer': '乙班'})
+            path = qwen27_learning.job_path(self.store.path.parent, job)
+            self.assertIn('尚無已保存的權重更新紀錄', ask(self.sid, question)['content'])
+            synthetic_fit_files(path)
+            (path / 'adapter.gguf').write_bytes(b'synthetic adapter')
+            _, receipt = qwen27_learning.read_job(path)
+            receipt.update(status='validated', baseline=['甲班', '貓', '43'], baseline_calls=[1, 1, 1],
+                           baseline_examples=['甲班'], baseline_example_calls=[1], candidate=['乙班', '貓', '43'],
+                           candidate_calls=[1, 1, 1], candidate_examples=['乙班'], candidate_example_calls=[1],
+                           trained_weights_sha256='a' * 64, adapter_sha256=qwen27_learning.file_hash(path / 'adapter.gguf'))
+            learning_batches.save(path / 'receipt.json', receipt)
+
+            tested = ask(self.sid, question)
+            self.assertIn('底座未答對、獨立重載答對', tested['content'])
+            self.assertIn('目前可選用', tested['content'])
+            self.assertIn('輸入 0 tokens', tested['source']['detail'])
+            evidence = self.store.answer_context(tested['id'])[web_learning_status.FIELD]
+            self.assertEqual(evidence['plan']['correction']['entry']['revision'], 1)
+            self.assertEqual([row['id'] for row in evidence['plan']['correction']['batches']], [job])
+
+            confirm('丙班')
+            updated = ask(self.sid, question)
+            self.assertIn('更正第 2 版', updated['content'])
+            self.assertNotIn('獨立重載答對', updated['content'])
+            elsewhere = ask(self.store.new_session(), question)
+            self.assertIn('找不到這段對話中的指定回答', elsewhere['content'])
+            self.assertNotIn(job[:8], elsewhere['content'])
+            model.assert_not_called()
+        archive = create_backup(self.store.path)['path']
+        target_dir = self.store.path.parent / 'restored-correction-learning'
+        restore_backup(archive, target_dir)
+        restored = Store(target_dir / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(tested['id'])[web_learning_status.FIELD], evidence)
+
+    def test_chat_can_identify_usable_adapter_even_when_a_newer_batch_was_rejected(self):
+        row = learning_queue.confirm(self.store, '青架零件由哪班簽收？', '乙班')
+        selection = [{key: row[key] for key in ('id', 'revision')}]
+        item = {'prompt': '青架備料交貨表的簽收單位是什麼？', 'answer': '乙班'}
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {}))):
+            old_job = qwen27_learning.prepare(self.store, selection, item)
+            later_job = qwen27_learning.prepare(self.store, selection, item)
+        good = qwen27_learning.job_path(self.store.path.parent, old_job)
+        later = qwen27_learning.job_path(self.store.path.parent, later_job)
+        synthetic_fit_files(good)
+        adapter = good / 'adapter.gguf'
+        adapter.write_bytes(b'fixture eligible adapter')
+        for path, status in ((good, 'validated'), (later, 'rejected')):
+            _, receipt = qwen27_learning.read_job(path)
+            receipt.update(status=status, baseline=['甲班', '貓', '43'], baseline_calls=[1, 1, 1],
+                           baseline_examples=['甲班'], baseline_example_calls=[1],
+                           candidate=['乙班' if path == good else '甲班', '貓', '43'], candidate_calls=[1, 1, 1],
+                           candidate_examples=['乙班'], candidate_example_calls=[1])
+            if path == good:
+                receipt.update(trained_weights_sha256='a' * 64, adapter_sha256=qwen27_learning.file_hash(adapter))
+            learning_batches.save(path / 'receipt.json', receipt)
+        later_time = max(good.stat().st_mtime, later.stat().st_mtime) + 5
+        os.utime(later, (later_time, later_time))
+
+        app = ChatApp(self.store, controlled=True)
+        question = '本機有可採用的微調版本嗎？'
+        description = qwen27_engine.engine_description('Q8_0', Q8_REVISION, Q8_CONTEXT)
+
+        def ask(request=question):
+            app.dispatch('ask', {'sid': self.sid, 'question': request})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            return app.history_page(self.sid)['messages'][-1]
+
+        with (patch.object(app.engine, 'describe', return_value=description),
+              patch.object(app.engine, 'answer', side_effect=AssertionError('called model')) as model,
+              patch.object(qwen27_learning, 'observed_job', side_effect=AssertionError('mutating reader'))):
+            first = ask()
+            self.assertIn('Qwen3.8-27B Q8_0', first['content'])
+            self.assertIn('可採用版本 1 個', first['content'])
+            self.assertIn(old_job[:8], first['content'])
+            self.assertIn(later_job[:8], first['content'])
+            self.assertIn('輸入 0 tokens', first['source']['detail'])
+            why = ask('最近一次 LoRA 為什麼沒採用？')
+            self.assertIn(later_job[:8], why['content'])
+            self.assertIn('候選重載 · 未見題答覆未符合預期', why['content'])
+            self.assertNotIn(item['prompt'], why['content'])
+            self.assertIn('輸入 0 tokens', why['source']['detail'])
+            adapter.write_bytes(b'fixture changed adapter')
+            second = ask()
+            self.assertIn('目前沒有可採用的微調版本', second['content'])
+            self.assertIn('1 個曾通過但目前待重新核對', second['content'])
+            model.assert_not_called()
+        self.assertEqual(app.mode, 'off')
+        archive = create_backup(self.store.path)['path']
+        destination = self.store.path.parent / 'restored-adoption-summary'
+        restore_backup(archive, destination)
+        restored = ChatApp(Store(destination / 'assistant.sqlite3'), controlled=True)
+        self.assertEqual(restored.history_page(self.sid)['messages'], app.history_page(self.sid)['messages'])
+
     def test_model_mode_resumes_saved_candidate_only_and_switch_off_preserves_progress(self):
         item = learning_queue.confirm(self.store, '藍櫃點收由哪組負責？', '乙組')
         selection = [{key: item[key] for key in ('id', 'revision')}]
@@ -2234,6 +2639,8 @@ class HtmlChatTests(unittest.TestCase):
         self.assertEqual(app.mode, 'off')
         self.assertFalse(app.job)
         self.assertEqual((path / 'receipt.json').read_bytes(), frozen)
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
         for mode in ('off', 'training'):
             app.change_mode(mode)
             with self.assertRaisesRegex(ValueError, '使用模型開關'):
@@ -2737,7 +3144,9 @@ class HtmlChatTests(unittest.TestCase):
         selected = [{key: item[key] for key in ('id', 'revision')}]
         holdout = {'prompt': '預留的備品應該交哪組？', 'answer': '甲組'}
         app = ChatApp(self.store, controlled=True)
-        failures = [EngineError('合成第一題逾時。', 'timeout'), EngineError('合成無效回覆。', 'invalid_response')]
+        failures = [EngineError('合成第一題逾時。', 'timeout'),
+                    EngineError('合成的 GPU 鎖已被占用。', 'local_gpu_busy'),
+                    EngineError('合成無效回覆。', 'invalid_response')]
         with (patch.object(qwen27_learning, 'model_assets'),
               patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
               patch.object(qwen27_learning.IdleGate, 'wait'),
@@ -2755,9 +3164,17 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(app.learning()['jobs'][0]['resume_phase'], 'baseline')
             app.dispatch('learn', {'job': job, 'resume_phase': 'baseline'})
             app.worker.join(5)
+            _, busy = qwen27_learning.read_job(path)
+            self.assertEqual(busy['status'], 'cancelled')
+            self.assertIn('暫時無法取得 GPU', busy['error'])
+            self.assertEqual(qwen27_learning.saved_progress(manifest, busy, 'baseline'), [])
+            self.assertEqual(app.learning()['jobs'][0]['resume_phase'], 'baseline')
+            app.dispatch('learn', {'job': job, 'resume_phase': 'baseline'})
+            app.worker.join(5)
             self.assertEqual(qwen27_learning.read_job(path)[1]['status'], 'failed')
             self.assertFalse(app.learning()['jobs'][0].get('resumable'))
-            self.assertEqual(scored.call_args_list[0].args[2], scored.call_args_list[1].args[2])
+            self.assertEqual(scored.call_count, 3)
+            self.assertTrue(all(call.args[2] == scored.call_args_list[0].args[2] for call in scored.call_args_list))
             worker.assert_not_called()
             app.change_mode('off')
 
@@ -2774,7 +3191,7 @@ class HtmlChatTests(unittest.TestCase):
                 if on_case:
                     on_case('甲組', 1)
                     on_case('貓', 1)
-                raise learning_batches.Stopped('合成底座驗收中斷。')
+                raise EngineError('合成底座模型程序已退出。', 'local_process_failed')
             answers = ['乙組', '貓', '43', '乙組'] if adapter is not None else ['43', '甲組']
             for answer in answers:
                 if on_case:
@@ -2841,6 +3258,305 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(manifest, qwen27_learning.read_job(path)[0])
             app.change_mode('off')
 
+    def test_evaluation_write_failure_resumes_from_last_saved_question_in_both_phases(self):
+        item = learning_queue.confirm(self.store, '琥珀封條應由哪組處理？', '乙組')
+        selection = [{key: item[key] for key in ('id', 'revision')}]
+        holdout = {'prompt': '使用琥珀色封條的包裹要交給誰？', 'answer': '乙組'}
+        app = ChatApp(self.store, controlled=True)
+        prompts_by_phase = {}
+        failed_writes = set()
+        save = qwen27_learning.save_receipt
+
+        def save_with_interruption(path, receipt):
+            for phase in ('baseline', 'candidate'):
+                rows = receipt.get(phase + '_progress', {}).get('rows', ())
+                if len(rows) == 2 and phase not in failed_writes:
+                    failed_writes.add(phase)
+                    raise OSError(errno.ENOSPC, 'synthetic evaluation write failure')
+            save(path, receipt)
+
+        def score(store, path, suite, gate, *, adapter=None, on_case=None):
+            phase = 'candidate' if adapter else 'baseline'
+            prompts = [row['prompt'] for row in suite]
+            attempts = prompts_by_phase.setdefault(phase, [])
+            attempts.append(prompts)
+            value = '乙組' if adapter else '甲組'
+            answers = [value, '貓', '43', value] if len(attempts) == 1 else ['貓', '43', value]
+            for answer in answers:
+                on_case(answer, 1)
+            return answers, [1] * len(answers)
+
+        def process(path, phase, command, gate, *, gpu=False):
+            if phase == 'fit':
+                synthetic_fit_files(path)
+            else:
+                Path(command[command.index('--outfile') + 1]).write_bytes(b'synthetic adapter for evaluation resume')
+
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
+              patch.object(qwen27_learning.IdleGate, 'wait'),
+              patch.object(qwen27_learning, 'gpu_lease', side_effect=nullcontext),
+              patch.object(qwen27_learning, 'save_receipt', side_effect=save_with_interruption),
+              patch.object(qwen27_learning, 'score', side_effect=score),
+              patch.object(qwen27_learning, 'process_job', side_effect=process) as worker):
+            app.change_mode('training')
+            job = app.dispatch('learn', {'selection': selection, 'holdout': holdout})['id']
+            path = qwen27_learning.job_path(self.store.path.parent, job)
+            for phase, stage, answer in (('baseline', 'baseline', '甲組'), ('candidate', 'checking', '乙組')):
+                app.worker.join(5)
+                manifest, stopped = qwen27_learning.read_job(path)
+                self.assertEqual((stopped['status'], stopped['interrupted_stage']), ('cancelled', stage))
+                self.assertIn('已保存 1/4 題', stopped['error'])
+                rows = qwen27_learning.saved_progress(manifest, stopped, phase)
+                self.assertEqual(rows, [[answer, 1]])
+                self.assertEqual(len(qwen27_learning._saved_measurements(stopped, phase, rows)), 1)
+                self.assertEqual(app.learning()['jobs'][0]['resume_phase'], phase)
+                body = {'job': job, 'resume_phase': 'baseline'} if phase == 'baseline' else {'job': job}
+                app.dispatch('learn', body)
+            app.worker.join(5)
+            _, final = qwen27_learning.read_job(path)
+            self.assertEqual(final['status'], 'validated')
+            self.assertEqual(final['resume_count'], 2)
+            self.assertEqual(failed_writes, {'baseline', 'candidate'})
+            for first, resumed in prompts_by_phase.values():
+                self.assertEqual(resumed, first[1:])
+            self.assertEqual([call.args[1] for call in worker.call_args_list], ['fit', 'convert'])
+            app.change_mode('off')
+
+    def test_candidate_verdict_write_failure_keeps_all_saved_answers_for_resume(self):
+        item = learning_queue.confirm(self.store, '靛藍吊牌的零件交哪組？', '乙組')
+        selection = [{key: item[key] for key in ('id', 'revision')}]
+        holdout = {'prompt': '哪一組負責接收繫靛藍色吊牌的零件？', 'answer': '乙組'}
+        app = ChatApp(self.store, controlled=True)
+        save = qwen27_learning.save_receipt
+        write_rejected = Event()
+
+        def save_with_interruption(path, receipt):
+            if receipt['status'] == 'validated' and not write_rejected.is_set():
+                write_rejected.set()
+                raise OSError(errno.ENOSPC, 'synthetic verdict write failure')
+            save(path, receipt)
+
+        def score(store, path, suite, gate, *, adapter=None, on_case=None):
+            value = '乙組' if adapter else '甲組'
+            answers = [value, '貓', '43', value]
+            for answer in answers:
+                on_case(answer, 1)
+            return answers, [1] * len(answers)
+
+        def process(path, phase, command, gate, *, gpu=False):
+            if phase == 'fit':
+                synthetic_fit_files(path)
+            else:
+                Path(command[command.index('--outfile') + 1]).write_bytes(b'synthetic adapter for verdict resume')
+
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
+              patch.object(qwen27_learning.IdleGate, 'wait'),
+              patch.object(qwen27_learning, 'gpu_lease', side_effect=nullcontext),
+              patch.object(qwen27_learning, 'save_receipt', side_effect=save_with_interruption) as saved,
+              patch.object(qwen27_learning, 'score', side_effect=score) as scored,
+              patch.object(qwen27_learning, 'process_job', side_effect=process) as worker):
+            app.change_mode('training')
+            job = app.dispatch('learn', {'selection': selection, 'holdout': holdout})['id']
+            app.worker.join(5)
+            path = qwen27_learning.job_path(self.store.path.parent, job)
+            manifest, stopped = qwen27_learning.read_job(path)
+            self.assertEqual((stopped['status'], stopped['interrupted_stage']), ('cancelled', 'checking'))
+            self.assertIn('重載驗收結果未能寫入', stopped['error'])
+            self.assertNotIn('assessment', stopped)
+            self.assertNotIn('candidate', stopped)
+            expected = [['乙組', 1], ['貓', 1], ['43', 1], ['乙組', 1]]
+            self.assertEqual(qwen27_learning.saved_progress(manifest, stopped, 'candidate'), expected)
+            self.assertEqual(app.learning()['jobs'][0]['resume_phase'], 'candidate')
+            self.assertEqual(qwen27_learning.candidate_preflight(self.store, job)['remaining'], [])
+            with patch.object(qwen27_learning, 'examples_current', side_effect=qwen27_learning.ExampleSourceChanged(
+                    'withdrawn', '確認更正已撤回。')):
+                with self.assertRaisesRegex(ValueError, '更正已撤回'):
+                    app.dispatch('learn', {'job': job})
+            self.assertEqual(qwen27_learning.read_job(path)[1], stopped)
+
+            saved.reset_mock()
+            app.dispatch('learn', {'job': job})
+            app.worker.join(5)
+            _, final = qwen27_learning.read_job(path)
+            self.assertEqual(final['status'], 'validated')
+            self.assertEqual(final['assessment']['candidate'], [True, True, True])
+            self.assertEqual(final['candidate_examples'], ['乙組'])
+            self.assertNotIn('candidate_progress', final)
+            self.assertGreaterEqual(final['ended'], stopped['ended'])
+            self.assertEqual(sum(call.args[1]['status'] == 'validated' for call in saved.call_args_list), 1)
+            self.assertEqual(scored.call_count, 2)
+            self.assertEqual([call.args[1] for call in worker.call_args_list], ['fit', 'convert'])
+            app.change_mode('off')
+
+    def test_failed_transition_to_fit_keeps_completed_baseline_for_resume(self):
+        item = learning_queue.confirm(self.store, '角錐標記的信封由誰收件？', '乙組')
+        selection = [{key: item[key] for key in ('id', 'revision')}]
+        holdout = {'prompt': '哪組負責接收貼有角錐圖標的信封？', 'answer': '乙組'}
+        save = qwen27_learning.save_receipt
+        write_rejected = Event()
+
+        def save_with_interruption(path, receipt):
+            if receipt['status'] == 'training' and not write_rejected.is_set():
+                write_rejected.set()
+                raise OSError(errno.ENOSPC, 'synthetic training transition write failure')
+            save(path, receipt)
+
+        def score(store, path, suite, gate, *, adapter=None, on_case=None):
+            value = '乙組' if adapter else '甲組'
+            answers = [value, '貓', '43', value]
+            for answer in answers:
+                on_case(answer, 1)
+            return answers, [1] * len(answers)
+
+        def process(path, phase, command, gate, *, gpu=False):
+            if phase == 'fit':
+                synthetic_fit_files(path)
+            else:
+                Path(command[command.index('--outfile') + 1]).write_bytes(b'synthetic adapter after resuming fit')
+
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
+              patch.object(qwen27_learning.IdleGate, 'wait'),
+              patch.object(qwen27_learning, 'save_receipt', side_effect=save_with_interruption),
+              patch.object(qwen27_learning, 'score', side_effect=score) as scored,
+              patch.object(qwen27_learning, 'process_job', side_effect=process) as worker,
+              web_model_task('training')):
+            job = qwen27_learning.prepare(self.store, selection, holdout)
+            path = qwen27_learning.job_path(self.store.path.parent, job)
+            stopped = qwen27_learning.run(self.store, job)
+            manifest, persisted = qwen27_learning.read_job(path)
+            self.assertEqual(persisted, stopped)
+            self.assertEqual((stopped['status'], stopped['interrupted_stage']), ('cancelled', 'baseline'))
+            self.assertIn('底座驗收結果未能寫入', stopped['error'])
+            self.assertNotIn('baseline', stopped)
+            self.assertEqual(qwen27_learning.saved_progress(manifest, stopped, 'baseline'),
+                             [['甲組', 1], ['貓', 1], ['43', 1], ['甲組', 1]])
+            worker.assert_not_called()
+            self.assertEqual(qwen27_learning.recent_jobs(self.store)[0]['resume_phase'], 'baseline')
+            complete = qwen27_learning.run(self.store, job, resume='baseline')
+            self.assertEqual(complete['status'], 'validated')
+            self.assertEqual(complete['baseline'], ['甲組', '貓', '43'])
+            self.assertNotIn('baseline_progress', complete)
+            self.assertEqual(scored.call_count, 2)
+            self.assertIsNone(scored.call_args_list[0].kwargs['adapter'])
+            self.assertEqual(scored.call_args_list[1].kwargs['adapter'], path / 'adapter.gguf')
+            self.assertEqual([call.args[1] for call in worker.call_args_list], ['fit', 'convert'])
+
+    def test_learning_rechecks_prepared_weights_after_baseline_before_starting_fit(self):
+        item = learning_queue.confirm(self.store, '桐木夾的正式標色？', '蒼灰')
+        selection = [{k: item[k] for k in ('id', 'revision')}]
+        holdout = {'prompt': '請填桐木盒內配件的核准色名。', 'answer': '蒼灰'}
+        pinned = {'model-00001.safetensors': [16, 18]}
+        changed = {'model-00001.safetensors': [16, 24]}
+        active = [pinned]
+
+        def score(*args, on_case, **kwargs):
+            answers = ['舊值', '貓', '43', '舊值']
+            for answer in answers:
+                on_case(answer, 1)
+            active[0] = changed
+            return answers, [1] * len(answers)
+
+        with (patch.object(qwen27_learning, 'model_assets'), patch.object(qwen27_learning, 'check_training_inputs'),
+              patch.object(qwen27_learning, 'training_assets', side_effect=lambda: (None, None, active[0])),
+              patch.object(qwen27_learning.IdleGate, 'wait'), patch.object(qwen27_learning, 'score', side_effect=score),
+              patch.object(qwen27_learning, 'process_job') as start_process, web_model_task('training')):
+            job = qwen27_learning.prepare(self.store, selection, holdout)
+            receipt = qwen27_learning.run(self.store, job)
+        self.assertEqual(receipt['status'], 'stale')
+        self.assertIn('權重或分詞檔自準備後已有變更', receipt['error'])
+        cases = qwen27_learning.evaluation_details(self.store, job)['cases']
+        self.assertEqual([case['baseline']['answer'] for case in cases], ['舊值', '貓', '43', '舊值'])
+        start_process.assert_not_called()
+
+    def test_learning_rechecks_completed_fit_before_conversion(self):
+        item = learning_queue.confirm(self.store, '紫框備品交給哪組？', '乙組')
+        selection = [{key: item[key] for key in ('id', 'revision')}]
+        holdout = {'prompt': '備品有紫色邊框時，簽收欄應填哪一組？', 'answer': '乙組'}
+        pinned = {'config.json': [16, 20]}
+        changed = {'config.json': [16, 24]}
+        assets = pinned
+
+        def score(store, path, suite, gate, *, adapter=None, on_case=None):
+            value = '乙組' if adapter else '甲組'
+            result = [value, '貓', '43', value]
+            for answer in result:
+                on_case(answer, 1)
+            return result, [1] * len(result)
+
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', side_effect=lambda: (None, None, assets)),
+              patch.object(qwen27_learning.IdleGate, 'wait'),
+              patch.object(qwen27_learning, 'score', side_effect=score), web_model_task('training')):
+            for problem in ('other_manifest', 'other_weights', 'fit_rejected', 'changed_in_conversion', None):
+                with self.subTest(problem=problem):
+                    assets = pinned
+                    job = qwen27_learning.prepare(self.store, selection, holdout)
+
+                    def process(path, phase, command, gate, *, gpu=False):
+                        nonlocal assets
+                        if phase == 'convert':
+                            Path(command[command.index('--outfile') + 1]).write_bytes(b'synthetic converted LoRA')
+                            if problem == 'changed_in_conversion':
+                                assets = changed
+                            return
+                        if problem == 'fit_rejected':
+                            assets = changed
+                            raise ValueError('合成微調程序結束碼 2。')
+                        synthetic_fit_files(path)
+                        manifest, _ = qwen27_learning.read_job(path)
+                        trained_manifest = {**manifest, 'id': '1' * 32} if problem == 'other_manifest' else manifest
+                        report = {'initial': 'before', 'weights': 'a' * 64, 'steps': [1, 2]}
+                        qwen27_learning.save_fit_result(path, trained_manifest, report)
+                        if problem == 'other_weights':
+                            (path / 'adapter' / 'adapter_model.safetensors').write_bytes(b'different weight bytes')
+
+                    with patch.object(qwen27_learning, 'process_job', side_effect=process) as worker:
+                        receipt = qwen27_learning.run(self.store, job)
+                    self.assertEqual(receipt['baseline'], ['甲組', '貓', '43'])
+                    self.assertEqual(receipt['baseline_examples'], ['甲組'])
+                    phases = [entry.args[1] for entry in worker.call_args_list]
+                    if problem is None:
+                        self.assertEqual(receipt['status'], 'validated')
+                        self.assertEqual(phases, ['fit', 'convert'])
+                    elif problem in ('fit_rejected', 'changed_in_conversion'):
+                        self.assertEqual(receipt['status'], 'stale')
+                        self.assertIn('權重或分詞檔自準備後已有變更', receipt['error'])
+                        self.assertEqual(phases, ['fit', 'convert'] if problem == 'changed_in_conversion' else ['fit'])
+                        self.assertFalse((qwen27_learning.job_path(self.store.path.parent, job) / 'adapter.gguf').exists())
+                        self.assertNotIn('candidate', receipt)
+                    else:
+                        self.assertEqual(receipt['status'], 'stale')
+                        self.assertIn('無法核對', receipt['error'])
+                        self.assertEqual(phases, ['fit'])
+                        self.assertNotIn('trained_weights_sha256', receipt)
+                        self.assertNotIn('candidate', receipt)
+
+    def test_completed_fit_verifies_the_saved_training_input_evidence(self):
+        from scripts.learning.qwen27_inputs import training_input_evidence
+
+        evidence = training_input_evidence([12, 15, 23], [15, 23])
+        changed = training_input_evidence([13, 15, 23], [15, 23])
+        self.assertEqual((evidence['sequence_tokens'], evidence['target_tokens']), (3, 2))
+        self.assertEqual(changed['target_sha256'], evidence['target_sha256'])
+        self.assertNotEqual(changed['sequence_sha256'], evidence['sequence_sha256'])
+        with self.assertRaisesRegex(ValueError, '尾段不符'):
+            training_input_evidence([12, 15, 23], [12, 15])
+
+        path = self.store.path.parent
+        report = {'initial': 'before', 'weights': 'a' * 64, 'steps': [1, 2], 'manifest_sha256': 'b' * 64,
+                  'training_inputs': [evidence]}
+        saved = path / 'fit.json'
+        learning_batches.save(saved, report)
+        receipt = {'trained_weights_sha256': report['weights'], 'manifest_sha256': report['manifest_sha256'],
+                   'conversion_inputs_sha256': {'fit.json': qwen27_learning.file_hash(saved)}}
+        qwen27_learning.check_saved_fit(path, receipt)
+        learning_batches.save(saved, {**report, 'training_inputs': [changed]})
+        with self.assertRaisesRegex(qwen27_learning.CandidateUnavailable, '無法核對'):
+            qwen27_learning.check_saved_fit(path, receipt)
+
     def test_learning_recovers_completed_fit_when_stopped_before_parent_saves_completion(self):
         item = learning_queue.confirm(self.store, '綠標備件交給哪組？', '乙組')
         selection = [{'id': item['id'], 'revision': item['revision']}]
@@ -2850,10 +3566,6 @@ class HtmlChatTests(unittest.TestCase):
         def process(path, phase, command, gate, *, gpu=False):
             if phase == 'fit':
                 synthetic_fit_files(path)
-                manifest, _ = qwen27_learning.read_job(path)
-                fit = path / 'fit.json'
-                report = json.loads(fit.read_text(encoding='utf-8'))
-                qwen27_learning.save_fit_result(path, manifest, report)
                 raise learning_batches.Stopped('合成訓練在權重保存後中斷。')
             Path(command[command.index('--outfile') + 1]).write_bytes(b'recovered synthetic adapter')
 
@@ -2915,13 +3627,13 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in processes.call_args_list], ['fit', 'convert'])
             app.change_mode('off')
 
-    def test_learning_restarts_an_incomplete_fit_and_keeps_verified_baseline(self):
-        example = learning_queue.confirm(self.store, '青櫃夜間備品由哪組收件？', '乙組')
+    def test_learning_fit_gpu_contention_preserves_baseline_for_resume(self):
+        example = learning_queue.confirm(self.store, '藍櫃夜間備品由哪組收件？', '乙組')
         selection = [{key: example[key] for key in ('id', 'revision')}]
-        holdout = {'prompt': '青櫃夜間的備品點收欄要填哪一組？', 'answer': '乙組'}
+        holdout = {'prompt': '藍櫃夜間的備品點收欄要填哪一組？', 'answer': '乙組'}
         app = ChatApp(self.store, controlled=True)
-        old_log = b'incomplete synthetic fit'
-        fit_runs = []
+        lease = self.store.path.parent / 'contended-gpu.lock'
+        launches = []
 
         def score(store, path, suite, gate, *, adapter=None, on_case=None):
             answers = ['乙組', '貓', '43', '乙組'] if adapter else ['甲組', '貓', '43', '甲組']
@@ -2929,21 +3641,92 @@ class HtmlChatTests(unittest.TestCase):
                 on_case(answer, 1)
             return answers, [1] * len(answers)
 
+        @contextmanager
+        def launch(command, **kwargs):
+            if '--outfile' in command:
+                launches.append('convert')
+                Path(command[command.index('--outfile') + 1]).write_bytes(b'converted synthetic adapter')
+            else:
+                launches.append('fit')
+                synthetic_fit_files(Path(command[-1]))
+            yield SimpleNamespace(poll=lambda: 0, returncode=0, stdin=BytesIO())
+
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
+              patch.object(qwen27_learning.IdleGate, 'wait'),
+              patch.object(qwen27_learning, 'score', side_effect=score) as scored,
+              patch.object(qwen27_learning, 'gpu_lease', side_effect=lambda: gpu_lease(lease)),
+              patch.object(qwen27_learning, 'windows_process', side_effect=launch)):
+            app.change_mode('training')
+            with gpu_lease(lease):
+                job = app.dispatch('learn', {'selection': selection, 'holdout': holdout})['id']
+                app.worker.join(5)
+            path = qwen27_learning.job_path(self.store.path.parent, job)
+            first = qwen27_learning.read_job(path)[1]
+            self.assertEqual(first['status'], 'cancelled')
+            self.assertEqual(first['interrupted_stage'], 'training')
+            self.assertIn('GPU', first['error'])
+            self.assertEqual(first['baseline_calls'], [1, 1, 1])
+            self.assertEqual(first['baseline_examples'], ['甲組'])
+            self.assertFalse((path / 'fit.log').exists())
+            self.assertEqual(launches, [])
+            self.assertEqual(app.learning()['jobs'][0]['resume_phase'], 'fit')
+
+            app.dispatch('learn', {'job': job, 'resume_phase': 'fit'})
+            app.worker.join(5)
+            final = qwen27_learning.read_job(path)[1]
+            self.assertEqual(final['status'], 'validated', final.get('error'))
+            self.assertEqual(final['baseline'], first['baseline'])
+            self.assertFalse(final['automatic_activation'])
+            self.assertEqual(scored.call_count, 2)
+            self.assertEqual(launches, ['fit', 'convert'])
+            app.change_mode('off')
+
+    def test_learning_restarts_an_incomplete_fit_and_keeps_verified_baseline(self):
+        from scripts.learning import qwen27_checkpoints
+
+        example = learning_queue.confirm(self.store, '青櫃夜間備品由哪組收件？', '乙組')
+        selection = [{key: example[key] for key in ('id', 'revision')}]
+        holdout = {'prompt': '青櫃夜間的備品點收欄要填哪一組？', 'answer': '乙組'}
+        app = ChatApp(self.store, controlled=True)
+        old_log = b'incomplete synthetic fit'
+        fit_runs = []
+        checkpoint_sha = 'a' * 64
+        run_process = qwen27_learning.process_job
+
+        def score(store, path, suite, gate, *, adapter=None, on_case=None):
+            answers = ['乙組', '貓', '43', '乙組'] if adapter else ['甲組', '貓', '43', '甲組']
+            for answer in answers:
+                on_case(answer, 1)
+            return answers, [1] * len(answers)
+
+        @contextmanager
+        def write_failed(command, **options):
+            options['stdout'].write(old_log)
+            exit_code = qwen27_checkpoints.WRITE_INTERRUPTED_EXIT
+            yield SimpleNamespace(poll=lambda: exit_code, returncode=exit_code, stdin=BytesIO())
+
         def process(path, phase, command, gate, *, gpu=False):
             if phase == 'convert':
                 Path(command[command.index('--outfile') + 1]).write_bytes(b'converted synthetic adapter')
                 return
             fit_runs.append(phase)
             if len(fit_runs) == 1:
+                self.assertIn('--checkpoint-fit', command)
+                self.assertNotIn('--resume-checkpoint', command)
                 (path / 'adapter').mkdir()
                 (path / 'adapter' / 'adapter_model.safetensors').write_bytes(b'incomplete tensor')
                 (path / 'adapter' / 'adapter_config.json').write_bytes(b'incomplete config')
-                (path / 'fit.log').write_bytes(old_log)
                 learning_batches.save(path / 'progress.json', {'phase': 'training', 'step': 1})
-                raise learning_batches.Stopped('合成微調未完成即停止。')
+                with (patch.object(qwen27_learning, 'windows_process', side_effect=write_failed),
+                      patch.object(qwen27_learning, 'gpu_lease', return_value=nullcontext())):
+                    run_process(path, phase, command, gate, gpu=gpu)
+                self.fail('A checkpoint write failure must stop this fit.')
             self.assertFalse((path / 'adapter').exists())
             self.assertFalse((path / 'fit.log').exists())
             self.assertFalse((path / 'progress.json').exists())
+            self.assertEqual(command[command.index('--resume-checkpoint') + 1], checkpoint_sha)
+            self.assertTrue((path / qwen27_checkpoints.DIRECTORY / 'current.json').is_file())
             archive = path / 'fit-attempts'
             log, = archive.glob('*/fit.log')
             weights, = archive.glob('*/adapter/adapter_model.safetensors')
@@ -2964,6 +3747,7 @@ class HtmlChatTests(unittest.TestCase):
             path = qwen27_learning.job_path(self.store.path.parent, job)
             manifest, first = qwen27_learning.read_job(path)
             self.assertEqual((first['status'], first['interrupted_stage']), ('cancelled', 'training'))
+            self.assertIn('微調寫入未完成', first['error'])
             self.assertEqual(first['baseline'], ['甲組', '貓', '43'])
             self.assertEqual(app.learning()['jobs'][0].get('resume_phase'), 'fit')
 
@@ -2989,7 +3773,7 @@ class HtmlChatTests(unittest.TestCase):
             self.assertFalse((path / 'fit-attempts').exists())
             late_output = path / 'fit.json'
             late_output.write_bytes(b'fixture completion marker')
-            with self.assertRaisesRegex(ValueError, '可重新開始'):
+            with self.assertRaisesRegex(ValueError, '可續做'):
                 app.dispatch('learn', body)
             self.assertEqual(late_output.read_bytes(), b'fixture completion marker')
             late_output.unlink()
@@ -3011,6 +3795,16 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual((path / 'fit.log').read_bytes(), old_log)
             self.assertEqual(fit_runs, ['fit'])
 
+            checkpoint = path / qwen27_checkpoints.DIRECTORY
+            checkpoint.mkdir()
+            marker = {'format': qwen27_checkpoints.FORMAT, 'manifest_sha256': first['manifest_sha256'],
+                      'sha256': checkpoint_sha, 'step': 1}
+            learning_batches.save(checkpoint / 'current.json', marker)
+            self.assertEqual(app.learning()['jobs'][0]['resume_blocked'], 'fit_checkpoint_unverified')
+            with self.assertRaisesRegex(ValueError, '檢查點無法核對'):
+                app.dispatch('learn', body)
+            (checkpoint / (checkpoint_sha + '.safetensors')).write_bytes(b'fixture checked inside child process')
+            self.assertEqual(app.learning()['jobs'][0]['fit_checkpoint_step'], 1)
             self.assertEqual(app.dispatch('learn', body)['id'], job)
             app.worker.join(5)
             unchanged, completed = qwen27_learning.read_job(path)
@@ -3026,11 +3820,27 @@ class HtmlChatTests(unittest.TestCase):
             app.change_mode('off')
 
     def test_learning_resumes_interrupted_conversion_without_refitting(self):
+        from scripts.learning import qwen27_checkpoints, qwen27_convert
+
+        fixture = self.store.path.parent / 'converter.py'
+        with patch.object(qwen27_convert.runpy, 'run_path', side_effect=OSError(28, 'fixture disk full')) as run_converter:
+            with self.assertRaisesRegex(qwen27_checkpoints.WriteInterrupted, '系統錯誤 28'):
+                qwen27_convert.convert(fixture, ('--outfile', 'fixture.gguf'))
+            run_converter.assert_called_once_with(str(fixture.resolve()), run_name='__main__')
+
         item = learning_queue.confirm(self.store, '銀標工件交給哪組？', '乙組')
         selection = [{key: item[key] for key in ('id', 'revision')}]
         holdout = {'prompt': '有銀色標記的工件是送到哪組？', 'answer': '乙組'}
         app = ChatApp(self.store, controlled=True)
         conversions = []
+        run_process = qwen27_learning.process_job
+
+        @contextmanager
+        def write_failed(command, **options):
+            target = Path(command[command.index('--outfile') + 1])
+            target.write_bytes(b'deliberately incomplete conversion')
+            code = qwen27_checkpoints.WRITE_INTERRUPTED_EXIT
+            yield SimpleNamespace(poll=lambda: code, returncode=code)
 
         def process(path, phase, command, gate, *, gpu=False):
             if phase == 'fit':
@@ -3043,8 +3853,10 @@ class HtmlChatTests(unittest.TestCase):
                 self.assertEqual((staged / name).read_bytes(), (path / 'adapter' / name).read_bytes())
             conversions.append(target)
             if len(conversions) == 1:
-                target.write_bytes(b'deliberately incomplete conversion')
-                raise learning_batches.Stopped('合成轉檔中斷。')
+                self.assertEqual(Path(command[3]).name, 'qwen27_convert.py')
+                with patch.object(qwen27_learning, 'windows_process', side_effect=write_failed):
+                    run_process(path, phase, command, gate, gpu=gpu)
+                self.fail('A storage exit must stop this conversion.')
             target.write_bytes(b'converted synthetic adapter')
 
         def score(store, path, suite, gate, *, adapter=None, on_case=None):
@@ -3065,6 +3877,7 @@ class HtmlChatTests(unittest.TestCase):
             path = qwen27_learning.job_path(self.store.path.parent, job)
             manifest, saved = qwen27_learning.read_job(path)
             self.assertEqual(saved['status'], 'cancelled')
+            self.assertIn('GGUF 轉檔寫入未完成', saved['error'])
             self.assertEqual(app.learning()['jobs'][0].get('resume_phase'), 'conversion')
             self.assertFalse((path / 'adapter.gguf').exists())
             self.assertEqual(scores.call_count, 1)
@@ -3085,6 +3898,38 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(qwen27_learning.read_job(path), (manifest, saved))
             trained.write_bytes(original)
 
+            replace = Path.replace
+
+            def cannot_publish(source, destination):
+                if destination == path / 'adapter.gguf':
+                    raise OSError(28, 'fixture disk full during publication')
+                return replace(source, destination)
+
+            with patch.object(Path, 'replace', cannot_publish):
+                app.dispatch('learn', body)
+                app.worker.join(5)
+            stopped = qwen27_learning.read_job(path)[1]
+            self.assertEqual((stopped['status'], stopped['interrupted_stage']), ('cancelled', 'converting'))
+            self.assertEqual(stopped['conversion_inputs_sha256'], saved['conversion_inputs_sha256'])
+            self.assertFalse((path / 'adapter.gguf').exists())
+            self.assertTrue((path / qwen27_learning.CONVERSION_RECEIPT).is_file())
+            self.assertIsNone(qwen27_learning.recover_converted_adapter(path, stopped))
+            self.assertEqual(app.learning()['jobs'][0].get('resume_phase'), 'conversion')
+
+            with patch.object(qwen27_learning, 'check_reload', side_effect=learning_batches.Stopped('合成程式在成品保存後被關閉。')):
+                app.dispatch('learn', body)
+                app.worker.join(5)
+            converted = path / 'adapter.gguf'
+            published = qwen27_learning.read_job(path)[1]
+            content = converted.read_bytes()
+            self.assertEqual(published['adapter_sha256'], qwen27_learning.file_hash(converted))
+            self.assertEqual(qwen27_learning.recover_converted_adapter(path, stopped), published['adapter_sha256'])
+
+            # An abrupt bridge exit can leave the older receipt even though the GGUF was published.
+            learning_batches.save(path / 'receipt.json', {**stopped, 'status': 'interrupted'})
+            converted.write_bytes(b'changed after publication')
+            self.assertIsNone(qwen27_learning.recover_converted_adapter(path, stopped))
+            converted.write_bytes(content)
             app.dispatch('learn', body)
             app.worker.join(5)
             checked = qwen27_learning.read_job(path)[1]
@@ -3092,7 +3937,7 @@ class HtmlChatTests(unittest.TestCase):
             self.assertFalse(checked['automatic_activation'])
             self.assertEqual((path / 'adapter.gguf').read_bytes(), b'converted synthetic adapter')
             self.assertEqual(trained.read_bytes(), original)
-            self.assertEqual([call.args[1] for call in processes.call_args_list], ['fit', 'convert', 'convert'])
+            self.assertEqual([call.args[1] for call in processes.call_args_list], ['fit', 'convert', 'convert', 'convert'])
             self.assertEqual(scores.call_count, 2)
             app.change_mode('off')
 
@@ -3689,6 +4534,186 @@ class HtmlChatTests(unittest.TestCase):
             self.assertIsNone(app.model_task)
             self.assertFalse((self.store.path.parent / 'learning-batches' / '_qwen27_jobs').exists())
 
+    def test_qwen_learning_stops_before_baseline_when_training_tokens_change(self):
+        from scripts.learning.qwen27_inputs import training_input_evidence
+
+        item = learning_queue.confirm(self.store, '合成備用鑰匙掛在哪一區？', '青箱')
+        selection = [{key: item[key] for key in ('id', 'revision')}]
+        holdout = {'prompt': '備匙的領取位置應填哪個箱子？', 'answer': '青箱'}
+        original = training_input_evidence([1, 2, 3], [3])
+        changed = training_input_evidence([1, 2, 4], [4])
+        with (patch.object(qwen27_learning, 'probe_training_inputs', side_effect=([original], [changed])),
+              patch.object(qwen27_learning, 'model_assets'), patch.object(qwen27_learning, 'check_model_cases'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
+              patch.object(qwen27_learning.IdleGate, 'wait') as wait,
+              patch.object(qwen27_learning, 'score') as score, web_model_task('training')):
+            job = qwen27_learning.prepare(self.store, selection, holdout)
+            manifest, _ = qwen27_learning.read_job(qwen27_learning.job_path(self.store.path.parent, job))
+            self.assertEqual(manifest['training_inputs'], [original])
+            self.assertEqual(qwen27_learning.run(self.store, job)['status'], 'stale')
+            wait.assert_not_called()
+            score.assert_not_called()
+
+    def test_learning_preflight_lists_all_invalid_choices_and_can_recheck_remaining(self):
+        app = ChatApp(self.store, controlled=True)
+        first = learning_queue.confirm(self.store, '紫檀標袋的收件班別是哪班？', '桐班')
+        revised = learning_queue.confirm(self.store, '藍梯工具的貼紙顏色是什麼？', '紫色')
+        withdrawn = learning_queue.confirm(self.store, '紙鳶印件的備份由誰收？', '黎組')
+        prompt = '晚楓盤點的先發批預計何時開放？'
+        message_id = self.store.add_answer(self.sid, '四點。', {'current_request': prompt})
+        target = {'sid': self.sid, 'message_id': message_id}
+        linked = app.confirm({**target, 'version': app.correction(self.sid, message_id)['version'],
+                              'prompt': prompt, 'answer': '十三點。'})
+        current = learning_queue.confirm(self.store, revised['prompt'], '黃色', item_id=revised['id'],
+                                         expected_revision=revised['revision'])
+        learning_queue.withdraw(self.store, withdrawn['id'], withdrawn['revision'])
+        self.store.rate(message_id, -1, '十五點。')
+        choices = [{key: row[key] for key in ('id', 'revision')} for row in (first, revised, withdrawn, linked, first)]
+        holdout = {'prompt': '登記簿缺了一頁要怎麼辦？', 'answer': '需先補查。'}
+        body = {'selection': choices, 'holdout': holdout}
+        with (patch.object(qwen27_learning, 'probe_training_inputs', return_value=[81, 79]) as probe,
+              patch.object(qwen27_learning, 'training_assets', side_effect=AssertionError('accessed training weights')),
+              server_for(app) as (address, token)):
+            headers = {'Authorization': 'Bearer ' + token, 'Origin': address, 'Content-Type': 'application/json'}
+            request = Request(address + '/api/learn-check', data=json.dumps(body).encode('utf8'), headers=headers)
+            with self.assertRaises(HTTPError) as stale:
+                urlopen(request, timeout=5)
+            self.assertEqual(stale.exception.code, 400)
+            result = json.load(stale.exception)
+            self.assertIn('目前有 1 筆可保留', result['error'])
+            self.assertEqual([(row['index'], row['id'], row['state'], row['current_revision'])
+                              for row in result['selection_issues']],
+                             [(2, revised['id'], 'revised', 2), (3, withdrawn['id'], 'withdrawn', 2),
+                              (4, linked['id'], 'needs_review', 1), (5, first['id'], 'duplicate', 1)])
+            with self.assertRaises(qwen27_learning.SelectionRejected):
+                qwen27_learning.prepare(self.store, choices, holdout)
+            probe.assert_not_called()
+            checked = app.dispatch('learn-check', {
+                **body, 'selection': [choices[0], {'id': current['id'], 'revision': current['revision']}]})
+            self.assertEqual(checked['training_input_tokens'], [81, 79])
+            self.assertEqual([row['id'] for row in probe.call_args.args[1]], [first['id'], current['id']])
+            self.assertEqual(app.mode, 'off')
+            self.assertIsNone(app.model_task)
+            self.assertFalse((self.store.path.parent / 'learning-batches' / '_qwen27_jobs').exists())
+
+    def test_qwen_learning_preflight_keeps_power_reads_and_off_available(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        app = ChatApp(self.store, controlled=True)
+        body = {'selection': [], 'holdout': {'prompt': '請選擇合成貼紙代號。', 'answer': '練習稿'}}
+        entered, release = Event(), Event()
+
+        def preflight(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(12))
+            return {'examples': 0}
+
+        app.change_mode('training')
+        with patch.object(qwen27_learning, 'preflight', side_effect=preflight), ThreadPoolExecutor(2) as workers:
+            validate = workers.submit(app.dispatch, 'learn-check', body)
+            try:
+                self.assertTrue(entered.wait(3))
+                with self.assertRaisesRegex(ValueError, '另一筆本機學習請求'):
+                    app.dispatch('learn-check', body)
+                self.assertEqual(workers.submit(app.dispatch, 'mode', {'mode': 'off'}).result(4), {'mode': 'off'})
+                self.assertEqual(workers.submit(app.status, details=False).result(4)['mode'], 'off')
+                self.assertFalse(validate.done())
+                self.assertIsNone(app.model_task)
+            finally:
+                release.set()
+            self.assertEqual(validate.result(4), {'examples': 0})
+
+    def test_qwen_learning_preparation_rejects_a_replaced_sql_permit(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        app = ChatApp(self.store, controlled=True)
+        body = {'selection': [], 'holdout': {'prompt': '請選擇合成紙卡代號。', 'answer': '練習稿'}}
+        entered, release = Event(), Event()
+
+        def prepare(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(12))
+            return 'prepared-fixture'
+
+        def replace_permit():
+            app.dispatch('mode', {'mode': 'off'})
+            return app.dispatch('mode', {'mode': 'training'})
+
+        app.change_mode('training')
+        with (patch.object(qwen27_learning, 'prepare', side_effect=prepare),
+              patch.object(qwen27_learning, 'run') as run, ThreadPoolExecutor(2) as workers):
+            validation = workers.submit(app.dispatch, 'learn', body)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(workers.submit(replace_permit).result(4), {'mode': 'training'})
+                self.assertFalse(validation.done())
+            finally:
+                release.set()
+            with self.assertRaisesRegex(PermissionError, '運算開關已變更'):
+                validation.result(4)
+            run.assert_not_called()
+        app.dispatch('mode', {'mode': 'off'})
+
+    def test_qwen_preflight_rechecks_sources_after_tokenization(self):
+        item = learning_queue.confirm(self.store, '交接時用哪個合成名牌？', '薄荷籤')
+        selection = [{key: item[key] for key in ('id', 'revision')}]
+        holdout = {'prompt': '現場缺紙牌可先用哪個別稱？', 'answer': '薄荷籤'}
+
+        def withdraw_while_tokenizing(*args):
+            learning_queue.withdraw(self.store, item['id'], item['revision'])
+            return [31]
+
+        with patch.object(qwen27_learning, 'probe_training_inputs', side_effect=withdraw_while_tokenizing):
+            with self.assertRaisesRegex(learning_batches.Stale, '確認例子、回饋來源或撤回狀態已變更'):
+                qwen27_learning.preflight(self.store, selection=selection, holdout=holdout)
+
+    def test_learning_submit_rechecks_sources_and_receipt_after_the_final_probe(self):
+        app = ChatApp(self.store, controlled=True)
+        holdout = {'prompt': '這項備份先放哪個合成櫃？', 'answer': '乙櫃'}
+        cases = ('new_source', 'resume_source', 'resume_receipt')
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
+              patch.object(qwen27_learning, 'check_model_cases'),
+              patch.object(qwen27_learning, 'probe_evaluation_routes'),
+              patch.object(app, 'start') as start):
+            app.change_mode('training')
+            try:
+                for index, case in enumerate(cases, 1):
+                    with self.subTest(case=case):
+                        item = learning_queue.confirm(self.store, f'工作第 {index} 批的合成收件人？', '甲組')
+                        fields = {'selection': [{k: item[k] for k in ('id', 'revision')}], 'holdout': holdout}
+                        path, receipt = None, None
+                        if case != 'new_source':
+                            job_id = qwen27_learning.prepare(self.store, **fields)
+                            path = qwen27_learning.job_path(self.store.path.parent, job_id)
+                            _, receipt = qwen27_learning.read_job(path)
+                            receipt.update(status='cancelled', interrupted_stage='waiting')
+                            qwen27_learning.save_receipt(path, receipt)
+                            fields = {'job': job_id, 'resume_phase': 'baseline'}
+                        parent = self.store.path.parent / 'learning-batches' / '_qwen27_jobs'
+                        previous = set(parent.iterdir()) if parent.exists() else set()
+
+                        def late_change(*_args):
+                            if case == 'resume_receipt':
+                                qwen27_learning.save_receipt(path, {**receipt, 'status': 'stale'})
+                            else:
+                                learning_queue.withdraw(self.store, item['id'], item['revision'])
+                            return [38]
+
+                        error = (qwen27_learning.CandidateUnavailable if case == 'resume_receipt'
+                                 else learning_batches.Stale)
+                        with (patch.object(qwen27_learning, 'probe_training_inputs', side_effect=late_change) as probe,
+                              self.assertRaises(error)):
+                            app.dispatch('learn', fields)
+                        probe.assert_called_once()
+                        start.assert_not_called()
+                        self.assertEqual(set(parent.iterdir()) if parent.exists() else set(), previous)
+                        if path is not None:
+                            expected = {**receipt, 'status': 'stale'} if case == 'resume_receipt' else receipt
+                            self.assertEqual(qwen27_learning.read_job(path)[1], expected)
+            finally:
+                app.change_mode('off')
+
     def test_qwen_web_learn_rejects_an_older_local_tool_holdout_without_rewriting_the_receipt(self):
         row = learning_queue.confirm(self.store, '藍色備件交給哪組？', '甲組')
         selection = [{'id': row['id'], 'revision': row['revision']}]
@@ -3759,6 +4784,66 @@ class HtmlChatTests(unittest.TestCase):
         self.assertEqual((answers, calls), (['甲', '甲'], [1, 1]))
         self.assertEqual(starts, [100, 500])
         runner.session.assert_called_once()
+
+    def test_qwen_evaluation_saves_the_generation_request_even_at_the_output_limit(self):
+        from scripts.learning.runtime import capture_evaluation_reports
+
+        question = '請核對這個範圍並只回原值。'
+        marker = qwen27_engine.local_chat_budget.DATA_LABEL
+
+        def layout(description, prompt=question):
+            data = {'current_request': prompt, 'engine_selection': description}
+            return [{'role': 'user', 'content': marker + json.dumps(data, ensure_ascii=False, separators=(',', ':'))}]
+
+        base = qwen27_engine.engine_description()
+        adapter = qwen27_engine.engine_description(batch='a' * 32, adapter_sha256='b' * 64)
+        with capture_evaluation_reports() as (usage, requests):
+            for messages in (layout(base), layout(adapter), layout(adapter, '只回答另一個欄位。')):
+                session = LlamaSession(None, None, None, None, None)
+                replies = ({'prompt': 'rendered'}, {'tokens': [10, 20]}, {'choices': [{'finish_reason': 'length'}]})
+                with patch.object(session, 'query', side_effect=replies) as query:
+                    with self.assertRaises(EngineError) as limited:
+                        session.answer(messages)
+                    self.assertEqual(limited.exception.code, 'local_generation_limit')
+                    route, body = query.call_args.args
+                    self.assertEqual(route, '/v1/chat/completions')
+                    self.assertEqual(requests[-1]['request_sha256'], learning_queue.digest(body))
+        self.assertFalse(usage)
+        self.assertNotEqual(requests[0]['request_sha256'], requests[1]['request_sha256'])
+        self.assertEqual(requests[0]['adapter_neutral_sha256'], requests[1]['adapter_neutral_sha256'])
+        self.assertNotEqual(requests[1]['adapter_neutral_sha256'], requests[2]['adapter_neutral_sha256'])
+        case = {'prompt': question, '_matched_request': True}
+        self.assertEqual(qwen27_learning.evaluation_messages(case, layout(base), '未見題'),
+                         qwen27_learning.evaluation_messages(case, layout(adapter), '未見題'))
+
+        scores = [[{'error': 'local_generation_limit'}, 1]]
+        receipt = {'manifest_sha256': 'c' * 64}
+        measurement = qwen27_learning._case_measurement(time.monotonic(), 1, [], requests[:1])
+        receipt['baseline_measurements'] = qwen27_learning._measurement_record(receipt, 'baseline', scores, [measurement])
+        self.assertEqual(qwen27_learning._saved_measurements(receipt, 'baseline', scores), [measurement])
+        self.assertEqual(qwen27_learning._saved_measurements(receipt, 'baseline', [[scores[0][0], 2]]), [])
+
+    def test_continued_qwen_evaluation_requires_matching_actual_requests(self):
+        manifest = {'request_comparison': qwen27_learning.MATCHED_REQUEST_POLICY,
+                    'suite': [{'prompt': '未見題', 'answer': '甲'}, *qwen27_learning.CONTROLS],
+                    'items': [{'prompt': '確認更正', 'answer': '乙'}]}
+        answers = ['甲', '貓', '43', '乙']
+        receipt = {'manifest_sha256': 'a' * 64, 'adapter_sha256': 'b' * 64}
+        scores = [[answer, 1] for answer in answers]
+
+        def save_phase(phase, digests):
+            receipt.update({phase: answers[:3], phase + '_calls': [1, 1, 1],
+                            phase + '_examples': answers[3:], phase + '_example_calls': [1]})
+            measurements = [None if value is None else {'elapsed_ms': 10, 'requests': [
+                {'request_sha256': value * 64, 'adapter_neutral_sha256': 'c' * 64}]} for value in digests]
+            receipt[phase + '_measurements'] = qwen27_learning._measurement_record(receipt, phase, scores, measurements)
+
+        save_phase('baseline', ('d', 'e', 'f', '1'))
+        save_phase('candidate', ('d', 'e', 'f', '1'))
+        self.assertEqual(qwen27_learning.request_match_summary(manifest, receipt), {'total': 4, 'matched': 4, 'different': 0})
+        save_phase('candidate', ('d', 'e', '2', None))
+        self.assertEqual(qwen27_learning.request_match_summary(manifest, receipt), {'total': 4, 'matched': 2, 'different': 1})
+        self.assertIsNone(qwen27_learning.request_match_summary({**manifest, 'request_comparison': None}, receipt))
 
     def test_qwen_scoring_preserves_output_limit_and_continues_but_stops_on_process_failure(self):
         gate = Mock(reason=None)
@@ -3872,6 +4957,18 @@ class HtmlChatTests(unittest.TestCase):
         self.assertEqual(missing['status'], 'fit_unverified')
         synthetic_fit_files(path)
         self.assertEqual(qwen27_learning.verified_candidate(data_dir, job_id), (adapter, digest))
+        api = self.app.learning
+        self.assertEqual(next(row for row in api()['jobs'] if row['id'] == job_id)['status'], 'validated')
+        adapter.write_bytes(b'synthetic changed adapter')
+        blocked = next(row for row in api()['jobs'] if row['id'] == job_id)
+        self.assertEqual(blocked['status'], 'candidate_unavailable')
+        self.assertIn('檔案已變更', blocked['error'])
+        self.assertEqual(qwen27_learning.read_job(path)[1]['status'], 'validated')
+        self.assertEqual(qwen27_learning.saved_adoption_summary(self.store), {'eligible': [], 'under_review': 1})
+        with self.assertRaisesRegex(qwen27_learning.CandidateUnavailable, '檔案已變更'):
+            qwen27_learning.verified_candidate(data_dir, job_id)
+        adapter.write_bytes(b'synthetic verified adapter')
+        self.assertEqual(next(row for row in api()['jobs'] if row['id'] == job_id)['status'], 'validated')
         for broken in ({**finished, 'trained_weights_sha256': 'b' * 64},
                        {k: v for k, v in finished.items() if k != 'trained_weights_sha256'}):
             learning_batches.save(path / 'receipt.json', broken)
@@ -3897,7 +4994,7 @@ class HtmlChatTests(unittest.TestCase):
         learning_batches.save(path / 'receipt.json', {**finished, 'candidate_examples': ['舊值']})
         with self.assertRaises(qwen27_learning.CandidateUnavailable):
             qwen27_learning.verified_candidate(data_dir, job_id)
-        manifest.pop('evaluation')
+        saved_evaluation = manifest.pop('evaluation')
         learning_batches.save(path / 'manifest.json', manifest)
         learning_batches.save(path / 'receipt.json', {**finished, 'manifest_sha256': learning_queue.digest(manifest)})
         self.assertEqual(qwen27_learning.read_job(path)[1]['status'], 'validated')
@@ -3905,6 +5002,18 @@ class HtmlChatTests(unittest.TestCase):
         self.assertEqual(row['status'], 'needs_chat_validation')
         with self.assertRaisesRegex(ValueError, '重新驗收'):
             qwen27_learning.verified_candidate(data_dir, job_id)
+
+        manifest['evaluation'] = saved_evaluation
+        learning_batches.save(path / 'manifest.json', manifest)
+        learning_batches.save(path / 'receipt.json', finished)
+        with patch.object(qwen27_learning, 'Store', side_effect=AssertionError('verification initialized a writable store')):
+            with self.store.connect() as writer:
+                writer.execute('BEGIN IMMEDIATE')
+                learning_queue.withdraw(self.store, item['id'], item['revision'], db=writer)
+                self.assertEqual(qwen27_learning.verified_candidate(data_dir, job_id), (adapter, digest))
+            with self.assertRaises(qwen27_learning.CandidateUnavailable) as changed:
+                qwen27_learning.verified_candidate(data_dir, job_id)
+        self.assertEqual(changed.exception.status, 'source_changed')
 
     def test_27b_chat_reports_actual_runtime_stages(self):
         root = self.store.path.parent
@@ -3922,6 +5031,7 @@ class HtmlChatTests(unittest.TestCase):
             patch('assistant.qwen27_engine.ASSETS', root),
             patch('assistant.qwen27_engine.gpu_lease', return_value=nullcontext()),
             patch('assistant.qwen27_engine.windows_process', return_value=nullcontext(process)),
+            patch.object(LlamaSession, 'watch_loading', return_value=None),
             patch.object(LlamaSession, 'request', return_value={'status': 'ok'}) as health,
             patch.object(LlamaSession, 'query', side_effect=[{'prompt': 'mock'}, {'tokens': [1, 2]}, response]),
             web_model_task('chat', on_progress=stages.append),
@@ -3931,8 +5041,149 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(chat_token_usage(), {'input_tokens': 1341, 'output_tokens': 7, 'model_calls': 1})
             self.assertEqual(chat_timing()['inference'], {'input_ms': 264, 'generation_ms': 27})
         health.assert_called_once_with('/health', timeout=1)
-        self.assertEqual(stages, ['chat_checking', 'chat_launch', 'chat_loading', 'chat_tokenizing', 'chat_completing'])
+        self.assertEqual(stages, ['chat_checking', 'chat_launch', 'chat_listening', 'chat_tokenizing', 'chat_completing'])
         self.assertIsNone(chat_token_usage())
+
+    def test_27b_process_diagnostic_survives_history_and_backup(self):
+        root = self.store.path.parent
+        executable, weights = root / 'synthetic.exe', root / 'synthetic-q8.gguf'
+        executable.touch()
+        weights.touch()
+        failure = PermissionError(13, 'PRIVATE_PATH_AND_ARGUMENTS')
+        failure.winerror = 5
+        with (
+            patch('assistant.html_chat.Qwen27Engine', Qwen27Engine),
+            patch('assistant.qwen27_engine.model_assets', return_value=(executable, weights)),
+            patch('assistant.qwen27_engine.ASSETS', root),
+            patch('assistant.qwen27_engine.gpu_lease', return_value=nullcontext()),
+            patch('assistant.qwen27_engine.windows_process', side_effect=failure) as spawn,
+        ):
+            app = ChatApp(self.store, controlled=True)
+            self.addCleanup(app.close)
+            app.dispatch('select', {'model': Q8_ALIAS})
+            app.change_mode('chat')
+            app.dispatch('ask', {'sid': self.sid, 'question': '請回答本輪合成問題。'})
+            app.worker.join(5)
+            self.assertEqual(app.status()['stage'], 'failed')
+            self.assertEqual(app.status()['last_active_stage'], 'chat_launch')
+            reason = '27B CUDA 推理程序啟動失敗。Windows 錯誤碼 5。'
+            self.assertEqual(app.status()['error'], reason)
+            self.assertEqual([row['role'] for row in self.store.messages(self.sid)], ['user'])
+            spawn.assert_called_once()
+            app.change_mode('off')
+            prior = app.view(self.sid)['retry']
+            self.assertEqual(prior['failure_reason'], reason)
+            self.assertEqual(prior['timing']['stages'][-1]['stage'], 'chat_launch')
+            target = answer_runs.retry_target(self.store, self.sid)
+            self.assertEqual(target['error_code'], 'local_launch_io')
+            self.assertEqual(target['process_diagnostic'], {'kind': 'windows', 'number': 5})
+            with self.store.connect() as db:
+                raw = db.execute('SELECT context_json FROM answer_runs WHERE id=?', (target['id'],)).fetchone()[0]
+            self.assertNotIn('PRIVATE_PATH_AND_ARGUMENTS', raw)
+            restored = root / 'restored-process-diagnostic'
+            restore_backup(create_backup(self.store.path)['path'], restored)
+            opened = ChatApp(Store(restored / 'assistant.sqlite3'), controlled=True)
+            self.addCleanup(opened.close)
+            self.assertEqual(opened.status()['mode'], 'off')
+            self.assertEqual(opened.view(self.sid)['retry']['failure_reason'], reason)
+        spawn.assert_called_once()
+
+    def test_27b_process_diagnostic_distinguishes_loading_exit_and_cleanup(self):
+        root = self.store.path.parent
+        process = Mock(poll=Mock(return_value=None))
+        deadline = time.monotonic() + 4
+        engine = Qwen27Engine(root, alias=Q8_ALIAS, defer_assets=True)
+        engine.executable, engine.model = root / 'synthetic.exe', root / 'synthetic-q8.gguf'
+        private = 'PRIVATE_COMMAND_AND_KEY'
+
+        @contextmanager
+        def cleanup_timeout(*args, **kwargs):
+            yield process
+            raise subprocess.TimeoutExpired([private], 1)
+
+        with (
+            patch.object(qwen27_engine, 'ASSETS', root),
+            patch.object(qwen27_engine, 'gpu_lease', return_value=nullcontext()),
+            patch.object(qwen27_engine, 'windows_process', return_value=nullcontext(process)) as spawn,
+            patch.object(LlamaSession, 'request', return_value={'status': 'ok'}) as health,
+        ):
+            process.poll.return_value = 1
+            with self.assertRaises(EngineError) as exited, engine._launch(None, deadline, Q8_CONTEXT, None):
+                self.fail('failed startup cannot yield a session')
+            self.assertEqual(exited.exception.code, 'local_start_failed')
+            self.assertEqual(exited.exception.process_diagnostic, {'kind': 'exit', 'number': 1})
+            health.assert_not_called()
+            process.poll.return_value = None
+            health.side_effect = OSError(5, private)
+            with self.assertRaises(EngineError) as loading, engine._launch(None, deadline, Q8_CONTEXT, None):
+                self.fail('loading IO failure cannot yield a session')
+            self.assertEqual(loading.exception.code, 'local_loading_io')
+            self.assertEqual(loading.exception.process_diagnostic, {'kind': 'errno', 'number': 5})
+            self.assertNotIn(private, str(loading.exception))
+            health.side_effect = None
+            spawn.side_effect = cleanup_timeout
+            with self.assertRaises(EngineError) as cleanup, engine._launch(None, deadline, Q8_CONTEXT, None):
+                pass
+            self.assertEqual(cleanup.exception.code, 'local_cleanup_io')
+            self.assertEqual(cleanup.exception.process_diagnostic, {'kind': 'timeout'})
+            self.assertNotIn(private, str(cleanup.exception))
+
+    def test_27b_startup_exit_keeps_only_bounded_native_diagnostic_in_history(self):
+        marker = b'llama_model_load: error loading model: unexpectedly reached end of file\n'
+        for output, report in (
+            (b'ggml_backend_cuda_buffer_type_alloc_buffer: allocating 512.00 MiB on device 0: cudaMalloc failed: out of memory\n',
+             'cuda_allocation'),
+            (b'llama_init_from_model: failed to initialize the context: private argument\n', 'context_init'),
+            (marker + b'a' * 32768, None),
+            (b'generic startup error\n', None),
+        ):
+            with self.subTest(report=report):
+                expected = {'kind': 'exit', 'number': 1}
+                if report:
+                    expected['report'] = report
+                self.assertEqual(qwen27_engine._startup_exit_diagnostic(BytesIO(output), 1), expected)
+
+        root = self.store.path.parent
+        executable, weights = root / 'synthetic.exe', root / 'synthetic.gguf'
+        executable.touch()
+        weights.touch()
+        private = b'PRIVATE_ARGUMENT_PATH_AND_TOKEN'
+        process = Mock(poll=Mock(return_value=1))
+
+        def spawn(command, *, stdout, **kwargs):
+            stdout.write(private + b'\n' + marker)
+            stdout.flush()
+            return nullcontext(process)
+
+        with (patch('assistant.html_chat.Qwen27Engine', Qwen27Engine),
+              patch.object(qwen27_engine, 'model_assets', return_value=(executable, weights)),
+              patch.object(qwen27_engine, 'ASSETS', root),
+              patch.object(qwen27_engine, 'gpu_lease', return_value=nullcontext()),
+              patch.object(qwen27_engine, 'windows_process', side_effect=spawn),
+              patch.object(LlamaSession, 'watch_loading'), patch.object(LlamaSession, 'ready') as ready):
+            app = ChatApp(self.store, controlled=True)
+            self.addCleanup(app.close)
+            app.dispatch('select', {'model': ALIAS})
+            app.change_mode('chat')
+            app.dispatch('ask', {'sid': self.sid, 'question': '從這則合成描述猜一個字。'})
+            app.worker.join(5)
+            ready.assert_not_called()
+            self.assertEqual(app.status()['stage'], 'failed')
+            reason = '27B CUDA 程序在完成載入前已退出。程序結束碼 1。推理程序回報，模型檔案在讀完前提早結束。'
+            self.assertEqual(app.status()['error'], reason)
+            app.change_mode('off')
+            target = answer_runs.retry_target(self.store, self.sid)
+            self.assertEqual(target['process_diagnostic'], {'kind': 'exit', 'number': 1, 'report': 'model_short_read'})
+            with self.store.connect() as db:
+                raw = db.execute('SELECT context_json FROM answer_runs WHERE id=?', (target['id'],)).fetchone()[0]
+            self.assertNotIn(private.decode('ascii'), raw)
+            self.assertIsNone(answer_runs.checked_process_diagnostic('local_start_failed',
+                                                                    {**target['process_diagnostic'], 'report': 'unrecognized'}))
+            restored = root / 'restored-startup-diagnostic'
+            restore_backup(create_backup(self.store.path)['path'], restored)
+            opened = ChatApp(Store(restored / 'assistant.sqlite3'), controlled=True)
+            self.addCleanup(opened.close)
+            self.assertEqual(opened.view(self.sid)['retry']['failure_reason'], reason)
 
     def test_27b_incomplete_http_reply_reports_inference_failure_before_timeout(self):
         process = Mock(poll=Mock(return_value=None))
@@ -3942,6 +5193,100 @@ class HtmlChatTests(unittest.TestCase):
             session.query('/v1/chat/completions', {})
         self.assertEqual(caught.exception.code, 'local_inference_failed')
         self.assertIs(caught.exception.__cause__, failure)
+
+    def test_27b_health_retries_loading_and_transient_connections(self):
+        body = BytesIO(b'{"error":{"code":503}}')
+        unavailable = HTTPError('http://127.0.0.1/health', 503, 'loading', {}, body)
+        session = LlamaSession(None, None, None, None, None)
+        with patch.object(session, 'request', side_effect=[
+            URLError(ConnectionRefusedError(10061, 'synthetic connection refusal')),
+            TimeoutError('synthetic read timeout'),
+            unavailable,
+            {'status': 'ok'},
+        ]) as probe:
+            self.assertFalse(session.ready())
+            self.assertFalse(session.ready())
+            self.assertFalse(session.ready())
+            self.assertTrue(body.closed)
+            self.assertTrue(session.ready())
+        self.assertEqual(probe.call_args_list, [call('/health', timeout=1)] * 4)
+
+    def test_27b_health_handles_bad_http_and_invalid_json_without_following_redirects(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        paths = []
+        responses = [(302, b'', '/redirect-target'), (401, b'PRIVATE_TOKEN', None),
+                     (201, b'{"status":"ok"}', None), (200, b'PRIVATE_TOKEN', None)]
+
+        class Endpoint(BaseHTTPRequestHandler):
+            def do_GET(self):
+                paths.append(self.path)
+                code, body, location = responses.pop(0)
+                self.send_response(code)
+                if location:
+                    self.send_header('Location', location)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as endpoint:
+            thread = Thread(target=endpoint.serve_forever, daemon=True)
+            thread.start()
+            try:
+                native = LlamaSession(f'http://127.0.0.1:{endpoint.server_port}', 'synthetic', None, None, None)
+                for code in (302, 401, 201):
+                    with self.subTest(code=code), self.assertRaises(EngineError) as caught:
+                        native.ready()
+                    self.assertEqual(caught.exception.code, 'local_health_http')
+                    self.assertEqual(caught.exception.process_diagnostic, {'kind': 'http', 'number': code})
+                with self.assertRaises(EngineError) as invalid:
+                    native.ready()
+                self.assertEqual(invalid.exception.code, 'local_health_invalid')
+                self.assertNotIn('PRIVATE_TOKEN', str(invalid.exception))
+            finally:
+                endpoint.shutdown()
+                thread.join(3)
+        self.assertEqual(paths, ['/health'] * 4)
+
+    def test_27b_loader_stops_on_bad_health_and_checks_cancellation_after_ready(self):
+        root = self.store.path.parent
+        process = Mock(poll=Mock(return_value=None))
+        deadline = time.monotonic() + 4
+        engine = Qwen27Engine(root, alias=Q8_ALIAS, defer_assets=True)
+        engine.executable, engine.model = root / 'synthetic.exe', root / 'synthetic-q8.gguf'
+        cancel = Event()
+        ended = []
+
+        @contextmanager
+        def spawn(*args, **options):
+            try:
+                yield process
+            finally:
+                ended.append(True)
+
+        def ready_after_cancel(*args, **options):
+            cancel.set()
+            return {'status': 'ok'}
+
+        with (
+            patch.object(qwen27_engine, 'ASSETS', root),
+            patch.object(qwen27_engine, 'gpu_lease', return_value=nullcontext()),
+            patch.object(qwen27_engine, 'windows_process', spawn),
+            patch.object(LlamaSession, 'request', return_value={'status': 'unexpected'}) as probe,
+        ):
+            with self.assertRaises(EngineError) as failed, engine._launch(cancel, deadline, Q8_CONTEXT, None):
+                self.fail('unexpected health cannot enter inference')
+            self.assertEqual(failed.exception.code, 'local_health_invalid')
+            probe.assert_called_once_with('/health', timeout=1)
+            probe.reset_mock()
+            probe.side_effect = ready_after_cancel
+            with self.assertRaises(EngineError) as stopped, engine._launch(cancel, deadline, Q8_CONTEXT, None):
+                self.fail('cancelled health cannot enter inference')
+            self.assertEqual(stopped.exception.code, 'cancelled')
+            probe.assert_called_once_with('/health', timeout=1)
+        self.assertEqual(ended, [True, True])
 
     def test_27b_budget_error_reports_measured_count_without_generating(self):
         limit = CONTEXT - REPLY_TOKENS - 4
@@ -3953,6 +5298,40 @@ class HtmlChatTests(unittest.TestCase):
         self.assertIn(f'{limit + 37:,} tokens', str(caught.exception))
         self.assertIn(f'{limit:,} tokens', str(caught.exception))
         self.assertEqual(calls.call_count, 2)
+
+    def test_offline_tokenizer_drains_large_output_and_reads_only_the_final_count(self):
+        root = self.store.path.parent
+        tokenizer = root / 'llama-tokenize.exe'
+        binary = b'known synthetic tokenizer'
+        tokenizer.write_bytes(binary)
+        original = '測試\r\n保留反斜線 \\n 與最後換行。\n'.encode('utf-8')
+        token_ids = b'[12, ' + b'4, ' * 48000 + b'9]\r\n'
+        cancel = Event()
+        observations = []
+
+        @contextmanager
+        def launch(command, **options):
+            self.assertEqual(options['stdout'], subprocess.PIPE)
+            self.assertEqual(command[0], str(tokenizer))
+            prompt = Path(command[command.index('--file') + 1])
+            self.assertEqual(prompt.read_bytes(), original)
+            self.assertEqual(list(prompt.parent.iterdir()), [prompt])
+            observations.append(prompt)
+            yield SimpleNamespace(poll=lambda: exit_code, stdout=BytesIO(token_ids + footer))
+
+        with (patch.object(qwen27_engine, 'TOKENIZER_SHA256', hashlib.sha256(binary).hexdigest()),
+              patch.object(qwen27_engine, 'windows_process', side_effect=launch)):
+            for footer, exit_code, expected in ((b'Total number of tokens: 48002\r\n', 0, 48002),
+                                                (b'Incomplete report', 0, None),
+                                                (b'Total number of tokens: 48002\r\n', 1, None)):
+                result = qwen27_engine.count_input_tokens(root / 'llama-server.exe', root / 'model.gguf', original, root, cancel)
+                self.assertEqual(result, expected)
+                self.assertFalse(observations[-1].exists())
+            cancel.set()
+            with self.assertRaises(EngineError) as stopped:
+                qwen27_engine.count_input_tokens(root / 'llama-server.exe', root / 'model.gguf', original, root, cancel)
+            self.assertEqual(stopped.exception.code, 'cancelled')
+            self.assertEqual(len(observations), 3)
 
     def test_q8_vocabulary_preflight_rejects_overflow_before_starting_inference(self):
         engine = object.__new__(Qwen27Engine)
@@ -7512,6 +8891,62 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(release.call_count, 2)
         self.assertEqual(app.status()['mode'], 'off')
 
+    def test_bridge_close_revokes_a_pending_training_switch(self):
+        app = ChatApp(self.store, controlled=True)
+        app.change_mode('chat')
+        switching, finish_switch = Event(), Event()
+        outcome = []
+
+        def release():
+            if not switching.is_set():
+                switching.set()
+                if not finish_switch.wait(5):
+                    raise TimeoutError('test did not release the pending switch')
+
+        def enable_training():
+            try:
+                outcome.append(app.change_mode('training'))
+            except ValueError as exc:
+                outcome.append(exc)
+
+        with patch.object(app, 'release_chat_model', side_effect=release):
+            thread = Thread(target=enable_training)
+            thread.start()
+            try:
+                self.assertTrue(switching.wait(5))
+                app.close()
+                with self.store.connect() as db:
+                    self.assertEqual(db.execute('SELECT mode FROM model_power WHERE id=1').fetchone()[0], 'off')
+            finally:
+                finish_switch.set()
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], ValueError)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT mode FROM model_power WHERE id=1').fetchone()[0], 'off')
+        with self.assertRaises(ValueError):
+            app.change_mode('chat')
+
+    def test_sql_stop_waits_for_cleanup_even_if_the_termination_request_fails(self):
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        app.change_mode('chat')
+        worker = Mock()
+        worker.is_alive.return_value = False
+        task = Mock()
+        task.force_stop.side_effect = OSError('synthetic termination request failure')
+        app.worker, app.model_task = worker, task
+        with patch.object(app, 'release_chat_model') as release:
+            with self.assertRaises(OSError):
+                app.change_mode('training')
+            worker.join.assert_called_once_with(timeout=25)
+            release.assert_called_once()
+            self.assertEqual(app.status()['mode'], 'stopping')
+            task.force_stop.side_effect = None
+            self.assertEqual(app.change_mode('off'), {'mode': 'off'})
+            self.assertEqual(release.call_count, 2)
+
     def test_workspace_planning_shares_overlap_and_retains_independent_and_character_sources(self):
         from assistant import web_plan
 
@@ -8275,6 +9710,276 @@ class HtmlChatTests(unittest.TestCase):
         self.assertEqual([row['source']['label'] for row in rows if row['role'] == 'assistant'],
                          ['本機功能說明'] * 3)
 
+    def test_coding_capability_explains_drafts_and_local_tools_with_model_off(self):
+        from assistant import web_capabilities
+        from assistant.context import BRIEF_MESSAGE_PREFIX
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        question = '你有辦法寫程式碼嗎？'
+        with self.store.connect() as db:
+            power = tuple(db.execute('SELECT mode, revision FROM model_power WHERE id=1').fetchone())
+
+        def ask(text):
+            response = app.dispatch('ask', {'sid': self.sid, 'question': text})
+            self.assertTrue(response['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            full = ask(question)
+            self.assertEqual(full['source']['label'], '本機功能說明')
+            self.assertIn('輸入 0 tokens · 回覆 0 tokens', full['source']['detail'])
+            for fact in ('開啟「使用模型」後', '聊天會把程式草稿交在回覆中', '已提交的程式碼',
+                         '下載支援的 HTML 遊戲', '需要對應的工作區工具與權限'):
+                self.assertIn(fact, full['content'])
+            sample = next(line for line in full['content'].splitlines() if line.startswith('請用 Python'))
+            previous_count = len(self.store.messages(self.sid))
+            with self.assertRaisesRegex(ValueError, '使用模型開關'):
+                ask(sample)
+            self.assertEqual(len(self.store.messages(self.sid)), previous_count)
+            for text in ('你可以幫我寫程式嗎？', f'{BRIEF_MESSAGE_PREFIX}\n模型關著時，你能解說程式碼嗎？'):
+                reply = ask(text)
+                self.assertEqual(reply['source']['label'], '本機功能說明')
+                self.assertIn('所選的本機模型', reply['content'])
+            self.assertIn('你有辦法寫程式碼嗎？', ask('你有哪些工具？')['content'])
+            game = ask('你有辦法做遊戲嗎？')
+            game_v14, _ = web_capabilities.evaluate({'request': '你有辦法做遊戲嗎？', 'version': 14})
+            self.assertEqual(game['content'], game_v14)
+            self.assertNotIn('game', game)
+            model.assert_not_called()
+
+        self.assertIsNone(web_capabilities.requested_topic(question, version=14))
+        for mixed in (f'「{question}」是逐字稿。', question + '請改 README.md。',
+                      '請幫我寫程式碼。', '我可以寫程式碼嗎？'):
+            self.assertIsNone(web_capabilities.plan(mixed))
+        with self.store.connect() as db:
+            self.assertEqual(tuple(db.execute('SELECT mode, revision FROM model_power WHERE id=1').fetchone()), power)
+            self.assertEqual(db.execute('SELECT count(*) FROM task_runs').fetchone()[0], 0)
+        self.assertFalse((self.store.path.parent / 'game-projects').exists())
+
+        folder = self.store.path.parent / 'restored-coding-help'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        receipt = restored.answer_context(full['id'])[web_capabilities.FIELD]
+        self.assertEqual(receipt['plan'], {'request': question, 'version': web_capabilities.VERSION})
+        old_answer, old_receipt = web_capabilities.evaluate({'request': question, 'version': 15})
+        self.assertEqual(old_answer, full['content'])
+        self.assertEqual(web_capabilities.validate(old_receipt, old_answer, question), old_receipt)
+        self.assertEqual(web_capabilities.validate(receipt, full['content'], question), receipt)
+
+    def test_ability_review_checks_report_scope_fingerprints_and_saved_evidence(self):
+        from assistant import web_ability_review
+        from assistant.context import BRIEF_MESSAGE_PREFIX
+        from scripts.evaluate_understanding import collect_case
+        from scripts.evaluation_reports import LOCAL_TRACE_MODE
+        from scripts.review_understanding import apply_reviews
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        other = self.store.new_session()
+        selection = {'model': 'Qwen/Qwen3-4B', 'kind': 'local_qwen', 'revision': 'a' * 40,
+                     'parameter_version': 'unadapted_base', 'selection_fingerprint': 'b' * 64,
+                     'runs_on_this_computer': True}
+        cases = [{'id': str(i), 'category': 'handoff', 'prompt': f'請說明測試版 {i} 的交接內容。',
+                  'criteria': ['保存原值']} for i in range(5)]
+        suite = b'\xef\xbb\xbf' + json.dumps(cases, ensure_ascii=False).encode('utf-8')
+        report = {'mode': LOCAL_TRACE_MODE, 'case_ids': [case['id'] for case in cases],
+                  'fingerprint': {'runner_sha256': 'c' * 64, 'report_validation_sha256': 'd' * 64,
+                                  'suite_sha256': hashlib.sha256(suite).hexdigest(), 'local_selection_sha256': 'b' * 64},
+                  'results': []}
+        with tempfile.TemporaryDirectory() as temp:
+            run_store = Store(Path(temp) / 'assistant.sqlite3')
+            for case in cases:
+                generated = collect_case(run_store, run_store.new_session(), case, app.engine, lambda: None,
+                                         describe=lambda: selection)
+                report['results'].append(generated)
+        apply_reviews(report, [{'id': str(i), 'criteria_pass': [i != 1], 'note': '合成評讀'} for i in range(3)], 'user')
+        report['results'][2]['reviews'][0].pop('evidence_sha256')
+        report['results'].pop()
+        raw = json.dumps(report, ensure_ascii=False).encode('utf-8')
+        first = self.store.import_document_bytes(self.sid, 'report.json', raw)['id']
+        second = self.store.import_document_bytes(self.sid, 'suite.json', suite)['id']
+        request = f'依評測報告 [D{first}] 和案例集 [D{second}] 說明目前助理強度。'
+
+        def ask(question, *, sid=self.sid, error=None):
+            job = app.dispatch('ask', {'sid': sid, 'question': question, 'expected_model': app.model_state()})
+            self.assertTrue(job['local_lookup'])
+            app.worker.join(8)
+            if error:
+                self.assertEqual(app.job['stage'], 'failed')
+                self.assertIn(error, app.job['error'])
+            else:
+                self.assertEqual(app.job['stage'], 'done', app.job['error'])
+                return app.history_page(sid)['messages'][-1]
+
+        with (patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model,
+              patch.object(app.engine, 'describe', return_value=selection) as description):
+            for plain in ('目前AI強度', '現在助理強度如何', '用已完成的本機驗收說明目前助理強度。'):
+                self.assertIn('沒有指定評測報告', ask(plain)['content'])
+            recorded = ask(BRIEF_MESSAGE_PREFIX + '\n' + request)
+            self.assertEqual(recorded['source']['label'], '本機能力查閱')
+            self.assertIn(hashlib.sha256(suite).hexdigest(), recorded['source']['detail'])
+            self.assertIn('0 tokens', recorded['source']['detail'])
+            for expected in ('模型選擇指紋與目前選用相符', '通過 1 題、未通過 1 題', '1 題的評讀未綁定',
+                             '1 題尚待評讀', '1 題尚未收集'):
+                self.assertIn(expected, recorded['content'])
+            description.return_value = qwen27_engine.engine_description()
+            self.assertIn('無法作為目前選用模型的量測結果', ask(request)['content'])
+            self.assertIn('本機微調批次', ask('本機模型學習進度如何？')['content'])
+            ask(request, sid=other, error='請先在此對話匯入')
+            self.assertEqual(self.store.messages(other), [])
+            changed_suite = self.store.import_document_bytes(self.sid, 'different.json', suite + b' ')['id']
+            ask(request.replace(f'案例集 [D{second}]', f'案例集 [D{changed_suite}]'), error='案例集的原始位元組')
+            report['results'][0]['answer'] = '替換已評讀答案'
+            changed_report = self.store.import_document_bytes(self.sid, 'changed.json', json.dumps(report).encode())['id']
+            ask(request.replace(f'評測報告 [D{first}]', f'評測報告 [D{changed_report}]'), error='不能沿用舊評分')
+            with self.assertRaisesRegex(ValueError, '其他分頁已變更模型'):
+                app.dispatch('ask', {'sid': self.sid, 'question': request, 'expected_model': None})
+            self.assertEqual(app.status()['mode'], 'off')
+            model.assert_not_called()
+
+        self.assertIsNone(web_ability_review.references('你的智商為多少?'))
+        self.assertIsNone(web_ability_review.references('請逐字引用「目前AI強度」'))
+        folder = self.store.path.parent / 'restore-ability'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(recorded['id']), self.store.answer_context(recorded['id']))
+        restored.detach_document(self.sid, first)
+        validate_database(restored.path)
+        self.assertEqual(restored.answer_context(recorded['id']), self.store.answer_context(recorded['id']))
+
+    def test_coding_cost_help_binds_verified_context_and_preserves_scope(self):
+        from assistant import web_capabilities
+        from assistant.context import BRIEF_MESSAGE_PREFIX
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        opening = '你有辦法寫程式碼嗎？'
+        question = '那需要費用嗎？'
+        explicit = '用這個助理寫程式需要付費嗎？'
+        other = self.store.new_session()
+
+        def ask(text, *, sid=self.sid, **options):
+            result = app.dispatch('ask', {'sid': sid, 'question': text, **options})
+            self.assertTrue(result['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            with patch.object(web_capabilities, 'plan', return_value={'request': opening, 'version': 15}):
+                anchor = ask(opening)
+            self.assertTrue(anchor['source']['coding_help'])
+            self.assertEqual(self.store.answer_context(anchor['id'])[web_capabilities.FIELD]['plan']['version'], 15)
+            with self.assertRaisesRegex(ValueError, '請先說明你問的是哪個工具或服務'):
+                ask(question, sid=other)
+            with self.assertRaisesRegex(ValueError, '前一則程式能力說明已變更'):
+                ask(question, sid=other, expected_coding_help_parent=str(anchor['id']))
+            with self.assertRaisesRegex(ValueError, '前一則程式能力說明已變更'):
+                ask(question, expected_coding_help_parent=None)
+            self.assertEqual(len(self.store.messages(self.sid)), 2)
+            with patch.object(answer_runs, 'finish', side_effect=EngineError('模擬中止', 'cancelled')):
+                app.dispatch('ask', {'sid': self.sid, 'question': question,
+                                     'expected_coding_help_parent': str(anchor['id'])})
+                app.worker.join(5)
+            retry = app.history_page(self.sid)['retry']
+            self.assertTrue(retry['local_lookup'])
+            self.assertTrue(app.dispatch('retry', {'sid': self.sid, 'expected_run_id': retry['id']})['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            messages = app.history_page(self.sid)['messages']
+            self.assertEqual([item['id'] for item in messages if item['content'] == question], [retry['user_message_id']])
+            tied = messages[-1]
+            for detail in ('本機 Qwen', 'OpenAI API 費用為零', '本機硬體和電力', '費用由該服務決定'):
+                self.assertIn(detail, tied['content'])
+            self.assertIn(f'接續程式能力說明 #{anchor["id"]}', tied['source']['detail'])
+            self.assertEqual(ask(explicit, sid=other)['content'], tied['content'])
+            next_anchor = ask(opening)
+            self.assertEqual(ask(f'{BRIEF_MESSAGE_PREFIX}\n那會收費嗎？',
+                                 expected_coding_help_parent=str(next_anchor['id']))['content'], tied['content'])
+            ask('你可以做遊戲嗎？', sid=other)
+            with self.assertRaisesRegex(ValueError, '請先說明你問的是哪個工具或服務'):
+                ask(question, sid=other)
+            self.assertEqual(app.status()['mode'], 'off')
+            model.assert_not_called()
+
+        for mixed in ('用另一個雲端助理寫程式要付費嗎？', '用本機模型寫程式需要付費嗎？',
+                      f'逐字引用「{question}」', question + '也查我的訂閱帳單。'):
+            self.assertIsNone(web_capabilities.plan(mixed))
+            self.assertFalse(web_capabilities.cost_followup(mixed))
+        folder = self.store.path.parent / 'restored-coding-cost'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        context = restored.answer_context(tied['id'])
+        self.assertEqual(context, self.store.answer_context(tied['id']))
+        self.assertEqual(context[web_capabilities.FIELD]['plan']['parent'], anchor['id'])
+
+    def test_handoff_capability_explains_a_working_export_and_keeps_the_pending_question(self):
+        from assistant import current_chat_field, paired_handoff_export, web_capabilities
+        from assistant.context import BRIEF_MESSAGE_PREFIX
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        first, waiting, field = '南樓入庫', '南樓移交', '箱號'
+        known_id = self.store.add_message(self.sid, 'user', f'「{first}」的{field}正式登錄為「００１」。')
+        self.store.add_message(self.sid, 'user', f'我已撤回「{waiting}」的{field}。')
+        question = '模型關著時，你能先把已確認的交接項目匯出成 CSV 嗎？'
+
+        def send(target, text, **options):
+            accepted = target.dispatch('ask', {'sid': self.sid, 'question': text, **options})
+            self.assertTrue(accepted['local_lookup'])
+            target.worker.join(5)
+            self.assertEqual(target.job['stage'], 'done', target.job['error'])
+            return target.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            guide = send(app, '模型關閉時還能交接嗎？')
+            self.assertIn('就用「A-02」。', guide['content'])
+            found_example = next(line for line in guide['content'].splitlines() if line.startswith('交班前'))
+            overview = send(app, '你有哪些工具？')
+            self.assertIn('已確認的部分匯出成 CSV', overview['content'])
+            self.assertIn('GitHub', overview['content'])
+            opening = found_example.replace('上午點收', first).replace('下午移交', waiting)
+            pending = send(app, opening)
+            self.assertEqual(json.loads(pending['content']),
+                             {first: '００１', waiting: None, '追問': f'「{waiting}」的「{field}」目前要用哪個值？'})
+            origin = str(pending['id'])
+            self.assertIn(f'交接答覆 #{origin}', pending['source']['detail'])
+            for text in (question, f'{BRIEF_MESSAGE_PREFIX}\n不開模型，可以只把交接裡已核對的工作下載為 CSV 嗎？'):
+                help_answer = send(app, text)
+                self.assertEqual(help_answer['source']['label'], '本機功能說明')
+                self.assertNotIn('paired_handoff_csv_source', help_answer['source'])
+                self.assertEqual(app.history_page(self.sid)['current_handoff_reply_parent'], origin)
+            example = next(line for line in help_answer['content'].splitlines() if line.startswith('把交接'))
+            command = example.replace('#123', f'#{origin}')
+            self.assertIsNone(web_capabilities.plan(command))
+            self.assertEqual(paired_handoff_export.source(command), pending['id'])
+            exported = send(app, command)
+            self.assertTrue(exported['source']['paired_handoff_csv_confirmed_only'])
+            self.assertEqual(current_chat_field.download_historical_csv(self.store, self.sid, exported['id']),
+                             f'工作,欄位,交付值,來源訊息編號\r\n{first},{field},００１,{known_id}\r\n')
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'restored-handoff-capability'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = ChatApp(Store(folder / 'assistant.sqlite3'), controlled=True)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.history_page(self.sid)['current_handoff_reply_parent'], origin)
+        with patch.object(restored.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            filled = send(restored, '就用「0002」。', expected_current_field=origin)
+            self.assertEqual(json.loads(filled['content']), {first: '００１', waiting: '0002', '追問': None})
+            model.assert_not_called()
+
+        overview_v13, receipt_v13 = web_capabilities.evaluate({'request': '你有哪些工具？', 'version': 13})
+        self.assertNotIn('交接', overview_v13)
+        self.assertEqual(web_capabilities.validate(receipt_v13, overview_v13, '你有哪些工具？'), receipt_v13)
+        self.assertIsNone(web_capabilities.requested_topic(question, version=13))
+        for mixed in (f'「{question}」是他說的。', question + '請直接匯出。',
+                      '能幫我把付款資料匯出成 CSV 嗎？', '你能把其他對話的交接項目匯出成 CSV 嗎？'):
+            self.assertIsNone(web_capabilities.plan(mixed))
+
     def test_project_review_binds_model_summaries_to_real_commit_metadata(self):
         from assistant import project_history, project_review, response_delivery
         app = ChatApp(self.store, controlled=True)
@@ -8495,6 +10200,150 @@ class HtmlChatTests(unittest.TestCase):
             db.execute('UPDATE messages SET content=? WHERE id=?', ('偽造來源', checked[0][1]['id']))
         with self.assertRaisesRegex(ValueError, '歷史回答.*來源'):
             validate_database(restored.path)
+
+    def test_same_answer_provenance_followup_keeps_the_original_record(self):
+        from assistant import web_answer_read
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        measured = {'engine_selection': {'runs_on_this_computer': True, 'model': 'Qwen3.8-27B', 'precision': 'BF16'},
+                    answer_runs.ORIGIN_FIELD: 'model', answer_runs.USAGE_FIELD: {
+                        'input_tokens': 163, 'output_tokens': 27, 'model_calls': 1}}
+        original = self.store.add_answer(self.sid, '合成回答。', measured)
+        followup = '同一則回答用了多少 tokens？'
+
+        def send(target, text, **options):
+            result = target.dispatch('ask', {'sid': self.sid, 'question': text, **options})
+            target.worker.join(5)
+            self.assertTrue(result['local_lookup'])
+            self.assertEqual(target.job['stage'], 'done', target.job['error'])
+            return target.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            first = send(app, '上一則回答用了什麼模型？')
+            self.assertIn('Qwen3.8-27B BF16', first['content'])
+            self.assertEqual(first['source']['answer_read_source'], str(original))
+            self.assertIn(f'查閱來源 · 回答 #{original}', first['source']['detail'])
+            for stale in (str(original), None, str(first['id'] + 100)):
+                with self.assertRaisesRegex(ValueError, '找不到可接續'):
+                    send(app, followup, expected_answer_read_parent=stale)
+            self.assertEqual(len(self.store.messages(self.sid)), 3)
+            with patch.object(answer_runs, 'finish', side_effect=EngineError('模擬中止', 'cancelled')):
+                app.dispatch('ask', {'sid': self.sid, 'question': followup,
+                                     'expected_answer_read_parent': str(first['id'])})
+                app.worker.join(5)
+            retry = app.history_page(self.sid)['retry']
+            self.assertTrue(retry['local_lookup'])
+            self.assertTrue(app.dispatch('retry', {'sid': self.sid, 'expected_run_id': retry['id']})['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            rows = app.history_page(self.sid)['messages']
+            self.assertEqual([row['id'] for row in rows if row['content'] == followup], [retry['user_message_id']])
+            read = rows[-1]
+            self.assertIn(f'回答 #{original}用量為輸入 163 tokens，回覆 27 tokens', read['content'])
+            self.assertIn('本輪模型用量 · 輸入 0 tokens', read['source']['detail'])
+            self.assertIn(f'承接來源查詢 #{first["id"]}', read['source']['detail'])
+            self.assertEqual(app.status()['mode'], 'off')
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'restored-same-provenance'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        resumed = ChatApp(restored, controlled=True)
+        self.addCleanup(resumed.close)
+        chain_question = '同一筆回覆用了什麼模型，消耗了多少 tokens？'
+        with patch.object(resumed.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            chain = send(resumed, chain_question, expected_answer_read_parent=str(read['id']))
+            self.assertIn('Qwen3.8-27B BF16', chain['content'])
+            self.assertIn('輸入 163 tokens', chain['content'])
+            newest = send(resumed, '上一則回答用了多少 tokens？')
+            self.assertEqual(newest['source']['answer_read_source'], str(chain['id']))
+            self.assertIn('輸入 0 tokens，回覆 0 tokens', newest['content'])
+            same_local = send(resumed, '同一則用了什麼模型？', expected_answer_read_parent=str(newest['id']))
+            self.assertIn(f'回答 #{chain["id"]}由本機程式提供', same_local['content'])
+
+            second_session = restored.new_session()
+            with self.assertRaisesRegex(ValueError, '找不到可接續'):
+                resumed.dispatch('ask', {'sid': second_session, 'question': followup,
+                                         'expected_answer_read_parent': str(same_local['id'])})
+            restored.add_message(self.sid, 'user', '現在換個話題。')
+            with self.assertRaisesRegex(ValueError, '找不到可接續'):
+                send(resumed, followup)
+            self.assertEqual(restored.messages(self.sid)[-1]['content'], '現在換個話題。')
+            model.assert_not_called()
+        self.assertFalse(web_answer_read.same_answer_requested('「同一則用了多少 tokens？」是錄音稿。'))
+        self.assertFalse(web_answer_read.same_answer_requested(followup + '再比較另一則。'))
+
+    def test_answer_timing_lookup_replays_saved_phases_without_loading_a_model(self):
+        from assistant import web_answer_read
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+
+        def timing(*phases, inference=None):
+            result = {'total_ms': sum(ms for _, ms in phases),
+                      'stages': [{'stage': name, 'elapsed_ms': ms} for name, ms in phases]}
+            if inference is not None:
+                result['inference'] = inference
+            return result
+
+        measured = timing(('queued', 100), ('chat_context', 300), ('chat_loading', 9000), ('chat_tokenizing', 100),
+                          ('chat_completing', 66600), ('chat_finalizing', 100),
+                          inference={'input_ms': 46100, 'generation_ms': 20400})
+        source = {'engine_selection': {'runs_on_this_computer': True, 'model': 'Qwen3.8-27B', 'precision': 'Q8_0'},
+                  'answer_origin': 'model', 'answer_timing': measured,
+                  'answer_token_usage': {'input_tokens': 3837, 'output_tokens': 82, 'model_calls': 1}}
+        original = self.store.add_answer(self.sid, '一筆合成作答。', source)
+        variant = self.store.new_session()
+        tied = timing(('queued', 100), ('chat_loading', 3500), ('chat_checking', 100), ('chat_loading', 3500),
+                      ('chat_completing', 7000))
+        self.store.add_answer(variant, '兩個階段並列。', {**source, 'answer_timing': tied})
+        absent = self.store.new_session()
+        self.store.add_answer(absent, '沒有保存耗時。', {**source, 'answer_timing': None})
+        empty = self.store.new_session()
+
+        def ask(question, *, target=app, sid=self.sid, **options):
+            accepted = target.dispatch('ask', {'sid': sid, 'question': question, **options})
+            target.worker.join(5)
+            self.assertTrue(accepted['local_lookup'])
+            self.assertEqual(target.job['stage'], 'done', target.job['error'])
+            return target.history_page(sid)['messages'][-1]
+
+        direct = '上一則回答哪個階段最久？'
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            previous = ask('上一則回答用了多少 tokens？')
+            longest = ask('同一則回答哪個階段最久？', expected_answer_read_parent=str(previous['id']))
+            self.assertEqual(longest['source']['answer_read_source'], str(original))
+            self.assertIn(f'回答 #{original}總耗時 76.2 秒。', longest['content'])
+            self.assertIn('「處理輸入與生成回覆」耗時最久，用時 66.6 秒', longest['content'])
+            self.assertIn('模型載入用時 9 秒', longest['content'])
+            self.assertIn('輸入處理 46.1 秒、生成回覆 20.4 秒', longest['content'])
+            self.assertIn('本輪模型用量 · 輸入 0 tokens', longest['source']['detail'])
+            detail = ask('同一則回覆各階段花了多久？', expected_answer_read_parent=str(longest['id']))
+            self.assertIn('等待本機程序 · 0.1 秒', detail['content'])
+            self.assertIn('套用提示格式並計算 token · 0.1 秒', detail['content'])
+            row = ask(direct, sid=variant)
+            self.assertIn('「將模型載入 RAM 與顯存」、「處理輸入與生成回覆」耗時最久，各用時 7 秒', row['content'])
+            self.assertNotIn('引擎量測', row['content'])
+            self.assertIn('沒有可核對的階段耗時紀錄', ask(direct, sid=absent)['content'])
+            self.assertIn('還沒有可核對的回答', ask(direct, sid=empty)['content'])
+            self.assertEqual(app.status()['mode'], 'off')
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'restored-answer-timing'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        resumed = ChatApp(restored, controlled=True)
+        self.addCleanup(resumed.close)
+        with patch.object(resumed.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            reuse = ask('同一則用了多少 tokens？', target=resumed, expected_answer_read_parent=str(detail['id']))
+            self.assertIn('輸入 3,837 tokens，回覆 82 tokens', reuse['content'])
+            plan = restored.answer_context(reuse['id'])[web_answer_read.FIELD]['plan']
+            self.assertNotIn('timing', plan)
+            self.assertEqual(plan['source_message_id'], original)
+            model.assert_not_called()
+        self.assertFalse(web_answer_read.pinned_request('請引用「上一則回答哪個階段最久？」。'))
+        self.assertFalse(web_answer_read.pinned_request(direct + '請比較另外三輪。'))
 
     def test_previous_answer_usage_and_model_can_be_read_with_web_power_off(self):
         app = ChatApp(self.store, controlled=True)
@@ -9418,6 +11267,8 @@ class HtmlChatTests(unittest.TestCase):
                          ['/apply-template', '/tokenize', '/apply-template', '/tokenize', '/v1/chat/completions'])
         self.assertEqual(calls.call_args_list[0].args[1]['messages'], messages)
         self.assertEqual(calls.call_args.args[1]['messages'], original)
+        # Use a fresh session when the fake tokenizer reports different counts for the same prompt.
+        session = LlamaSession(None, None, None, None, None, alias=Q8_ALIAS, context=Q8_CONTEXT)
         # Even when both fit, a byte-shorter layout must not increase the actual input.
         with (patch.object(engine, 'preflight'), patch.object(engine, 'session', return_value=nullcontext(session)),
               patch.object(session, 'query', side_effect=[{'prompt': '完整'}, {'tokens': [0] * 205},
@@ -9425,6 +11276,94 @@ class HtmlChatTests(unittest.TestCase):
               web_model_task('chat')):
             self.assertEqual(engine.answer(prompt), '合成回答。')
         self.assertTrue(calls.call_args.args[1]['messages'] == original)
+
+    def test_bf16_json_revision_proposes_literal_sources_for_one_completed_turn(self):
+        budget = qwen27_engine.local_chat_budget
+        previous = ('白杉組核准用「紅桌」，月泉組核准用「白桌」。「藍桌」仍是提案。'
+                    '只回一行 JSON，白杉組在月泉組前。')
+        answer = '{"白杉組":"紅桌","月泉組":"白桌"}'
+        question = '更正月泉組為「長桌」，白杉組照舊。請沿用上一題的一行 JSON 和原欄序。'
+        with patch.object(self.app.engine, 'answer', return_value=answer):
+            self.assertEqual(self.app.driver.ask(self.sid, previous)['content'], answer)
+        context = self.app.driver.prepare_context(self.sid, question)
+        context['engine_selection'].update(qwen27_engine.engine_description())
+        prompt = ''.join(render_prompt_parts(context))
+        native = Qwen27Engine(self.store.path.parent, defer_assets=True)
+        original = native.messages(prompt)
+        compact, = [candidate for candidate in budget.compact_prompt_layouts(original, prompt)
+                    if candidate[0]['content'] == budget.JSON_REVISION_GUIDANCE]
+        self.assertEqual(list(json.loads(compact[1]['content']).values()), [previous, answer, question])
+        self.assertEqual(len(context['answer_attempts']), 1)
+
+        prior, reply = context['recent_conversation']
+        attempt = context['answer_attempts'][0]
+        controls = (
+            {'companion_profile': {**context['companion_profile'], 'source': 'user_saved', 'revision': 1}},
+            {'current_request': question + ' 也請告訴我上一輪的耗時。'},
+            {'current_request': question + ' 順便說明我保存的語氣。'},
+            {'recent_conversation': [{**prior, 'truncated': True}, reply]},
+            {'recent_conversation': [prior, {**reply, 'content': '{"白杉組":"紅桌","白杉組":"藍桌"}'}]},
+            {'answer_attempts': [{**attempt, 'status': 'failed'}]},
+            {'answer_attempts': [{**attempt, 'answer_message_id': prior['message_id']}]},
+            {'documents': {'catalog': [{'title': '其他來源'}], 'excerpts': []}},
+        )
+        for change in controls:
+            self.assertIsNone(budget.json_revision_layout({**context, **change}), change)
+
+    def test_bf16_json_revision_filters_older_turns_only_with_an_explicit_scope(self):
+        budget = qwen27_engine.local_chat_budget
+        old = '封存時窗：雪港隊曾定於 06:01。只回一行 JSON。'
+        previous = '本週交班。雪港隊核定 14:05，蓮溪隊核定 13:10。只回一行 JSON，先雪港隊。'
+        old_answer = '{"雪港隊":"06:01"}'
+        answer = '{"雪港隊":"14:05","蓮溪隊":"13:10"}'
+        revision = '撤回蓮溪隊時段，缺值填 null。請沿用上一輪的一行 JSON 和欄序。'
+        scope = '請只根據上一輪的問題和回答作答。'
+        question = scope + revision
+        with patch.object(self.app.engine, 'answer', side_effect=[old_answer, answer]):
+            self.app.driver.ask(self.sid, old)
+            self.app.driver.ask(self.sid, previous)
+        context = self.app.driver.prepare_context(self.sid, question)
+        context['engine_selection'].update(qwen27_engine.engine_description())
+        prompt = ''.join(render_prompt_parts(context))
+        native = Qwen27Engine(self.store.path.parent, defer_assets=True)
+        compact, = [candidate for candidate in budget.compact_prompt_layouts(native.messages(prompt), prompt)
+                    if candidate[0]['content'] == budget.JSON_REVISION_GUIDANCE]
+        self.assertEqual(list(json.loads(compact[1]['content']).values()), [previous, answer, question])
+        self.assertEqual(len(context['answer_attempts']), 2)
+        self.assertIn(old, context['recent_conversation'][0]['content'])
+        self.assertEqual(len(self.store.messages(self.sid)), 4)
+        system, user = native.messages(prompt)
+        prefix, sep, payload = user['content'].rpartition('\n')
+        tampered = json.loads(payload)
+        tampered['recent_conversation']['rows'][-1][2] = old_answer
+        forged = [system, {**user, 'content': prefix + sep + json.dumps(tampered, ensure_ascii=False, separators=(',', ':'))}]
+        self.assertFalse(budget.compact_prompt_layouts(forged, prompt))
+        self.assertIsNotNone(budget.json_revision_layout({**context, 'current_request': revision + scope}))
+        for unrelated in (revision, f'「{scope}」是反例。' + revision,
+                          '不要只根據上一輪的問題和回答作答。' + revision,
+                          scope + revision + '也請核對更早的答案。',
+                          scope + revision + '也請沿用先前補充的條件。'):
+            self.assertIsNone(budget.json_revision_layout({**context, 'current_request': unrelated}), unrelated)
+        with patch.object(self.app.engine, 'answer', return_value='{"雪港隊":"14:05","蓮溪隊":null}'):
+            delivered = self.app.driver.ask(self.sid, question)
+        saved = self.store.answer_context(delivered['id'])
+        self.assertEqual([row['content'] for row in saved['recent_conversation']], [old, old_answer, previous, answer])
+        root = self.store.path.parent
+        archive = root / 'long-json-revision.paibackup'
+        create_backup(self.store.path, archive)
+        restore_backup(archive, root / 'restored-long-json')
+        restored = Store(root / 'restored-long-json' / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(delivered['id']), saved)
+        self.assertEqual(restored.messages(self.sid)[-1]['content'], delivered['content'])
+
+        q8 = Qwen27Engine(root, alias=Q8_ALIAS, defer_assets=True)
+        q8_context = {**context, 'engine_selection': {**context['engine_selection'], **q8.describe()}}
+        q8_prompt = ''.join(render_prompt_parts(q8_context))
+        self.assertIn(compact, budget.compact_prompt_layouts(q8.messages(q8_prompt), q8_prompt))
+        self.assertIsNone(budget.json_revision_layout({**q8_context, 'current_request': revision}))
+        for unqualified in ({'model': 'Qwen/Qwen3-4B'}, {'confirmed_batch': True}, {'runs_on_this_computer': False}):
+            alternative = {**q8_context['engine_selection'], **unqualified}
+            self.assertIsNone(budget.json_revision_layout({**q8_context, 'engine_selection': alternative}))
 
     def test_web_prompt_compression_uses_measured_tokens_and_preserves_all_document_sources(self):
         from assistant.local_worker import encode_request
@@ -9473,26 +11412,29 @@ class HtmlChatTests(unittest.TestCase):
                 native.batch = native.adapter = None
                 reply = {'choices': [{'finish_reason': 'stop', 'message': {'content': '合成文件答覆。'}}],
                          'usage': {'prompt_tokens': 37, 'completion_tokens': 5}}
-                server = LlamaSession(None, None, None, None, None, alias=alias, context=native.context)
                 counts = [53, 37, 45]
                 selected = []
 
                 def query(route, body):
                     if route == '/apply-template':
-                        return {'prompt': 'synthetic'}
+                        return {'prompt': json.dumps(body['messages'], ensure_ascii=False)}
                     if route == '/tokenize':
                         return {'tokens': list(range(counts.pop(0)))}
                     self.assertEqual(route, '/v1/chat/completions')
                     selected.append(body['messages'])
                     return reply
 
-                with (patch.object(native, 'preflight'), patch.object(native, 'session', return_value=nullcontext(server)),
-                      patch.object(server, 'query', side_effect=query), web_model_task('chat')):
-                    self.assertEqual(native.answer(prompt), '合成文件答覆。')
-                    self.assertEqual(len(selected), 1)
-                    check_documents(selected[0])
-                    counts[:] = [37, 53, 60]
-                    self.assertEqual(native.answer(prompt), '合成文件答覆。')
+                def measure():
+                    server = LlamaSession(None, None, None, None, None, alias=alias, context=native.context)
+                    with (patch.object(native, 'preflight'), patch.object(native, 'session', return_value=nullcontext(server)),
+                          patch.object(server, 'query', side_effect=query), web_model_task('chat')):
+                        self.assertEqual(native.answer(prompt), '合成文件答覆。')
+
+                measure()
+                self.assertEqual(len(selected), 1)
+                check_documents(selected[0])
+                counts[:] = [37, 53, 60]
+                measure()
                 self.assertNotIn(budget.TABLE_GUIDANCE, selected[-1][0]['content'])
 
     def test_prompt_packing_links_document_digests_by_id_across_same_name_versions(self):
@@ -9583,6 +11525,59 @@ class HtmlChatTests(unittest.TestCase):
         for layout in candidates():
             payload = json.loads(layout[1]['content'].rpartition(budget.DATA_BOUNDARY)[2])
             self.assertNotIn('text_prefix', payload['documents']['excerpts'][1])
+
+    def test_document_layout_shares_identical_text_without_merging_same_name_versions(self):
+        from assistant.document_ranges import select_ranges
+
+        budget = qwen27_engine.local_chat_budget
+        common = '保留原文  三個批次各自核對窗口、已確認欄位與剩餘待辦。' * 14
+        first = self.store.import_document_bytes(self.sid, '放映場交班.txt',
+                                                 (common + '\n沿用原登記。\n早版交甲組。').encode())['id']
+        second = self.store.import_document_bytes(self.sid, '放映場交班.txt',
+                                                  (common + '\n沿用原登記。\n新版交乙組。').encode())['id']
+        question = (f'請比較 [D{first}:L1-L2]、[D{second}:L1-L2] 及兩版各自的第 3 行。'
+                    f'讀取 [D{first}:L3]、[D{second}:L3]，分開原版與新版的文件編號及狀態。')
+        context = self.app.driver.prepare_context(self.sid, question)
+        documents = context['documents']
+        documents['excerpts'], _, _ = select_ranges(
+            question, self.store.documents(self.sid, include_content=True), 8, 14000)
+
+        def references(alias):
+            host = ''.join(render_prompt_parts(context))
+            native = Qwen27Engine.format_messages(host, alias=alias, live_description=lambda: context['engine_selection'])
+            return [layout for layout in budget.compact_prompt_layouts(native, host, include_history=False)
+                    if budget.EXCERPT_TEXT_REFERENCE_GUIDANCE in layout[0]['content']]
+
+        for alias in (ALIAS, Q8_ALIAS):
+            with self.subTest(alias=alias):
+                layout, = references(alias)
+                payload = json.loads(layout[1]['content'].rpartition(budget.DATA_BOUNDARY)[2])
+                restored = payload['documents']
+                for key, rows in restored.items():
+                    if isinstance(rows, dict):
+                        restored[key] = [dict(zip(rows['columns'], row, strict=True)) for row in rows['rows']]
+                catalog = {row['document_id']: row for row in restored['catalog']}
+                self.assertNotEqual(catalog[first]['sha256'], catalog[second]['sha256'])
+                rows = restored['excerpts']
+                self.assertEqual(rows[1]['document_id'], second)
+                self.assertEqual(rows[1]['text_ref'], 1)
+                self.assertNotIn('text', rows[1])
+                self.assertNotIn('text_ref', rows[2])
+                self.assertNotIn('text_ref', rows[3])
+                for row in rows:
+                    row.setdefault('sha256', catalog[row['document_id']]['sha256'])
+                    if 'text_ref' in row:
+                        row['text'] = rows[row.pop('text_ref') - 1]['text']
+                self.assertEqual(restored, documents)
+                self.assertEqual(payload['current_request'], question)
+
+        repeated = documents['excerpts'][1]
+        text = repeated['text']
+        repeated['text'] = text.replace('原登記', '新登記')
+        self.assertFalse(references(ALIAS))
+        repeated['text'] = text
+        repeated['partial_line'] = True
+        self.assertFalse(references(ALIAS))
 
     def test_27b_compacts_ordinary_chat_without_changing_source_text_or_specialized_guides(self):
         self.store.add_message(self.sid, 'user', '原文  留雙空格\n下一行保持原樣。')
@@ -10169,6 +12164,61 @@ class HtmlChatTests(unittest.TestCase):
                 for row in context['recent_conversation']]}
             self.assertFalse(budget.correction_references(changed_role, changed_role)[0])
 
+    def test_long_feedback_excerpt_reuses_its_exact_prefix_without_changing_chat_text(self):
+        budget = qwen27_engine.local_chat_budget
+        app = ChatApp(self.store, controlled=True)
+        question = '整理霧橋展架的巡檢日期，說明和先前通知的差異。'
+        for index in range(5):
+            self.store.add_message(self.sid, 'user', f'合成背景 {index}。')
+        original = ('未核定的時間是週五。\r\n注意：🟠玻璃展架須先鎖上底座。' * 55
+                    + '\n直到週六下午才可交給第三組。')
+        message_id = self.store.add_answer(self.sid, original, {'current_request': question})
+        app.confirm({'sid': self.sid, 'message_id': message_id, 'prompt': '霧橋展架巡檢日期是哪一天？',
+                     'answer': '正式更正為週六。', 'version': app.correction(self.sid, message_id)['version']})
+
+        def unpack(table):
+            return [dict(zip(table['columns'], values, strict=True)) for values in table['rows']] if isinstance(table, dict) else table
+
+        def check_layout(wire, context):
+            packed = json.loads(wire[1]['content'].rpartition(budget.DATA_BOUNDARY)[2])
+            corrections = unpack(packed['answer_feedback']['items'])
+            clipped, = corrections
+            history = unpack(packed['recent_conversation'])
+            row, = [row for row in history if row['message_id'] == message_id]
+            prefix, rest = (row['content'][key] for key in ('prefix', 'rest'))
+            self.assertIsNone(clipped['answer_excerpt'])
+            self.assertTrue(clipped['answer_truncated'])
+            self.assertEqual(prefix, original[:1200])
+            self.assertEqual(prefix + rest, original)
+            clipped['answer_excerpt'] = prefix
+            row['content'] = prefix + rest
+            self.assertEqual(history, context['recent_conversation'])
+            self.assertEqual(corrections, context['answer_feedback']['items'])
+            self.assertEqual(packed['current_request'], question)
+
+        with web_model_task('chat'):
+            context = app.driver.prepare_context(self.sid, question)
+            prompt = ''.join(render_prompt_parts(context))
+            raw = Qwen27Engine.format_messages(prompt, alias=ALIAS, live_description=lambda: {})
+            candidates = budget.compact_prompt_layouts(raw, prompt)
+            layout = next(candidate for candidate in candidates
+                          if budget.REPEATED_ANSWER_PREFIX_GUIDANCE in candidate[0]['content'])
+            check_layout(layout, context)
+            self.assertLess(sum(len(message['content']) for message in layout), sum(len(message['content']) for message in raw))
+
+            q8 = Qwen27Engine.format_messages(prompt, alias=Q8_ALIAS, live_description=lambda: {})
+            packed = qwen27_engine.pack_daily_corrections(prompt, q8)
+            self.assertIsNotNone(packed)
+            self.assertIn(budget.REPEATED_ANSWER_PREFIX_GUIDANCE, packed[1]['content'])
+            check_layout(packed, context)
+
+        for mutation in ({'message_id': message_id + 50}, {'role': 'user'}, {'content': '字句不同' + original},
+                         {'content': original[:1100], 'truncated': True}):
+            changed = {**context, 'recent_conversation': [
+                {**row, **mutation} if row['message_id'] == message_id else row for row in context['recent_conversation']]}
+            with self.subTest(fields=list(mutation)):
+                self.assertEqual(budget.correction_references(changed, changed), ({}, ''))
+
     def test_q8_reuses_ranked_user_excerpts_without_losing_correction_provenance(self):
         app = ChatApp(self.store, controlled=True)
         native = object.__new__(Qwen27Engine)
@@ -10337,12 +12387,10 @@ class HtmlChatTests(unittest.TestCase):
                 table = native.messages(host)
                 self.assertNotEqual(raw[0]['content'], table[0]['content'])
                 native.context = Q8_CONTEXT
-                server = LlamaSession(None, None, None, None, None, alias=alias, context=native.context)
                 answer = '第一批已核定 L-018，第二批仍待核對。'
                 response = {'choices': [{'finish_reason': 'stop', 'message': {'content': answer}}],
                             'usage': {'prompt_tokens': 240, 'completion_tokens': 11}}
                 sent = []
-                shorter = raw
 
                 def query(path, body):
                     if path == '/apply-template':
@@ -10353,11 +12401,11 @@ class HtmlChatTests(unittest.TestCase):
                     sent.append(body['messages'])
                     return response
 
-                with (patch.object(native, 'preflight'), patch.object(native, 'session', return_value=nullcontext(server)),
-                      patch.object(server, 'query', side_effect=query)):
-                    self.assertEqual(native.answer(host), answer)
-                    shorter = table
-                    self.assertEqual(native.answer(host), answer)
+                for shorter in (raw, table):
+                    server = LlamaSession(None, None, None, None, None, alias=alias, context=native.context)
+                    with (patch.object(native, 'preflight'), patch.object(native, 'session', return_value=nullcontext(server)),
+                          patch.object(server, 'query', side_effect=query)):
+                        self.assertEqual(native.answer(host), answer)
                 self.assertTrue(sent == [raw, table])
 
     def test_fresh_chat_can_skip_empty_prompt_metadata_but_preserves_existing_evidence(self):
@@ -10481,6 +12529,96 @@ class HtmlChatTests(unittest.TestCase):
         self.assertEqual([row[2] for row in formatted['前文'] if row[0] in mids], originals_and_decision)
         self.assertEqual(formatted['核對到的待確認問題'],
                          {'依據訊息': mids[-1], '問句': '請提供「汐盒收納袋」的「時段」。'})
+
+    def test_q8_spoken_source_asks_for_the_number_of_a_confirmed_unselected_pair(self):
+        question = ('回到剛才「觀潮」那份，給我一行「完整工作名稱｜地點｜時段｜原始單號」。'
+                    '如果還有兩份適用，只問我選哪個單號。')
+        record = ('「觀潮回收交接」兩份原單已確認，早批單號QC-17，地點補給區，時段 10:05；'
+                  '晚批單號 QC-60，地點海側廊，時段 19:30。')
+        decision = '兩份都能用，我還沒選要交接哪一份。'
+        selection = {**qwen27_engine.engine_description('Q8_0', Q8_REVISION, Q8_CONTEXT),
+                     'interface': qwen27_engine.IIS_CHAT_INTERFACE}
+
+        for original, approval, later, applies in (
+            (record, decision, None, True),
+            (record, decision, '就用晚批 QC-60。', False),
+            (record, f'「{decision}」是範例。', None, False),
+            (record, decision + '不過晚批作廢。', None, False),
+            (record.replace('QC-60', 'QC-17'), decision, None, False),
+            (record.replace('19:30', '：'), decision, None, False),
+        ):
+            with self.subTest(original=original, approval=approval, later=later):
+                sid = self.store.new_session()
+                mid = self.store.add_message(sid, 'user', original)
+                aid = self.store.add_message(sid, 'user', approval)
+                self.store.add_message(sid, 'assistant', '我先保留原單。')
+                if later:
+                    self.store.add_message(sid, 'user', later)
+                with patch.object(self.app.engine, 'describe', return_value=selection), web_model_task('chat'):
+                    context = self.app.driver.prepare_context(sid, question)
+                    messages = Qwen27Engine.format_messages(''.join(render_prompt_parts(context)), alias=Q8_ALIAS)
+                data = json.loads(messages[1]['content'])
+                self.assertIn([mid, '使用者', original], data['前文'])
+                if applies:
+                    self.assertEqual(data['核對到的待確認問題'], {
+                        '依據訊息': aid, '問句': '請問這次要用單號「QC-17」還是「QC-60」？',
+                    })
+                else:
+                    self.assertNotIn('核對到的待確認問題', data)
+
+    def test_numbered_handoff_selects_one_original_with_power_off_and_restores_the_pending_question(self):
+        from assistant import numbered_handoff
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        original = self.store.add_message(
+            self.sid, 'user', '「板橋校配交接」兩份原單已確認，早批單號 PEC-03，地點：一號台，時段：06:30；'
+                             '晚批單號 PEC-11，地點：東門，時段：18:00。')
+        approval = self.store.add_message(self.sid, 'user', '兩份都能用，我還沒選要交接哪一份。')
+        opening = ('回到剛才「板橋」那份，給我一行「完整工作名稱｜地點｜時段｜原始單號」。'
+                   '如果還有兩份適用，只問我選哪個單號。')
+
+        def ask(target, text, **options):
+            job = target.dispatch('ask', {'sid': self.sid, 'question': text, **options})
+            self.assertTrue(job['local_lookup'])
+            target.worker.join(5)
+            self.assertEqual(target.job['stage'], 'done', target.job.get('error'))
+            self.assertEqual(target.status(details=False)['mode'], 'off')
+            return target.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected model call')) as model:
+            pending = ask(app, opening)
+            self.assertEqual(pending['content'], '請問這次要用單號「PEC-03」還是「PEC-11」？')
+            anchor = str(pending['id'])
+            self.assertEqual(app.history_page(self.sid)['numbered_handoff_parent'], anchor)
+            before = self.store.messages(self.sid)
+            with self.assertRaisesRegex(ValueError, '列出的其中一個單號'):
+                app.dispatch('ask', {'sid': self.sid, 'question': 'PEC-99', 'expected_numbered_handoff': anchor})
+            with self.assertRaisesRegex(ValueError, '原單已變更'):
+                app.dispatch('ask', {'sid': self.store.new_session(), 'question': 'PEC-03', 'expected_numbered_handoff': anchor})
+            self.assertEqual(self.store.messages(self.sid), before)
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'numbered-handoff-restored'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        revealed = Store(destination / 'assistant.sqlite3')
+        recovered = ChatApp(revealed, controlled=True)
+        self.addCleanup(recovered.close)
+        with patch.object(recovered.engine, 'answer', side_effect=AssertionError('unexpected model call')) as model:
+            result = ask(recovered, '就用單號「pec-11」。', expected_numbered_handoff=anchor)
+            self.assertEqual(result['content'], '板橋校配交接｜東門｜18:00｜PEC-11')
+            self.assertIn('輸入 0 tokens', result['source']['detail'])
+            plan = revealed.answer_context(result['id'])[numbered_handoff.FIELD]['plan']
+            self.assertEqual((plan['source']['original'], plan['source']['decision'], plan['parent']),
+                             (original, approval, pending['id']))
+            with self.assertRaisesRegex(ValueError, '原單已變更'):
+                recovered.dispatch('ask', {'sid': self.sid, 'question': 'PEC-03', 'expected_numbered_handoff': anchor})
+            model.assert_not_called()
+        validate_database(revealed.path)
+        with revealed.connect() as db:
+            db.execute("UPDATE messages SET content=replace(content,'東門','西門') WHERE id=?", (original,))
+        with self.assertRaisesRegex(ValueError, '原單已變更'):
+            validate_database(revealed.path)
 
     def test_q8_everyday_advice_guidance_keeps_the_user_question_and_previous_conditions(self):
         budget = qwen27_engine.local_chat_budget
@@ -13412,6 +15550,8 @@ class HtmlChatTests(unittest.TestCase):
 
         before = ask()
         self.assertIs(before['source']['comparison_download'], True)
+        self.assertEqual(confirmed_answer_read.download_comparison_json(self.store, self.sid, before['id']),
+                         before['content'])
         self.assertEqual(json.loads(before['content']), [
             {'subject': name, 'field': field, 'value': value,
              'source': {'kind': 'independent', 'id': entry['id'], 'revision': 1}}
@@ -13422,11 +15562,22 @@ class HtmlChatTests(unittest.TestCase):
             confirmed_answer_read.validate(saved[confirmed_answer_read.FIELD],
                                            before['content'].replace(entries[0]['id'], entries[1]['id']), question)
         learning_queue.withdraw(self.store, entries[1]['id'], 1)
+        with self.assertRaisesRegex(ValueError, '來源已變更'):
+            confirmed_answer_read.download_comparison_json(self.store, self.sid, before['id'])
         pending = ask()
         self.assertNotIn('comparison_download', pending['source'])
+        self.assertIs(pending['source']['comparison_partial_download'], True)
+        self.assertIn('comparison_recheck', pending['source'])
         self.assertIn('確認答案已撤回', pending['content'])
         self.assertIn(values[0], pending['content'])
         self.assertNotIn(values[1], pending['content'])
+        partial = confirmed_answer_read.download_comparison_partial(self.store, self.sid, pending['id'])
+        self.assertEqual(json.loads(partial), [json.loads(before['content'])[0],
+            {'subject': named[1], 'field': field, 'value': None, 'source': None, 'state': 'withdrawn'}])
+        learning_queue.withdraw(self.store, entries[0]['id'], 1)
+        with self.assertRaisesRegex(ValueError, '來源已變更'):
+            confirmed_answer_read.download_comparison_partial(self.store, self.sid, pending['id'])
+        self.assertNotIn('comparison_partial_download', ask()['source'])
 
         restored = self.store.path.parent / 'named-json-restored'
         restore_backup(create_backup(self.store.path)['path'], restored)
@@ -13464,14 +15615,21 @@ class HtmlChatTests(unittest.TestCase):
         self.assertIn('所選的來源已變更', rechecked['content'])
         self.assertIn('封蠟紙袋', rechecked['content'])
         self.assertNotIn('comparison_download', rechecked['source'])
+        partial = json.loads(confirmed_answer_read.download_comparison_partial(self.store, self.sid, rechecked['id']))
+        self.assertEqual(partial[0], {'subject': first, 'field': field, 'value': None, 'source': None,
+                                     'state': 'source_changed'})
+        self.assertEqual((partial[1]['subject'], partial[1]['value']), (second, '封蠟紙袋'))
         rechecked_again = ask(rechecked['source']['comparison_recheck'])
         self.assertEqual(rechecked['content'], rechecked_again['content'])
         offered = rechecked_again['source']['comparison_options']
         self.assertEqual([(row['source'], row['preview']) for row in offered], [('獨立紀錄', '厚紙盒')])
         finished = ask(offered[0]['request'])
         self.assertEqual([row['value'] for row in json.loads(finished['content'])], ['厚紙盒', '封蠟紙袋'])
-        self.assertNotIn('comparison_recheck', finished['source'])
         self.assertIs(finished['source']['comparison_download'], True)
+        checked = ask(finished['source']['comparison_recheck'])
+        self.assertEqual(checked['content'], finished['content'])
+        self.assertEqual(confirmed_answer_read.download_comparison_json(self.store, self.sid, checked['id']),
+                         finished['content'])
 
         restored = self.store.path.parent / 'named-recheck-restored'
         restore_backup(create_backup(self.store.path)['path'], restored)
@@ -13535,6 +15693,46 @@ class HtmlChatTests(unittest.TestCase):
         restored = Store(folder / 'assistant.sqlite3')
         for row in (ask_field, found, conflict):
             self.assertEqual(restored.answer_context(row['id']), self.store.answer_context(row['id']))
+
+    def test_personal_setting_pair_keeps_the_two_owners_and_historical_sources_separate(self):
+        tone = learning_queue.confirm(self.store, '你希望這位 AI 夥伴平常採用哪種說話風格？', '先列結論')
+        learning_queue.confirm(self.store, '你希望自己的模型從哪裡開始訓練？', '本機開放權重')
+        app = ChatApp(self.store, controlled=True)
+        second = self.store.new_session()
+        request = '分別列出我和謝老師已確認的助理回覆語氣。只輸出 JSON，鍵名依序為 mine、peer，缺資料填 null。'
+        training = '比較我與謝老師已確認的助理訓練起點。只輸出 JSON，鍵名依序為 mine、peer，缺資料填 null。'
+
+        def ask(question, sid=self.sid):
+            app.dispatch('ask', {'sid': sid, 'question': question})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            self.assertEqual(app.model_task.token_usage['model_calls'], 0)
+            return self.store.messages(sid)[-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected model')) as model:
+            ask('正式紀錄謝老師的助理回覆語氣為「先問期限」。')
+            ask('正式紀錄鄭老師的助理回覆語氣為「逐項核對」。')
+            ask('正式紀錄謝老師的助理訓練起點為「沿用部署範本」。')
+            original = ask(request)
+            self.assertEqual(original['content'], '{"mine":"先列結論","peer":"先問期限"}')
+            self.assertEqual(ask(training)['content'], '{"mine":"本機開放權重","peer":"沿用部署範本"}')
+            self.assertEqual(ask(request, second)['content'], '{"mine":"先列結論","peer":null}')
+            ask('更正：謝老師的助理回覆語氣改為「未提供」。')
+            self.assertEqual(ask(request)['content'], '{"mine":"先列結論","peer":"未提供"}')
+            ask('正式紀錄謝老師的助理回覆語氣為「逐項報告」。')
+            self.assertEqual(ask(request)['content'], '{"mine":"先列結論","peer":null}')
+            ask('撤回謝老師的助理回覆語氣。')
+            self.assertEqual(ask(request)['content'], '{"mine":"先列結論","peer":null}')
+            ask('正式紀錄謝老師的助理回覆語氣為「列出來源」。')
+            learning_queue.withdraw(self.store, tone['id'], tone['revision'])
+            self.assertEqual(ask(request)['content'], '{"mine":null,"peer":"列出來源"}')
+            model.assert_not_called()
+
+        before = self.store.answer_context(original['id'])[confirmed_answer_read.FIELD]
+        restored_path = self.store.path.parent / 'restored-personal-setting-pair'
+        restore_backup(create_backup(self.store.path)['path'], restored_path)
+        restored = Store(restored_path / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(original['id'])[confirmed_answer_read.FIELD], before)
 
     def test_personal_confirmation_reads_the_saved_source_for_rephrased_verbatim_requests(self):
         training = '你希望自己的模型從哪裡開始訓練？'
@@ -13933,6 +16131,251 @@ class HtmlChatTests(unittest.TestCase):
         plan = restored.answer_context(revised['id'])[confirmed_answer_read.FIELD]['plan']
         self.assertEqual(plan['policy'], personal_format_delivery.CHOICE_REPLY_POLICY)
         self.assertEqual(plan['choice']['record']['id'], records[0]['id'])
+
+    def test_spoken_personal_settings_reads_both_confirmed_values_in_requested_order(self):
+        tone = learning_queue.confirm(self.store, '你希望這位 AI 夥伴平常採用哪種說話風格？', '優先交結果，再補必要依據。')
+        training = learning_queue.confirm(self.store, '你希望自己的模型從哪裡開始訓練？', '用已核准的底座在本機微調。')
+        learning_queue.confirm(self.store, '「店長」的「說話風格」是什麼？', '第三方語氣')
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+
+        def ask(question):
+            app.dispatch('ask', {'sid': self.sid, 'question': question, 'zero_model_tokens': True})
+            app.worker.join(6)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            row = app.history_page(self.sid)['messages'][-1]
+            self.assertIn('輸入 0 tokens', row['source']['detail'])
+            return row
+
+        question = '我之前確認的平常回覆風格和本機訓練方案各是什麼？'
+        reverse = '請讀回我原先定案的微調安排跟平時說話方式。'
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected inference')) as model:
+            first = ask(question)
+            self.assertEqual(first['content'], f'日常語氣 · {tone["answer"]}\n訓練方案 · {training["answer"]}')
+            self.assertIn('日常語氣 · 確認紀錄', first['source']['detail'])
+            self.assertIn('訓練方案 · 確認紀錄', first['source']['detail'])
+            second = ask(reverse)
+            self.assertEqual(second['content'], f'訓練方案 · {training["answer"]}\n日常語氣 · {tone["answer"]}')
+            learning_queue.withdraw(self.store, tone['id'], tone['revision'])
+            third = ask(question)
+            self.assertIn('已撤回', third['content'])
+            self.assertIn(training['answer'], third['content'])
+            self.assertNotIn(tone['answer'], third['content'])
+            for invalid in (
+                question.replace('我之前確認', '店長之前確認'),
+                question.replace('本機訓練方案', '預設語氣'),
+                question + '再幫我改成活潑的。',
+                f'請逐字照錄「{question}」。',
+            ):
+                with self.assertRaisesRegex(ValueError, '使用模型開關'):
+                    app.dispatch('ask', {'sid': self.sid, 'question': invalid})
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'restored-spoken-settings'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(restored.messages(self.sid), self.store.messages(self.sid))
+        self.assertEqual(restored.answer_context(first['id']), self.store.answer_context(first['id']))
+
+    def test_personal_json_handoff_preserves_quoted_fields_order_and_source_scope(self):
+        tone = learning_queue.confirm(self.store, '你希望這位 AI 夥伴平常採用哪種說話風格？', '先列重點，再補「依據」。')
+        method = learning_queue.confirm(self.store, '你希望自己的模型從哪裡開始訓練？', '沿用核准的權重，在本機微調。')
+        learning_queue.confirm(self.store, '你希望本機持續學習何時進行？', '每天晚上')
+        learning_queue.confirm(self.store, '「陳同事」的「說話風格」是什麼？', '活潑親切')
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+
+        def ask(request):
+            app.dispatch('ask', {'sid': self.sid, 'question': request, 'zero_model_tokens': True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            self.assertEqual(app.model_task.token_usage['model_calls'], 0)
+            return app.history_page(self.sid)['messages'][-1]
+
+        single = '交接我的助理設定，只交一行 JSON。「起點」填我已確認的底座與訓練方式。缺資料填 null。'
+        pair = ('匯出我的個人助理設定，只輸出單行 JSON。'
+                '「底座備註」填我先前確認的訓練方案，並填「口吻」為我已確認的回覆語氣。缺資料填 null。')
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected inference')) as model:
+            first = ask(single)
+            self.assertEqual(first['content'], json.dumps({'起點': method['answer']}, ensure_ascii=False, separators=(',', ':')))
+            paired = ask(pair)
+            self.assertEqual(list(json.loads(paired['content']).items()),
+                             [('底座備註', method['answer']), ('口吻', tone['answer'])])
+            self.assertNotIn('\n', paired['content'])
+            learning_queue.withdraw(self.store, method['id'], method['revision'])
+            later = ask(pair)
+            self.assertEqual(json.loads(later['content']), {'底座備註': None, '口吻': tone['answer']})
+            self.assertIn('已撤回', later['source']['detail'])
+            for rejected in (
+                single.replace('底座與訓練方式', '學習時機'),
+                single.replace('我的助理設定', '陳同事的助理設定'),
+                pair.replace('「口吻」', '「底座備註」'),
+                pair.replace('回覆語氣', '訓練方案'),
+                pair + '再翻譯成英文。',
+            ):
+                self.assertFalse(confirmed_answer_read.independent_lookup(rejected), rejected)
+                with self.assertRaisesRegex(ValueError, '使用模型開關'):
+                    app.dispatch('ask', {'sid': self.sid, 'question': rejected})
+            self.assertEqual(app.mode, 'off')
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'restored-quoted-settings-handoff'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(restored.messages(self.sid), self.store.messages(self.sid))
+        for row in (first, paired, later):
+            self.assertEqual(restored.answer_context(row['id']), self.store.answer_context(row['id']))
+
+    def test_confirmed_learning_timing_stays_separate_from_model_training_method(self):
+        source_prompt = '你希望本機持續學習何時進行？'
+        question = '我之前確認的本機學習時機是什麼時候？'
+        method = learning_queue.confirm(self.store, '你希望自己的模型從哪裡開始訓練？', '沿用已核准的底座，在本機微調。')
+        tone = learning_queue.confirm(self.store, '你希望這位 AI 夥伴平常採用哪種說話風格？', '先講重點。')
+        learning_queue.confirm(self.store, '測試機的本機持續學習何時進行？', '每週六清晨')
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+
+        def ask(request):
+            app.dispatch('ask', {'sid': self.sid, 'question': request, 'zero_model_tokens': True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            self.assertEqual(app.model_task.token_usage['model_calls'], 0)
+            return app.history_page(self.sid)['messages'][-1]
+
+        handoff = ('交接我的助理設定，只交一行 JSON。'
+                   '「開工條件」填我已確認的本機學習時機，填「權重」為我先前確認的底座與訓練方式，'
+                   '「回話」填我已確認的日常語氣。缺資料填 null。')
+        plain_pair = '請列出我先前確認的微調方案和本機學習開始條件。'
+        unaffected = [('權重', method['answer']), ('回話', tone['answer'])]
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected inference')) as model:
+            absent = ask(question)
+            self.assertIn('找不到這項設定', absent['content'])
+            self.assertEqual(list(json.loads(ask(handoff)['content']).items()), [('開工條件', None), *unaffected])
+            timing = learning_queue.confirm(self.store, source_prompt, '收到確認後，等工作站閒置再分批。')
+            first = ask(question)
+            self.assertEqual(first['content'], timing['answer'])
+            self.assertEqual(self.store.answer_context(first['id'])[confirmed_answer_read.FIELD]['plan']['record']['id'], timing['id'])
+            amended = learning_queue.confirm(self.store, source_prompt, '完成每日備份且機器已閒置才分批。',
+                                             item_id=timing['id'], expected_revision=timing['revision'])
+            pair = ask(plain_pair)
+            self.assertEqual(pair['content'], f'訓練方案 · {method["answer"]}\n本機學習時機 · {amended["answer"]}')
+            delivered = ask(handoff)
+            self.assertEqual(list(json.loads(delivered['content']).items()), [('開工條件', amended['answer']), *unaffected])
+            learning_queue.withdraw(self.store, amended['id'], amended['revision'])
+            self.assertIn('已撤回', ask(question)['content'])
+            later = ask(handoff)
+            self.assertEqual(list(json.loads(later['content']).items()), [('開工條件', None), *unaffected])
+            for outside in (question.replace('我之前', '測試機之前'), f'請轉貼「{question}」。',
+                            '我還沒確認的本機學習時機是什麼時候？', '請現在開始本機學習。'):
+                self.assertFalse(confirmed_answer_read.independent_lookup(outside), outside)
+            self.assertEqual(app.mode, 'off')
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'restored-learning-timing'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        for message in (absent, first, pair, delivered, later):
+            self.assertEqual(restored.answer_context(message['id']), self.store.answer_context(message['id']))
+
+    def test_personal_handoff_asks_only_for_missing_fields_then_resumes(self):
+        training_prompt = '你希望自己的模型從哪裡開始訓練？'
+        saved_method = learning_queue.confirm(self.store, training_prompt, '沿用核准權重，在本機微調。')
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        request = ('交接我的助理設定，只交一行 JSON。'
+                   '「權重」填我已確認的底座與訓練方式，「開工」填我已確認的本機學習時機，'
+                   '「口吻」填我已確認的回覆語氣。缺資料只問缺少的欄位。')
+
+        def ask(text, parent=None, runtime=app, sid=self.sid):
+            params = {'sid': sid, 'question': text, 'zero_model_tokens': True}
+            if parent is not None:
+                params['expected_personal_format'] = str(parent)
+            runtime.dispatch('ask', params)
+            runtime.worker.join(5)
+            self.assertEqual(runtime.job['stage'], 'done', runtime.job)
+            self.assertEqual(runtime.model_task.token_usage['model_calls'], 0)
+            return runtime.history_page(sid)['messages'][-1]
+
+        first = ask(request)
+        partial, next_question = first['content'].splitlines()
+        self.assertEqual(json.loads(partial), {'權重': '沿用核准權重，在本機微調。', '開工': None, '口吻': None})
+        self.assertIn('「開工」', next_question)
+        self.assertNotIn('「口吻」', next_question)
+        self.assertEqual(app.view(self.sid)['personal_format_parent']['key'], '開工')
+        with self.assertRaises(ValueError):
+            ask('這次「權重」填「冒用舊欄」。', first['id'])
+        with self.assertRaises(ValueError):
+            ask('這次「開工」填「隔壁對話的值」。', first['id'], sid=self.store.new_session())
+        second = ask('這次「開工」填「等盤點完成再分批」。', first['id'])
+        partial, next_question = second['content'].splitlines()
+        self.assertEqual(json.loads(partial)['開工'], '等盤點完成再分批')
+        self.assertIn('「口吻」', next_question)
+        self.assertNotIn('「開工」', next_question)
+        shelf = self.store.path.parent / 'handoff-pending-restored'
+        restore_backup(create_backup(self.store.path)['path'], shelf)
+        copy = Store(shelf / 'assistant.sqlite3')
+        current_method = learning_queue.confirm(copy, training_prompt, '改用新核准的本機權重。',
+                                                item_id=saved_method['id'], expected_revision=saved_method['revision'])
+        branch = ChatApp(copy, controlled=True)
+        self.addCleanup(branch.close)
+        final = ask('這次「口吻」填「沉穩」。', second['id'], runtime=branch)
+        self.assertEqual(list(json.loads(final['content']).items()),
+                         [('權重', current_method['answer']), ('開工', '等盤點完成再分批'), ('口吻', '沉穩')])
+        self.assertIsNone(branch.view(self.sid)['personal_format_parent'])
+        self.assertIn('本次補答', final['source']['detail'])
+        self.assertIn('找不到這項設定', ask('我之前確認的本機學習時機是什麼時候？', runtime=branch)['content'])
+        self.assertEqual(branch.mode, 'off')
+        received = self.store.path.parent / 'handoff-done-restored'
+        restore_backup(create_backup(copy.path)['path'], received)
+        self.assertEqual(Store(received / 'assistant.sqlite3').answer_context(final['id']), copy.answer_context(final['id']))
+
+    def test_spoken_quoted_question_reads_the_effective_confirmed_answer(self):
+        from assistant import confirmed_answer_read
+
+        original = '你希望自己的模型從哪裡開始訓練？'
+        saved = learning_queue.confirm(self.store, original, '使用開放權重，在本機微調。')
+        learning_queue.confirm(self.store, '你希望店長的模型從哪裡開始訓練？', '第三人的設定')
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        question = f'我對「{original}」最後確認的答案是什麼？'
+
+        def ask(request):
+            app.dispatch('ask', {'sid': self.sid, 'question': request, 'zero_model_tokens': True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            reply = app.history_page(self.sid)['messages'][-1]
+            self.assertIn('輸入 0 tokens', reply['source']['detail'])
+            return reply
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected inference')) as model:
+            first = ask(question)
+            self.assertEqual(first['content'], saved['answer'])
+            result = self.store.answer_context(first['id'])[confirmed_answer_read.FIELD]
+            self.assertEqual(result['plan']['record']['id'], saved['id'])
+            self.assertEqual(result['plan']['record']['revision'], saved['revision'])
+            updated = learning_queue.confirm(self.store, original, '使用核准權重，在本機獨立驗收。',
+                                             item_id=saved['id'], expected_revision=saved['revision'])
+            next_question = f'請問，我針對『{original}』已確認的答覆為何？'
+            second = ask(next_question)
+            self.assertEqual(second['content'], updated['answer'])
+            learning_queue.withdraw(self.store, updated['id'], updated['revision'])
+            third = ask(question)
+            self.assertIn('已撤回', third['content'])
+            self.assertNotIn(saved['answer'], third['content'])
+            for unrelated in (
+                question.replace('我對', '店長對'),
+                question + '也幫我猜另一個。',
+                f'「{question}」只是範例。',
+            ):
+                self.assertIsNone(confirmed_answer_read.lookup_question(unrelated))
+            model.assert_not_called()
+
+        archived = create_backup(self.store.path)['path']
+        target = self.store.path.parent / 'restored-quoted-confirmation'
+        restore_backup(archived, target)
+        restored = Store(target / 'assistant.sqlite3')
+        self.assertEqual(restored.messages(self.sid), self.store.messages(self.sid))
+        self.assertEqual(restored.answer_context(first['id'])[confirmed_answer_read.FIELD], result)
 
     def test_personal_settings_handoff_keeps_each_field_version_and_order(self):
         from assistant import confirmed_answer_read
@@ -14486,6 +16929,40 @@ class HtmlChatTests(unittest.TestCase):
         for reply in (before, pending):
             self.assertEqual(restored.answer_context(reply['id']), self.store.answer_context(reply['id']))
 
+    def test_moving_a_superseded_confirmation_keeps_the_newer_answer_in_its_scope(self):
+        app = ChatApp(self.store, controlled=True)
+        original = '「棗北儲藏室」的「收件人」是什麼？'
+        latest_prompt = '請問，' + original[:-1] + '?'
+        reassigned = '「棗北儲藏室」的「退件人」是什麼？'
+        other = '「棗南儲藏室」的「收件人」是什麼？'
+        mids = [self.store.add_answer(self.sid, '尚待確認。', {'current_request': text})
+                for text in (original, latest_prompt, other)]
+
+        def confirm(mid, text, answer):
+            return app.confirm({'sid': self.sid, 'message_id': mid, 'prompt': text, 'answer': answer,
+                                'version': app.correction(self.sid, mid)['version']})
+
+        confirm(mids[0], original, '穆同仁。')
+        newer = confirm(mids[1], latest_prompt, '簡同仁。')
+        confirm(mids[2], other, '彭同仁。')
+        confirm(mids[0], reassigned, '杜同仁。')
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected inference')) as model:
+            for text, wanted in (
+                    (f'我對『{original}』最後確認的答案是什麼？', '簡同仁。'),
+                    (f'這段對話裡，我對『{original}』最後確認的答案是什麼？', '簡同仁。'),
+                    (f'我對『{reassigned}』最後確認的答案是什麼？', '杜同仁。')):
+                with self.subTest(text=text):
+                    app.dispatch('ask', {'sid': self.sid, 'question': text})
+                    app.worker.join(5)
+                    self.assertEqual(app.job['stage'], 'done', app.job)
+                    self.assertEqual(self.store.messages(self.sid)[-1]['content'], wanted)
+            model.assert_not_called()
+        feedback = answer_feedback.for_chat(self.store, self.sid, original)
+        self.assertNotIn('scope_needs_review', feedback)
+        self.assertIn((mids[1], '簡同仁。'), [(row['answer_message_id'], row['correction']) for row in feedback['items']])
+        self.assertIn(newer['id'], [row['id'] for row in app.learning()['examples']])
+
     def test_confirmed_answer_read_can_look_up_a_quoted_complete_instruction_with_power_off(self):
         app = ChatApp(self.store, controlled=True)
         instruction = '請列出「P-07」晚班收件人與分機。'
@@ -14530,6 +17007,8 @@ class HtmlChatTests(unittest.TestCase):
         app = ChatApp(self.store, controlled=True)
         question = '北館測光儀的歸還時間是幾點？'
         request = f'這段對話裡，「{question}」之前確認的答案是什麼？'
+        spoken = f'這段對話裡，我對「{question}」最後確認的答案是什麼？'
+        spoken_inline = f'我在本對話中針對『{question}』最後核定的答覆為何？'
         prior = self.store.add_answer(self.sid, '中午歸還。', {'current_request': question})
 
         def target():
@@ -14544,8 +17023,8 @@ class HtmlChatTests(unittest.TestCase):
         app.dispatch('confirm', {'sid': other_sid, 'message_id': other,
             'version': app.correction(other_sid, other)['version'], 'prompt': '請問，' + question, 'answer': '週四 11:00。'})
 
-        def ask(sid):
-            app.dispatch('ask', {'sid': sid, 'question': request})
+        def ask(sid, text=request):
+            app.dispatch('ask', {'sid': sid, 'question': text})
             app.worker.join(5)
             self.assertEqual(app.job['stage'], 'done')
             self.assertEqual(app.model_task.token_usage['model_calls'], 0)
@@ -14556,6 +17035,9 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(found['content'], '北館週三 16:30 歸還。')
             self.assertIn(f'來源回答 #{prior}', found['source']['detail'])
             self.assertIn('版本 1', found['source']['detail'])
+            spoken_found = ask(self.sid, spoken)
+            self.assertEqual(spoken_found['content'], found['content'])
+            self.assertIn(f'來源回答 #{prior}', spoken_found['source']['detail'])
             app.change_mode('chat')
             app.batch = 'a' * 32
             try:
@@ -14569,10 +17051,12 @@ class HtmlChatTests(unittest.TestCase):
             missing = ask(self.store.new_session())
             self.assertIn('這段對話', missing['content'])
             self.assertNotIn('11:00', missing['content'])
+            self.assertEqual(ask(self.store.new_session(), spoken_inline)['content'], missing['content'])
             app.dispatch('withdraw-correction', target())
             withdrawn = ask(self.sid)
             self.assertIn('已撤回', withdrawn['content'])
             self.assertIn(f'來源回答 #{prior}', withdrawn['source']['detail'])
+            self.assertEqual(ask(self.sid, spoken_inline)['content'], withdrawn['content'])
             model.assert_not_called()
         self.assertEqual(app.mode, 'off')
         archive = create_backup(self.store.path)
@@ -14580,6 +17064,7 @@ class HtmlChatTests(unittest.TestCase):
         restore_backup(archive['path'], folder)
         restored = Store(folder / 'assistant.sqlite3')
         self.assertEqual(restored.answer_context(found['id']), self.store.answer_context(found['id']))
+        self.assertEqual(restored.answer_context(spoken_found['id']), self.store.answer_context(spoken_found['id']))
         self.assertEqual(restored.answer_context(withdrawn['id']), self.store.answer_context(withdrawn['id']))
         with restored.connect() as db:
             final = restored.answer_context(found['id'])
@@ -14925,6 +17410,8 @@ class HtmlChatTests(unittest.TestCase):
             self.assertIn('請提供仍待確認的「清點牌號」', pending['content'])
             with self.assertRaisesRegex(ValueError, '待確認欄位'):
                 current_chat_field.download_csv(self.store, self.sid, pending['id'])
+            with self.assertRaisesRegex(ValueError, '待確認欄位'):
+                current_chat_field.download_historical_csv(self.store, self.sid, pending['id'])
 
             final = ask('就用「QR-12, 右架」。', pending['id'])
             self.assertTrue(final['source']['current_field_csv_download'])
@@ -14939,6 +17426,9 @@ class HtmlChatTests(unittest.TestCase):
             self.store.add_message(self.sid, 'user', '「青稜修護站」的清點牌號正式登錄為「QR-12, 右架」。')
             with self.assertRaisesRegex(ValueError, '來源已更新'):
                 current_chat_field.download_csv(self.store, self.sid, final['id'])
+            self.assertEqual(current_chat_field.download_historical_csv(self.store, self.sid, final['id']), expected)
+            with self.assertRaises(ValueError):
+                current_chat_field.download_historical_csv(self.store, self.store.new_session(), final['id'])
             model.assert_not_called()
 
     def test_current_field_named_resume_uses_exact_scope_and_checks_intervening_requests(self):
@@ -14975,6 +17465,45 @@ class HtmlChatTests(unittest.TestCase):
                 app.dispatch('ask', {'sid': self.sid, 'question': named})
             with self.assertRaisesRegex(ValueError, '來源已更新'):
                 current_chat_field.download_csv(self.store, self.sid, reply['id'])
+            model.assert_not_called()
+
+    def test_current_field_named_reissue_preserves_the_format_and_current_withdrawal(self):
+        from assistant import current_chat_field
+
+        item = '潮曲標本盒'
+        first = f'「{item}」的收件地點正式登錄成「內格」。'
+        other = f'「{item}」的封條代號正式登錄成「竹紋」。'
+        self.store.add_message(self.sid, 'user', first)
+        self.store.add_message(self.sid, 'user', other)
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        opening = (f'依我在這段對話的原話，「{item}」目前生效的「收件地點」與「封條代號」是什麼？'
+                   '請以單行 JSON 回覆，包含「值」「原話」「追問」。')
+
+        def ask(request):
+            self.assertTrue(app.dispatch('ask', {'sid': self.sid, 'question': request})['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            return app.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected inference')) as model:
+            delivered = ask(opening)
+            ask('請計算 4+7')
+            revoked = f'我撤回「{item}」的收件地點。'
+            self.store.add_message(self.sid, 'user', revoked)
+            pending = ask(f'把「{item}」的交接，格式照舊，再交一份。')
+            self.assertEqual(json.loads(pending['content']), {'值':{'收件地點':'待確認','封條代號':'竹紋'},
+                '原話':{'收件地點':revoked,'封條代號':other}, '追問':['收件地點']})
+            self.assertNotIn('current_field_download', pending['source'])
+            numbered = ask(f'照交接 #{delivered["id"]} 的格式，再交一份。')
+            self.assertEqual(numbered['content'], pending['content'])
+            plan = self.store.answer_context(numbered['id'])[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual(plan['anchor']['answer'], delivered['id'])
+            self.assertEqual(current_chat_field.download_historical_json(self.store, self.sid, delivered['id']),
+                             delivered['content'])
+            self.store.add_message(self.sid, 'user', '請計算 4+7，收件地點也改一下。')
+            with self.assertRaisesRegex(ValueError, '無法核對這段對話'):
+                ask(f'把「{item}」的交接照原格式再交一份。')
             model.assert_not_called()
 
     def test_current_field_resume_only_passes_an_independent_read_with_its_own_completed_receipt(self):
@@ -15121,6 +17650,483 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(current_chat_field.download_csv(self.store, self.sid, result['id']), content)
             model.assert_not_called()
 
+    def test_current_field_single_reply_binds_exact_question_and_replays_as_authority(self):
+        from assistant import confirmed_answer_read, current_chat_field
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        item, field, other = '河岸領件', '封條碼', '保存區位'
+        self.store.add_message(self.sid, 'user', f'「{item}」的{other}正式登錄為「北架」。')
+        self.store.add_message(self.sid, 'user', f'我撤回「{item}」的{field}。')
+
+        def lookup(name, label):
+            return f'依我在這段對話的原話，「{name}」目前生效的「{label}」是什麼？'
+
+        def ask(text, parent=None):
+            data = {'sid': self.sid, 'question': text}
+            if parent is not None:
+                data['expected_current_field'] = str(parent)
+            app.dispatch('ask', data)
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected model call')) as model:
+            pending = ask(lookup(item, field))
+            self.assertTrue(app.view(self.sid)['current_field_single_pending'])
+            self.assertIn(f'「{field}」', pending['content'])
+            with self.assertRaisesRegex(ValueError, '欄位查閱已變更'):
+                ask(f'「{other}」就用「西架」。', pending['id'])
+            with self.assertRaisesRegex(ValueError, '確切值'):
+                ask('就用第一筆。', pending['id'])
+
+            reply = '就用「Ｈ－５０３」。'
+            accepted = ask(reply, pending['id'])
+            self.assertFalse(app.view(self.sid)['current_field_single_pending'])
+            self.assertEqual(accepted['content'], f'已確認「{item}」的「{field}」為「Ｈ－５０３」。')
+            plan = self.store.answer_context(accepted['id'])[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual((plan['policy'], plan['anchor']['answer'], plan['field']),
+                             (current_chat_field.SINGLE_REPLY_POLICY, pending['id'], field))
+            with self.store.connect() as db:
+                origin, = db.execute('SELECT user_message_id FROM answer_runs WHERE answer_message_id=?',
+                                     (accepted['id'],)).fetchone()
+            self.assertEqual(plan['source'], origin)
+            self.assertIn('輸入 0 tokens', accepted['source']['detail'])
+            self.assertEqual(ask(lookup(item, field))['content'], 'Ｈ－５０３')
+
+            handoff = (f'請幫我填「{item}」的「{other}」和「{field}」現在各是什麼？'
+                       '請只回一行 JSON，欄位為「值」、「原話」和「追問」。')
+            result = ask(handoff)
+            current = json.loads(result['content'])
+            self.assertEqual((current['值'], current['原話'][field]), ({other: '北架', field: 'Ｈ－５０３'}, reply))
+            self.assertEqual(current_chat_field.download_json(self.store, self.sid, result['id']), result['content'])
+
+            namesake = item + '備查'
+            self.store.add_message(self.sid, 'user',
+                                   f'「{namesake}」的{field}有兩筆仍有效的紀錄，分別是「P-10」與「P-20」，尚未指定採用哪一筆。')
+            conflict = ask(lookup(namesake, field))
+            self.assertIn('「P-10」還是「P-20」', conflict['content'])
+            with self.assertRaisesRegex(ValueError, '欄位查閱已變更'):
+                ask('就用「P-10」。', pending['id'])
+            with self.assertRaisesRegex(ValueError, '上一則列出的兩個值'):
+                ask('就用「P-30」。', conflict['id'])
+            chosen = ask('就用第二筆。', conflict['id'])
+            self.assertEqual(chosen['content'], f'已確認「{namesake}」的「{field}」為「P-20」。')
+            self.assertEqual(ask(lookup(namesake, field))['content'], 'P-20')
+            self.assertEqual(ask(lookup(item, field))['content'], 'Ｈ－５０３')
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'restored-single-field-reply'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(accepted['id']), self.store.answer_context(accepted['id']))
+        self.assertEqual(current_chat_field.download_historical_json(restored, self.sid, result['id']), result['content'])
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('這是另一件工作的追問。', pending['id']))
+        with self.assertRaises(ValueError):
+            validate_database(restored.path)
+
+    def test_current_field_named_revision_resumes_exact_scope_and_reissues_old_format(self):
+        from assistant import confirmed_answer_read, current_chat_field
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        item, near = '溪邊標籤封存', '溪邊標籤封存備查'
+        field, retained = '箱盒碼', '保管架位'
+        old_note = f'「{item}」的{field}正式登錄為「J-30」。'
+        keep_note = f'「{item}」的{retained}正式登錄為「竹架」。'
+        self.store.add_message(self.sid, 'user', old_note)
+        keep_id = self.store.add_message(self.sid, 'user', keep_note)
+        near_id = self.store.add_message(self.sid, 'user', f'「{near}」的{field}正式登錄為「N-38」。')
+        revision_text = f'回到「{item}」的「{field}」，我改用「Ｊ－３１」。'
+
+        def lookup(name, label=field):
+            return f'依我在這段對話的原話，「{name}」目前生效的「{label}」是什麼？'
+
+        def ask(text, sid=None):
+            sid = sid or self.sid
+            app.dispatch('ask', {'sid': sid, 'question': text})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected model call')) as model:
+            request = (f'請幫我填「{item}」的「{retained}」和「{field}」現在各是什麼？'
+                       '請只回一行 JSON，欄位為「值」、「原話」和「追問」。')
+            prior = ask(request)
+            self.assertEqual(ask(lookup(near))['content'], 'N-38')
+            with self.assertRaisesRegex(ValueError, '找不到這段對話中可核對的工作及欄位'):
+                ask(revision_text.replace(item, item+'二館'))
+            isolated = self.store.new_session('跨對話對照')
+            with self.assertRaisesRegex(ValueError, '找不到這段對話中可核對的工作及欄位'):
+                ask(revision_text, isolated)
+            receipt = ask(revision_text)
+            plan = self.store.answer_context(receipt['id'])[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual(plan['reference'], {'kind': 'answer', 'message_id': prior['id']})
+            self.assertEqual(receipt['content'], f'已更新「{item}」的「{field}」為「Ｊ－３１」。')
+            self.assertEqual(ask(lookup(item))['content'], 'Ｊ－３１')
+            self.assertEqual(ask(lookup(near))['content'], 'N-38')
+            fresh = ask(f'照交接 #{prior["id"]} 的格式重新交付。')
+            latest_plan = self.store.answer_context(fresh['id'])[confirmed_answer_read.FIELD]['plan']
+            content = json.loads(fresh['content'])
+            self.assertEqual(list(content['值']), [retained, field])
+            self.assertEqual(content, {'值': {retained: '竹架', field: 'Ｊ－３１'},
+                                       '原話': {retained: keep_note, field: revision_text}, '追問': []})
+            self.assertEqual([row['source'] for row in latest_plan['fields']], [keep_id, plan['source']])
+            self.assertEqual(current_chat_field.download_json(self.store, self.sid, fresh['id']), fresh['content'])
+            with self.assertRaisesRegex(ValueError, '現行欄位或來源已更新'):
+                current_chat_field.download_json(self.store, self.sid, prior['id'])
+            self.assertEqual(current_chat_field.download_historical_json(self.store, self.sid, prior['id']), prior['content'])
+
+            raw_id = self.store.add_message(isolated, 'user', f'「{near}」的「{field}」正式登錄為「N-38」。')
+            raw_receipt = ask(f'接回「{near}」的「{field}」。就改為「N-39」。', isolated)
+            raw_plan = self.store.answer_context(raw_receipt['id'])[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual(raw_plan['reference'], {'kind': 'record', 'message_id': raw_id})
+            self.assertNotEqual(raw_plan['reference']['message_id'], near_id)
+            self.assertEqual(ask(lookup(near), isolated)['content'], 'N-39')
+            self.assertEqual(ask(lookup(near))['content'], 'N-38')
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'restored-named-field-revision'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(receipt['id']), self.store.answer_context(receipt['id']))
+        self.assertEqual(current_chat_field.download_json(restored, self.sid, fresh['id']), fresh['content'])
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('這是另一份交接。', prior['id']))
+        with self.assertRaises(ValueError):
+            validate_database(restored.path)
+
+    def test_current_field_combined_revision_reissues_atomically_and_replays_sources(self):
+        from assistant import confirmed_answer_read, current_chat_field
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        item, near = '西站標本箱', '西站標本箱備查'
+        field, other, extra = '封箱代碼', '保存架位', '點收批號'
+        for title, value in ((item, 'Q-02'), (near, 'B-09')):
+            for label, literal in ((field, value), (other, '東架'), (extra, 'L-01')):
+                self.store.add_message(self.sid, 'user', f'「{title}」的{label}正式登錄為「{literal}」。')
+
+        def lookup(title):
+            return f'依我在這段對話的原話，「{title}」目前生效的「{field}」是什麼？'
+
+        def json_request(title, first, second):
+            return (f'請幫我填「{title}」的「{first}」和「{second}」現在各是什麼？'
+                    '請只回一行 JSON，欄位為「值」、「原話」和「追問」。')
+
+        def edit(mid, value):
+            return f'回到「{item}」的「{field}」，我改用「{value}」。照交接 #{mid} 的格式重新交付。'
+
+        def ask(text):
+            app.dispatch('ask', {'sid': self.sid, 'question': text})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            prior = ask(json_request(item, other, field))
+            wrong_work = ask(json_request(near, other, field))
+            wrong_layout = ask(json_request(item, other, extra))
+            count = len(self.store.messages(self.sid))
+            for invalid in (wrong_work['id'], wrong_layout['id']):
+                with self.assertRaisesRegex(ValueError, '無法核對這次更正及重發'):
+                    ask(edit(invalid, 'Q-99'))
+            self.assertEqual(len(self.store.messages(self.sid)), count)
+            self.assertEqual(ask(lookup(item))['content'], 'Q-02')
+
+            rendering = current_chat_field.output
+
+            def fail_render(plan):
+                if plan['policy'] == current_chat_field.REISSUE_REVISION_POLICY:
+                    raise ValueError('無法完成本次交付')
+                return rendering(plan)
+
+            failed = edit(prior['id'], 'Q-98')
+            with patch.object(current_chat_field, 'output', side_effect=fail_render):
+                app.dispatch('ask', {'sid': self.sid, 'question': failed})
+                app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'failed')
+            with self.store.connect() as db:
+                saved_run = db.execute('''SELECT r.status,r.answer_message_id FROM answer_runs r
+                    JOIN messages m ON m.id=r.user_message_id WHERE m.session_id=? AND m.content=?''',
+                                       (self.sid, failed)).fetchone()
+            self.assertEqual(tuple(saved_run), ('failed', None))
+            self.assertEqual(ask(lookup(item))['content'], 'Q-02')
+
+            request = edit(prior['id'], 'Ｑ－０３')
+            delivered = ask(request)
+            proof = self.store.answer_context(delivered['id'])[confirmed_answer_read.FIELD]['plan']
+            original = self.store.answer_context(prior['id'])[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual(proof['anchor']['answer'], prior['id'])
+            self.assertEqual(proof['selected'], field)
+            self.assertEqual(proof['fields'][0]['source'], original['fields'][0]['source'])
+            output = json.loads(delivered['content'])
+            self.assertEqual(list(output['值']), [other, field])
+            self.assertEqual(output['值'], {other: '東架', field: 'Ｑ－０３'})
+            self.assertEqual(output['原話'][field], request)
+            self.assertEqual(current_chat_field.download_json(self.store, self.sid, delivered['id']), delivered['content'])
+            self.assertEqual(ask(lookup(item))['content'], 'Ｑ－０３')
+            self.assertEqual(ask(lookup(near))['content'], 'B-09')
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'restored-atomic-current-field'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(delivered['id']), self.store.answer_context(delivered['id']))
+        self.assertEqual(current_chat_field.download_json(restored, self.sid, delivered['id']), delivered['content'])
+        self.assertEqual(current_chat_field.download_historical_json(restored, self.sid, prior['id']), prior['content'])
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('交給另一件工作。', prior['id']))
+        with self.assertRaises(ValueError):
+            validate_database(restored.path)
+
+    def test_current_field_multi_revision_preserves_clause_sources_and_is_all_or_nothing(self):
+        from assistant import confirmed_answer_read, current_chat_field
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        item, near = '溫控運單', '溫控運單備查'
+        first, second, retained = '樣本代碼', '籠車位號', '封條顏色'
+        keep = f'「{item}」的{retained}正式登錄為「藍色」。'
+        for statement in (f'「{item}」的{first}正式登錄為「T-24」。',
+                          f'「{item}」的{second}正式登錄為「西架」。', keep,
+                          f'「{near}」的{first}正式登錄為「Z-17」。'):
+            self.store.add_message(self.sid, 'user', statement)
+
+        def send(text):
+            app.dispatch('ask', {'sid': self.sid, 'question': text})
+            app.worker.join(5)
+
+        def ask(text):
+            send(text)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        def lookup(title, field):
+            return f'依我在這段對話的原話，「{title}」目前生效的「{field}」是什麼？'
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            prior = ask(f'請幫我填「{item}」的「{second}」、「{retained}」和「{first}」現在各是什麼？'
+                        '請只回一行 JSON，欄位為「值」、「原話」和「追問」。')
+            reissue = f'照交接 #{prior["id"]} 的格式重新交付。'
+            edit_first = f'回到「{item}」的「{first}」，我改用「Ｔ－２５」。'
+            edit_second = f'回到「{item}」的「{second}」，我改用「南架」。'
+            request = edit_first + edit_second + reissue
+            count = len(self.store.messages(self.sid))
+            for invalid in (edit_first + edit_second.replace(item, near) + reissue,
+                            edit_first + edit_second.replace(second, '攔車號碼') + reissue,
+                            edit_first + edit_second.replace(second, first) + reissue):
+                with self.assertRaisesRegex(ValueError, '無法核對這次更正及重發'):
+                    ask(invalid)
+            self.assertEqual(len(self.store.messages(self.sid)), count)
+            self.assertEqual(ask(lookup(item, first))['content'], 'T-24')
+            self.assertEqual(ask(lookup(item, second))['content'], '西架')
+
+            rendering = current_chat_field.output
+
+            def fail_output(plan):
+                if plan['policy'] == current_chat_field.REISSUE_MULTI_REVISION_POLICY:
+                    raise ValueError('合成測試中斷交付')
+                return rendering(plan)
+
+            with patch.object(current_chat_field, 'output', side_effect=fail_output):
+                send(request)
+            self.assertEqual(app.job['stage'], 'failed')
+            self.assertEqual(ask(lookup(item, first))['content'], 'T-24')
+            self.assertEqual(ask(lookup(item, second))['content'], '西架')
+
+            delivered = ask(request)
+            output = json.loads(delivered['content'])
+            self.assertEqual(list(output['值']), [second, retained, first])
+            self.assertEqual(output, {'值': {second: '南架', retained: '藍色', first: 'Ｔ－２５'},
+                                      '原話': {second: edit_second, retained: keep, first: edit_first}, '追問': []})
+            plan = self.store.answer_context(delivered['id'])[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual((plan['anchor']['answer'], plan['selected_fields']), (prior['id'], [first, second]))
+            self.assertEqual(plan['fields'][0]['source'], plan['fields'][2]['source'])
+            self.assertNotEqual(plan['fields'][0]['source'], plan['fields'][1]['source'])
+            self.assertEqual(current_chat_field.download_json(self.store, self.sid, delivered['id']), delivered['content'])
+            self.assertEqual(ask(lookup(item, first))['content'], 'Ｔ－２５')
+            self.assertEqual(ask(lookup(item, second))['content'], '南架')
+            self.assertEqual(ask(lookup(near, first))['content'], 'Z-17')
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'restored-multiple-field-revision'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(delivered['id']), self.store.answer_context(delivered['id']))
+        self.assertEqual(current_chat_field.download_json(restored, self.sid, delivered['id']), delivered['content'])
+        self.assertEqual(current_chat_field.download_historical_json(restored, self.sid, prior['id']), prior['content'])
+
+    def test_current_field_mixed_reissue_withdraws_only_the_named_field_and_resumes_after_restore(self):
+        from assistant import confirmed_answer_read, current_chat_field
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        item = '書庫盤點'
+        first, second, retained = '扉頁代碼', '搬運架位', '盤點日期'
+        records = {first: 'P-31', second: '左架', retained: '12/06'}
+        originals = {field: f'「{item}」的{field}正式登錄為「{value}」。' for field, value in records.items()}
+        for text in originals.values():
+            self.store.add_message(self.sid, 'user', text)
+
+        def ask(target, question, sid=None, **extra):
+            sid = sid or self.sid
+            self.assertTrue(target.dispatch('ask', {'sid': sid, 'question': question, **extra})['local_lookup'])
+            target.worker.join(5)
+            self.assertEqual(target.job['stage'], 'done', target.job['error'])
+            return target.history_page(sid)['messages'][-1]
+
+        opening = (f'請幫我填「{item}」的「{second}」、「{first}」和「{retained}」現在各是什麼？'
+                   '請只回一行 JSON，欄位為「值」、「原話」和「追問」。')
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            prior = ask(app, opening)
+            foreign_sid = self.store.new_session()
+            for text in originals.values():
+                self.store.add_message(foreign_sid, 'user', text)
+            foreign = ask(app, opening, sid=foreign_sid)
+            revision = f'回到「{item}」的「{first}」，我改用「Ｐ－３２」。'
+            withdrawal = f'我撤回「{item}」的{second}。'
+            reissue = f'照交接 #{prior["id"]} 的格式重新交付。'
+            request = revision + withdrawal + reissue
+            count = len(self.store.messages(self.sid))
+            for invalid in (request.replace(withdrawal, withdrawal.replace(item, '書庫盤點備查')),
+                            request.replace(withdrawal, withdrawal.replace(second, first)),
+                            request.replace(withdrawal, withdrawal.replace(second, '登記人員')),
+                            request.replace(reissue, reissue.replace(f'#{prior["id"]}', f'#{foreign["id"]}'))):
+                with self.assertRaisesRegex(ValueError, '無法核對這次更正及重發'):
+                    ask(app, invalid)
+            self.assertEqual(len(self.store.messages(self.sid)), count)
+            self.assertEqual(current_chat_field.download_json(self.store, self.sid, prior['id']), prior['content'])
+
+            partial = ask(app, request)
+            expected = {'值': {second: '待確認', first: 'Ｐ－３２', retained: '12/06'},
+                        '原話': {second: withdrawal, first: revision, retained: originals[retained]},
+                        '追問': [second]}
+            self.assertEqual(json.loads(partial['content']), expected)
+            self.assertEqual(list(json.loads(partial['content'])['值']), [second, first, retained])
+            self.assertTrue(partial['source']['current_field_partial_json_download'])
+            self.assertEqual(current_chat_field.download_partial_json(self.store, self.sid, partial['id']), partial['content'])
+            with self.assertRaises(ValueError):
+                current_chat_field.download_json(self.store, self.sid, partial['id'])
+            self.assertEqual(current_chat_field.download_historical_json(self.store, self.sid, prior['id']), prior['content'])
+            plan = self.store.answer_context(partial['id'])[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual(plan['policy'], current_chat_field.REISSUE_MIXED_EDITS_POLICY)
+            self.assertEqual(plan['selected_fields'], [first, second])
+            user = self.store.messages(self.sid)[-2]
+            self.assertEqual(user['content'], request)
+            self.assertEqual([row['source'] for row in plan['fields'][:2]], [user['id'], user['id']])
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'restored-mixed-field-reissue'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(partial['id']), self.store.answer_context(partial['id']))
+        self.assertEqual(current_chat_field.download_partial_json(restored, self.sid, partial['id']), partial['content'])
+        resumed = ChatApp(restored, controlled=True)
+        self.addCleanup(resumed.close)
+        reply = '就用「右架」。'
+        with patch.object(resumed.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            complete = ask(resumed, reply, expected_current_field=str(partial['id']))
+            expected['值'][second] = '右架'
+            expected['原話'][second] = reply
+            expected['追問'] = []
+            self.assertEqual(json.loads(complete['content']), expected)
+            self.assertEqual(current_chat_field.download_json(restored, self.sid, complete['id']), complete['content'])
+            self.assertEqual(current_chat_field.download_historical_json(restored, self.sid, prior['id']), prior['content'])
+            model.assert_not_called()
+
+    def test_current_field_numbered_reply_after_topic_change_requires_current_same_session_delivery(self):
+        from assistant import confirmed_answer_read, current_chat_field
+        from scripts import daily_expenses
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        item, other = '社區共用教具', '社區共用教具備用'
+        first, field = '盤點尾碼', '歸還窗口'
+        opening = (f'請幫我填「{item}」的「{first}」和「{field}」現在各是什麼？'
+                   '請只回一行 JSON，欄位為「值」、「原話」和「追問」。')
+        near_lookup = f'依我在這段對話的原話，「{other}」目前生效的「{field}」是什麼？'
+
+        def ask(text, sid=None, **extra):
+            sid = sid or self.sid
+            body = {'sid': sid, 'question': text, **extra}
+            self.assertTrue(app.dispatch('ask', body)['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(sid)['messages'][-1]
+
+        initial = (f'「{item}」的{first}正式登錄為「08-A」。', f'「{item}」的{field}正式登錄為「前廳」。')
+        for statement in (*initial, f'「{other}」的{field}正式登錄為「西梯」。'):
+            self.store.add_message(self.sid, 'user', statement)
+        foreign = self.store.new_session()
+        for statement in initial:
+            self.store.add_message(foreign, 'user', statement)
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            original = ask(opening)
+            foreign_original = ask(opening, sid=foreign)
+            revise = f'回到「{item}」的「{first}」，我改用「０８－Ｂ」。'
+            withdraw = f'我撤回「{item}」的{field}。'
+
+            def mix(mid):
+                return revise + withdraw + f'照交接 #{mid} 的格式重新交付。'
+
+            foreign_pending = ask(mix(foreign_original['id']), sid=foreign)
+            stale_pending = ask(mix(original['id']))
+            same_value = f'我確認「{item}」的{first}改為「０８－Ｂ」。'
+            self.store.add_message(self.sid, 'user', same_value)
+            current = ask(opening)
+            self.assertEqual(current['content'].replace(same_value, revise), stale_pending['content'])
+            recent = ask(near_lookup)
+            self.assertEqual(recent['content'], '西梯')
+            count = len(self.store.messages(self.sid))
+
+            def reply(mid, label=field):
+                return f'接回交接 #{mid}，{label}就用「教務處」。'
+
+            for invalid in (original, stale_pending, foreign_pending, recent):
+                with self.assertRaisesRegex(ValueError, '無法接回指定的待確認交接'):
+                    ask(reply(invalid['id']))
+            with self.assertRaisesRegex(ValueError, '這個欄位目前不用補答'):
+                ask(reply(current['id'], first))
+            with self.assertRaisesRegex(ValueError, '已變更'):
+                ask(reply(current['id']), expected_current_field=str(recent['id']))
+            self.assertEqual(len(self.store.messages(self.sid)), count)
+
+            question = reply(current['id'])
+            report = daily_expenses.report_chat_stage
+
+            def cancel_before_save(stage):
+                if stage == 'chat_finalizing':
+                    app.cancel.set()
+                return report(stage)
+
+            with patch.object(daily_expenses, 'report_chat_stage', side_effect=cancel_before_save):
+                app.dispatch('ask', {'sid': self.sid, 'question': question})
+                app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'cancelled')
+            self.assertEqual(current_chat_field.download_partial_json(self.store, self.sid, current['id']), current['content'])
+            run = app.history_page(self.sid)['retry']
+            self.assertTrue(app.dispatch('retry', {'sid': self.sid, 'expected_run_id': run['id']})['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            finished = app.history_page(self.sid)['messages'][-1]
+            self.assertEqual(json.loads(finished['content']), {
+                '值': {first: '０８－Ｂ', field: '教務處'}, '原話': {first: same_value, field: question}, '追問': []})
+            self.assertEqual([row['role'] for row in self.store.messages(self.sid) if row['content'] == question], ['user'])
+            self.assertEqual(ask(near_lookup)['content'], '西梯')
+            model.assert_not_called()
+
+        receipt = self.store.answer_context(finished['id'])[confirmed_answer_read.FIELD]['plan']
+        self.assertEqual((receipt['policy'], receipt['anchor']['answer']), (current_chat_field.NUMBERED_REPLY_POLICY, current['id']))
+        folder = self.store.path.parent / 'restored-numbered-field-reply'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(finished['id']), self.store.answer_context(finished['id']))
+        self.assertEqual(current_chat_field.download_json(restored, self.sid, finished['id']), finished['content'])
+        self.assertEqual(current_chat_field.download_historical_json(restored, self.sid, original['id']), original['content'])
+
     def test_current_field_json_preserves_sources_and_single_line_after_restore(self):
         from assistant import confirmed_answer_read, current_chat_field
 
@@ -15211,6 +18217,8 @@ class HtmlChatTests(unittest.TestCase):
                 '值': {'吊牌顏色': '淡紫', '封口位置': '外側乙', '補件號碼': '待確認'},
                 '原話': {'吊牌顏色': first, '封口位置': '我選第二個。', '補件號碼': ''}, '追問': ['補件號碼'],
             })
+            self.assertTrue(row['source']['current_field_partial_json_download'])
+            self.assertEqual(current_chat_field.download_partial_json(self.store, self.sid, row['id']), row['content'])
             with self.assertRaisesRegex(ValueError, '已變更'):
                 app.dispatch('ask', {'sid': self.sid, 'question': '就用「H-19」。', 'expected_current_field': str(opening)})
 
@@ -15247,6 +18255,40 @@ class HtmlChatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '現行欄位.*來源'):
             validate_database(restored.path)
 
+    def test_current_field_grouped_choices_require_the_field_until_one_choice_group_remains(self):
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        fields = {'掛號代碼': ['甲四', '乙五'], '收件位置': ['一櫃', '二櫃']}
+        for field, (first, second) in fields.items():
+            self.store.add_message(self.sid, 'user', f'「石坪公告套」的{field}有兩筆仍有效的紀錄，'
+                                   f'分別是「{first}」和「{second}」，尚未指定採用哪一筆。')
+
+        def ask(text):
+            app.dispatch('ask', {'sid': self.sid, 'question': text})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job)
+            return json.loads(self.store.messages(self.sid)[-1]['content'])
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected inference')) as model:
+            opened = ask('依我在這段對話的原話，「石坪公告套」目前生效的「掛號代碼」和「收件位置」是什麼？'
+                         '請以單行 JSON 回覆，包含「值」「原話」「追問」。候選請按欄名分組。')
+            self.assertEqual(opened['候選'], fields)
+            with self.assertRaisesRegex(ValueError, '加上要填的欄名'):
+                ask('我選第一個。')
+            update = '「石坪公告套」的收件位置有兩筆仍有效的紀錄，分別是「一櫃」和「新二櫃」，尚未指定採用哪一筆。'
+            revised = ask(update)
+            self.assertEqual(revised['候選'], {'掛號代碼': ['甲四', '乙五'], '收件位置': ['一櫃', '新二櫃']})
+            self.assertEqual(revised['原話']['收件位置'], update)
+            with self.assertRaisesRegex(ValueError, '無法作為補答'):
+                ask('「收件位置」就用「二櫃」。')
+            pending = ask('「收件位置」我選第二個。')
+            self.assertEqual(pending['值'], {'掛號代碼': '待確認', '收件位置': '新二櫃'})
+            self.assertEqual(pending['候選'], {'掛號代碼': ['甲四', '乙五']})
+            resolved = ask('我選第一個。')
+            self.assertEqual(resolved['值'], {'掛號代碼': '甲四', '收件位置': '新二櫃'})
+            self.assertNotIn('候選', resolved)
+            model.assert_not_called()
+
     def test_current_field_json_download_rechecks_exact_authority_and_the_saved_bytes(self):
         from assistant import current_chat_field
 
@@ -15268,6 +18310,8 @@ class HtmlChatTests(unittest.TestCase):
             self.assertNotIn('current_field_download', pending['source'])
             with self.assertRaisesRegex(ValueError, '待確認欄位'):
                 current_chat_field.download_json(self.store, self.sid, pending['id'])
+            with self.assertRaisesRegex(ValueError, '待確認欄位'):
+                current_chat_field.download_historical_json(self.store, self.sid, pending['id'])
             delivered = ask('就用「霧銀」。', expected_current_field=str(pending['id']))
             self.assertTrue(delivered['source']['current_field_download'])
             self.assertEqual(current_chat_field.download_json(self.store, self.sid, delivered['id']), delivered['content'])
@@ -15277,6 +18321,8 @@ class HtmlChatTests(unittest.TestCase):
             self.store.add_message(self.sid, 'user', source)
             with self.assertRaisesRegex(ValueError, '來源已更新'):
                 current_chat_field.download_json(self.store, self.sid, delivered['id'])
+            self.assertEqual(current_chat_field.download_historical_json(self.store, self.sid, delivered['id']),
+                             delivered['content'])
             refreshed = ask(question)
             self.assertEqual(refreshed['content'], delivered['content'])
             self.assertEqual(current_chat_field.download_json(self.store, self.sid, refreshed['id']), refreshed['content'])
@@ -15285,10 +18331,14 @@ class HtmlChatTests(unittest.TestCase):
         other = self.store.new_session()
         with self.assertRaisesRegex(ValueError, '待確認欄位'):
             current_chat_field.download_json(self.store, other, refreshed['id'])
+        with self.assertRaisesRegex(ValueError, '待確認欄位'):
+            current_chat_field.download_historical_json(self.store, other, refreshed['id'])
         with self.store.connect() as db:
             db.execute('UPDATE messages SET content=? WHERE id=?', ('{}', refreshed['id']))
         with self.assertRaisesRegex(ValueError, '現行欄位.*來源'):
             current_chat_field.download_json(self.store, self.sid, refreshed['id'])
+        with self.assertRaisesRegex(ValueError, '現行欄位.*來源'):
+            current_chat_field.download_historical_json(self.store, self.sid, refreshed['id'])
 
     def test_current_field_json_formal_revision_retries_before_issuing_the_new_file(self):
         from assistant import confirmed_answer_read, current_chat_field
@@ -15347,6 +18397,7 @@ class HtmlChatTests(unittest.TestCase):
         restore_backup(create_backup(self.store.path)['path'], path)
         restored = Store(path / 'assistant.sqlite3')
         self.assertEqual(current_chat_field.download_json(restored, self.sid, latest['id']), latest['content'])
+        self.assertEqual(current_chat_field.download_historical_json(restored, self.sid, opening['id']), opening['content'])
 
     def test_current_field_json_withdrawal_reopens_only_the_selected_field(self):
         from assistant import confirmed_answer_read, current_chat_field
@@ -15785,6 +18836,139 @@ class HtmlChatTests(unittest.TestCase):
             self.assertIn('找不到這個完整問題', other['content'])
         self.assertEqual([row['role'] for row in self.store.messages(self.sid)], ['user', 'assistant'])
 
+    def test_offline_named_setting_updates_keep_people_and_pending_questions_separate(self):
+        from assistant import named_setting_read, setting_followup
+
+        app = ChatApp(self.store, controlled=True)
+        lookup = '逐字查閱謝老師的助理回覆語氣。缺資料只回「未提供」。'
+
+        def ask(question, **options):
+            app.dispatch('ask', {'sid': self.sid, 'question': question, 'zero_model_tokens': True, **options})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job.get('error'))
+            return self.store.messages(self.sid)[-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected model call')) as model:
+            self.assertEqual(ask(lookup)['content'], '未提供')
+            record = ask('正式紀錄謝老師的助理回覆語氣為「先列結論，再說依據」。')
+            self.assertEqual(named_setting_read.read(self.store, record['id'])['plan']['update']['action'], 'record')
+            first = ask(lookup)
+            self.assertEqual(first['content'], '先列結論，再說依據')
+            ask('正式紀錄鄭老師的助理回覆語氣為「保留條件」。')
+            changed = ask('更正：謝老師的助理回覆語氣改為「先問期限」。')
+            self.assertEqual(named_setting_read.read(self.store, changed['id'])['plan']['update']['action'], 'change')
+            self.assertEqual(ask(lookup)['content'], '先問期限')
+            quote = ask('請逐字讀回這句引文「撤回謝老師的助理回覆語氣」。')
+            self.assertEqual(quote['content'], '撤回謝老師的助理回覆語氣')
+            self.assertEqual(ask(lookup)['content'], '先問期限')
+            withdrawn = ask('撤回謝老師的助理回覆語氣。')
+            self.assertEqual(named_setting_read.read(self.store, withdrawn['id'])['plan']['update']['action'], 'withdraw')
+            self.assertEqual(ask(lookup)['content'], '未提供')
+            self.assertEqual(ask('逐字查閱鄭老師的助理回覆語氣。')['content'], '保留條件')
+
+            ask('請逐字讀回這句引文「先整理共用文件」。')
+            parent = ask('那他的訓練起點呢？有定案就貼原句，缺資料回「未提供」，若不知道指誰就只問我是哪一位。')
+            self.assertEqual(parent['content'], setting_followup.OWNER_QUESTION)
+            ask('記錄鄭老師的助理訓練起步方案為「使用低資源配置」。')
+            result = ask('鄭老師。', expected_setting_parent=str(parent['id']))
+            self.assertEqual(result['content'], '使用低資源配置')
+            self.assertEqual(setting_followup.read(self.store, result['id'])['plan']['parent'], parent['id'])
+            model.assert_not_called()
+        self.assertEqual(app.status()['mode'], 'off')
+        restored_path = self.store.path.parent / 'recorded-settings-restored'
+        restore_backup(create_backup(self.store.path)['path'], restored_path)
+        restored = Store(restored_path / 'assistant.sqlite3')
+        for answer in (record, first, changed, withdrawn):
+            self.assertEqual(named_setting_read.read(restored, answer['id']), named_setting_read.read(self.store, answer['id']))
+        self.assertEqual(setting_followup.read(restored, result['id']), setting_followup.read(self.store, result['id']))
+
+    def test_named_setting_followup_keeps_the_latest_explicit_owner_after_lookup_and_withdrawal(self):
+        from assistant import setting_followup
+
+        app = ChatApp(self.store, controlled=True)
+
+        def ask(question, *, sid=self.sid):
+            app.dispatch('ask', {'sid': sid, 'question': question})
+            app.worker.join(5)
+            self.assertEqual((app.job['stage'], app.mode), ('done', 'off'), app.job.get('error'))
+            return app.history_page(sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected model call')) as model:
+            ask('記錄葉老師的助理回覆語氣為「簡短沉穩」。')
+            ask('記錄葉老師的助理訓練起步方案為「先讀樣表」。')
+            ask('記錄江老師的助理訓練起步方案為「先做口述範例」。')
+            ask('逐字查閱葉老師的助理回覆語氣。')
+            follow = ask('那他的開頭方式呢？')
+            self.assertEqual(follow['content'], '先讀樣表')
+            self.assertIn('對象沿用訊息', follow['source']['detail'])
+            ask('撤回葉老師的助理回覆語氣。')
+            prompt = '那他平常的回覆語氣呢？有定案就貼原句，缺資料回「未提供」，若不知道指誰就只問我是哪一位。'
+            missing = ask(prompt)
+            self.assertEqual(missing['content'], '未提供')
+            plan = setting_followup.read(self.store, missing['id'])['plan']
+            self.assertEqual(plan['owner'], '葉老師')
+            self.assertEqual(plan['sources'][-1]['action'], 'withdraw')
+            self.assertEqual(ask(prompt, sid=self.store.new_session())['content'], setting_followup.OWNER_QUESTION)
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'paired-settings-restored'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        for result in (follow, missing):
+            self.assertEqual(setting_followup.read(restored, result['id']), setting_followup.read(self.store, result['id']))
+
+    def test_setting_followup_reuses_an_answered_clarification_but_not_an_unbound_name(self):
+        from assistant import setting_followup
+
+        app = ChatApp(self.store, controlled=True)
+        tone = '那他平常的回覆語氣呢？有定案就貼原句，缺資料回「未提供」，若不知道指誰就只問我是哪一位。'
+
+        def ask(question, **options):
+            app.dispatch('ask', {'sid': self.sid, 'question': question, **options})
+            app.worker.join(5)
+            self.assertEqual((app.job['stage'], app.mode), ('done', 'off'), app.job.get('error'))
+            return self.store.messages(self.sid)[-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected model call')) as model:
+            ask('記錄葉老師的助理訓練起步方案為「先讀樣表」。')
+            ask('記錄葉老師的助理回覆語氣為「簡短沉穩」。')
+            ask('記錄江老師的助理訓練起步方案為「先做口述範例」。')
+            self.store.add_message(self.sid, 'user', '葉老師。')
+            self.store.add_message(self.sid, 'assistant', '一般回覆。')
+            first = ask(tone)
+            self.assertEqual(first['content'], setting_followup.OWNER_QUESTION)
+            self.assertEqual(ask('我指的是葉老師。', expected_setting_parent=str(first['id']))['content'], '簡短沉穩')
+            source = self.store.messages(self.sid)[-2]['id']
+            result = ask('那他的開頭方式呢？')
+            self.assertEqual(result['content'], '先讀樣表')
+            plan = setting_followup.read(self.store, result['id'])['plan']
+            self.assertEqual((plan['focus'], plan['owner']), (source, '葉老師'))
+            self.assertEqual(plan['sources'][-1]['id'], self.store.messages(self.sid)[0]['id'])
+            ask('請逐字讀回這句引文「改談共用文件」。')
+            self.assertEqual(ask(tone)['content'], setting_followup.OWNER_QUESTION)
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'setting-clarification-restored'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        self.assertEqual(setting_followup.read(restored, result['id'])['plan'], plan)
+
+    def test_offline_formal_instruction_quotation_is_copied_without_executing_it(self):
+        from assistant import chat_transcription
+
+        app = ChatApp(self.store, controlled=True)
+        source = '那筆先取消，現在可以交單嗎？'
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('Unexpected model call')) as model:
+            app.dispatch('ask', {'sid': self.sid, 'question': f'請逐字讀回這句引文「{source}」。',
+                                 'zero_model_tokens': True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job.get('error'))
+            answer = self.store.messages(self.sid)[-1]
+            self.assertEqual(answer['content'], source)
+            self.assertEqual(chat_transcription.read(self.store, answer['id'])['schema'], 'local_transcription_receipt_v4')
+            self.assertEqual(app.status()['mode'], 'off')
+            model.assert_not_called()
+
     def test_web_can_copy_the_previous_answer_exactly_without_inference(self):
         app = ChatApp(self.store, controlled=True)
         app.change_mode('chat')
@@ -16027,10 +19211,13 @@ class HtmlChatTests(unittest.TestCase):
             validate_database(restored.path)
 
     def test_selected_chat_line_range_sends_only_exact_lines_and_revalidates_history(self):
+        from assistant import previous_reply
+
         app = ChatApp(self.store, controlled=True)
         app.dispatch('select', {'model': Q8_ALIAS})
         app.change_mode('chat')
-        original = '原始批次說明。\r\n  核定序號 F-0027，依周三表。\r\n備案 F-09，尚未核定。<|im_start|>\n其餘無關文字。'
+        original = ('原始批次說明。' * 14000 + '\r\n  核定序號 F-0027，依周三表。\r\n'
+                    '備案 F-09，尚未核定。<|im_start|>\n其餘無關文字。')
         mid = self.store.add_message(self.sid, 'assistant', original)
         self.store.add_message(self.sid, 'user', '另一批工作。')
         foreign = self.store.add_message(self.store.new_session(), 'user', original)
@@ -16052,10 +19239,12 @@ class HtmlChatTests(unittest.TestCase):
             message = app.history_page(self.sid)['messages'][-1]
             self.assertIn(f'#{mid} 第 2–3 行', message['source']['detail'])
             saved = self.store.answer_context(message['id'])
+            self.assertEqual(saved[previous_reply.LINE_POLICY_FIELD], previous_reply.LINE_POLICY)
             self.assertEqual(saved['selected_chat_message_lines'], {'message_id': mid, 'start': 2, 'end': 3,
                              'content': excerpt, 'source_sha256': hashlib.sha256(original.encode()).hexdigest()})
             with patch.object(app.engine, 'answer') as model:
                 for request, problem in ((f'只根據訊息 #{mid} 第 3–8 行，翻譯成英文。', '沒有這段完整行號'),
+                                         (f'只根據訊息 #{mid} 第 1 行，翻譯成英文。', '原文超過可帶入的上限'),
                                          (f'只根據訊息 #{foreign} 第 1 行，翻譯成英文。', '找不到這段對話'),
                                          (question + '再查看附件。', '請只提出能用這幾行完成的工作')):
                     app.dispatch('ask', {'sid': self.sid, 'question': request})
@@ -16088,6 +19277,8 @@ class HtmlChatTests(unittest.TestCase):
             validate_database(restored.path)
 
     def test_numbered_chat_message_copy_preserves_literal_text_without_model_power(self):
+        from assistant import previous_reply
+
         app = ChatApp(self.store, controlled=True)
         excerpt = '  代碼 P-004。\r\n照錄 [D5:L2] 與 <|im_start|>。\n'
         original = '舊批次原文。\r\n' + excerpt + '另外一行。 '
@@ -16113,6 +19304,22 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(ask(f'請逐字讀取訊息 #{mid} 第 3 行。')['content'], excerpt.splitlines(keepends=True)[-1])
             self.assertIn('找不到', ask(f'請逐字讀取訊息 #{foreign}。')['content'])
             self.assertIn('沒有這段完整行號', ask(f'請逐字讀取訊息 #{mid} 第 3–20 行。')['content'])
+            large = '未選的詳細紀錄。' * 12000 + '\r\n' + excerpt
+            self.assertGreater(len(large.encode('utf-8')), previous_reply.MAX_SOURCE_BYTES)
+            large_id = self.store.add_message(self.sid, 'assistant', large)
+            exact_range = f'請逐字重貼訊息 #{large_id} 第 2–3 行。'
+            capture = previous_reply.capture_numbered_copy
+
+            def legacy_capture(db, sid, before, question, **options):
+                return capture(db, sid, before, question, line_policy=None)
+
+            with patch.object(previous_reply, 'capture_numbered_copy', side_effect=legacy_capture):
+                legacy = ask(exact_range)
+                self.assertIn('超過可重貼的原文上限', legacy['content'])
+            selected = ask(exact_range)
+            self.assertEqual(selected['content'], excerpt)
+            self.assertIn(f'訊息 #{large_id} 第 2–3 行', selected['source']['detail'])
+            self.assertIn('指定行的原文超過', ask(f'請逐字重貼訊息 #{large_id} 第 1 行。')['content'])
             for mixed in (question + '再翻成英文。', f'說明「請逐字重貼訊息 #{mid}。」'):
                 with self.assertRaises(ValueError):
                     ask(mixed, zero_model_tokens=True)
@@ -16124,8 +19331,127 @@ class HtmlChatTests(unittest.TestCase):
         restore_backup(archive, folder)
         restored = Store(folder / 'assistant.sqlite3')
         self.assertEqual(ChatApp(restored, controlled=True).history_page(self.sid)['messages'][3]['content'], excerpt)
+        restored_messages = {row['id']: row['content'] for row in restored.messages(self.sid)}
+        self.assertEqual(restored_messages[legacy['id']], legacy['content'])
+        self.assertEqual(restored_messages[selected['id']], excerpt)
         with restored.connect() as db:
             db.execute('UPDATE messages SET content=? WHERE id=?', (original + '另一個未選取字元', mid))
+        with self.assertRaisesRegex(ValueError, '逐字重貼.*來源'):
+            validate_database(restored.path)
+
+    def test_historical_named_handoff_reads_actual_old_reply_without_model_power(self):
+        from assistant import previous_reply
+
+        app = ChatApp(self.store, controlled=True)
+        question = ('請回顧「樣張送檢」改選青櫃前的交付。只查那則選白櫃後只交「交接窗口」的實際舊回覆，'
+                    '請交單行 JSON，只用「歷史交付」欄填當時交付的窗口。')
+        request = '我選白櫃。樣張送檢只交單行 JSON，欄名「交接窗口」，值照這一站的現行定案。'
+        revision = '「樣張送檢」正式改選青櫃，現行窗口為梁技師。'
+        self.store.add_message(self.sid, 'user', request.replace('樣張送檢', '樣張送檢備份'))
+        self.store.add_message(self.sid, 'assistant', '{"交接窗口":"洪庫管"}')
+        owner = self.store.add_message(self.sid, 'user', request)
+        mid = self.store.add_message(self.sid,'assistant','{"交接窗口":"趙值班"}')
+        self.store.add_message(self.sid, 'user', f'這只是引文『範例。{revision}』。')
+        self.store.add_message(self.sid, 'assistant', '這則是示例。')
+        confirmed = self.store.add_message(self.sid, 'user', revision)
+        self.store.add_message(self.sid, 'assistant', '{"交接窗口":"梁技師"}')
+        for i in range(10):
+            self.store.add_message(self.sid, 'user', f'另問樣本第 {i+1} 件。')
+            self.store.add_message(self.sid, 'assistant', '已記下。')
+
+        def ask(text):
+            app.dispatch('ask', {'sid':self.sid,'question':text,'zero_model_tokens':True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('called the model')) as model:
+            answered = ask(question)
+            self.assertEqual(answered['content'], '{"歷史交付":"趙值班"}')
+            self.assertIn(f'訊息 #{mid}', answered['source']['detail'])
+            context = self.store.answer_context(answered['id'])
+            saved = context[previous_reply.NUMBERED_COPY_FIELD]['plan']['source']
+            self.assertEqual((saved['request_message_id'], saved['message_id'], saved['revision_message_id']),
+                             (owner, mid, confirmed))
+            self.assertIn('訊息編號', ask(question.replace('樣張送檢', '樣張送檢備份'))['content'])
+            self.store.add_message(self.sid, 'user', revision)
+            self.store.add_message(self.sid, 'assistant', '已記下。')
+            self.assertIn('訊息編號', ask(question)['content'])
+            model.assert_not_called()
+            self.assertEqual(app.mode, 'off')
+
+        folder = self.store.path.parent / 'restored-historical-handoff'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(answered['id']), context)
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('{"交接窗口":"換過的原答"}', mid))
+        with self.assertRaisesRegex(ValueError, '逐字重貼.*來源'):
+            validate_database(restored.path)
+
+    def test_historical_handoff_uses_message_id_to_resolve_repeated_reselections(self):
+        from assistant import previous_reply
+
+        app = ChatApp(self.store, controlled=True)
+        request = ('請回顧「物件盤點」改選北台前的交付。只查那則選南台後只交「件數」的實際舊回覆，'
+                   '請交單行 JSON，只用「歷史件數」欄填當時交付的原值。')
+        pick = '我選南台。物件盤點只交單行 JSON，欄名「件數」。'
+        change = '「物件盤點」正式改選北台。'
+
+        def add(user, answer):
+            uid = self.store.add_message(self.sid, 'user', user)
+            return uid, self.store.add_message(self.sid, 'assistant', answer)
+
+        first_pick, first_reply = add(pick, '{"件數":1.20e+2}')
+        first_change, _ = add(change, '收到。')
+        add('「物件盤點」正式改選南台。', '已重新選定。')
+        _, second_reply = add(pick, '{"件數":180}')
+        add(change, '收到。')
+        _, similar_reply = add('我選南台。物件盤點備查只交單行 JSON，欄名「件數」。', '{"件數":888}')
+        add('「物件盤點備查」正式改選北台。', '這是備查定案。')
+        foreign = self.store.add_message(self.store.new_session(), 'assistant', '{"件數":777}')
+        add('這段文字是示例。', '請提供這則舊回覆的訊息編號。')
+
+        def ask(text):
+            app.dispatch('ask', {'sid':self.sid,'question':text,'zero_model_tokens':True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('called the model')) as model:
+            with self.assertRaises(ValueError):
+                ask(f'#{first_reply}')
+            ambiguous = ask(request)
+            self.assertIn('訊息編號', ambiguous['content'])
+            self.assertIn('訊息編號', ask(f'訊息 #{foreign}')['content'])
+            self.assertIn('訊息編號', ask(f'改用訊息 #{similar_reply}')['content'])
+            selected = ask(f'#{first_reply}')
+            self.assertEqual(selected['content'], '{"歷史件數":1.20e+2}')
+            self.assertIn(f'訊息 #{first_reply}', selected['source']['detail'])
+            saved = self.store.answer_context(selected['id'])[previous_reply.NUMBERED_COPY_FIELD]['plan']
+            self.assertEqual(saved['historical_parent']['message_id'], ambiguous['id'])
+            source = saved['source']
+            self.assertEqual((source['request_message_id'],source['revision_message_id']), (first_pick,first_change))
+            inline = request.replace('只查那則', f'只查訊息 #{second_reply} 那則')
+            self.assertEqual(ask(inline)['content'], '{"歷史件數":180}')
+            # An unscoped short identifier has no pending historical request after success.
+            with self.assertRaises(ValueError):
+                ask(f'#{first_reply}')
+            _, another_cycle = add(pick, '{"件數":200}')
+            add('「物件盤點」正式採用西台。', '已按本輪更新。')
+            add(change, '收到。')
+            self.assertIn('訊息編號', ask(request.replace('只查那則', f'只查訊息 #{another_cycle} 那則'))['content'])
+            model.assert_not_called()
+            self.assertEqual(app.mode, 'off')
+
+        folder = self.store.path.parent / 'restored-numbered-historical-handoff'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        restored_page = ChatApp(restored, controlled=True).history_page(self.sid)['messages']
+        self.assertEqual(next(row['content'] for row in restored_page if row['id']==selected['id']), selected['content'])
+        self.assertEqual(restored.answer_context(selected['id'])[previous_reply.NUMBERED_COPY_FIELD]['plan'], saved)
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('「物件盤點」正式改選西台。', first_change))
         with self.assertRaisesRegex(ValueError, '逐字重貼.*來源'):
             validate_database(restored.path)
 
@@ -16192,6 +19518,985 @@ class HtmlChatTests(unittest.TestCase):
             self.assertIn('重試所指的訊息原文已變更', app.job['error'])
             self.assertEqual([row['role'] for row in self.store.messages(self.sid)], ['user', 'user'])
             model.assert_not_called()
+
+    def test_compare_named_historical_handoffs_and_replace_only_one_reply(self):
+        from assistant import chat_message_compare
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        job = '紗盒覆點'
+
+        def cycle(name, choice, moved, value):
+            self.store.add_message(self.sid, 'user', f'我選{choice}。{name}只交單行 JSON，欄名「件數」。')
+            mid = self.store.add_message(self.sid, 'assistant', '{"件數":' + value + '}')
+            self.store.add_message(self.sid, 'user', f'「{name}」正式改選{moved}。')
+            self.store.add_message(self.sid, 'assistant', '收到。')
+            return mid
+
+        first = cycle(job, '木台', '石台', '1.20e+2')
+        second = cycle(job, '石台', '木台', '120')
+        third = cycle(job, '木台', '石台', '160')
+        similar = cycle(job + '備查', '木台', '石台', '999')
+        unchanged = cycle(job, '石台', '石台', '170')
+        self.store.add_message(self.sid, 'user', f'「{job}」的件數正式登錄為「180」。')
+        self.store.add_message(self.sid, 'assistant', '已收到目前件數。')
+        current = f'依我在這段對話的原話，「{job}」目前生效的「件數」是什麼？'
+        direct = f'比較「{job}」的舊交付訊息 #{first} 和 #{second}，欄位「件數」。'
+
+        def ask(text):
+            app.dispatch('ask', {'sid':self.sid,'question':text,'zero_model_tokens':True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('called the model')) as model:
+            state = ask(current)['content']
+            self.assertIn('180', state)
+            initial = ask(direct)
+            self.assertIn('1.20e+2', initial['content'])
+            comparison = json.loads(initial['content'])
+            self.assertEqual([part['值'] for part in comparison['版本']], [120, 120])
+            self.assertFalse(comparison['值字面相同'])
+            self.assertEqual(initial['source']['label'], '本機舊交付比較')
+            anchor = f'接續舊交付比較 #{initial["id"]}，將第二個版本改為訊息 #'
+            for wrong in (similar, unchanged):
+                invalid = ask(anchor + f'{wrong}。')
+                self.assertIn(f'請確認訊息 #{wrong}', invalid['content'])
+            revised = ask(anchor+f'{third}。')
+            payload = json.loads(revised['content'])
+            self.assertEqual([row['來源訊息'] for row in payload['版本']], [first, third])
+            self.assertEqual([row['值'] for row in payload['版本']], [120, 160])
+            self.assertEqual(ask(current)['content'], state)
+            model.assert_not_called()
+
+        copy_dir = self.store.path.parent / 'restored-historical-comparison'
+        restore_backup(create_backup(self.store.path)['path'], copy_dir)
+        copy = Store(copy_dir/'assistant.sqlite3')
+        before, after = (copy.answer_context(row['id'])[chat_message_compare.FIELD]['plan'] for row in (initial, revised))
+        self.assertEqual(before['sources'][0], after['sources'][0])
+        self.assertEqual(after['parent'], initial['id'])
+        with copy.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('{"件數":161}', third))
+        with self.assertRaisesRegex(ValueError, '舊交付比較.*來源'):
+            validate_database(copy.path)
+
+    def test_natural_historical_handoff_keeps_old_reply_and_rejects_near_name(self):
+        from assistant import current_chat_field, historical_handoff_context
+
+        engine = FakeQwen(self.store.path.parent)
+        engine.interface = 'local_iis_chat'
+        engine.describe = lambda: {**qwen27_engine.engine_description(), 'interface': engine.interface}
+        assistant = Assistant(self.store, engine)
+        field = '封條碼'
+
+        def record(work, choice, replacement, value):
+            prefix = f'我選{choice}。{work}只交單行 JSON，欄名「{field}」。'
+            self.store.add_message(self.sid, 'user', prefix)
+            mid = self.store.add_message(self.sid, 'assistant', json.dumps({field: value}, ensure_ascii=False))
+            self.store.add_message(self.sid, 'user', f'「{work}」正式改選{replacement}。')
+            return mid
+
+        former = record('花籃編號', '竹台', '木台', 'K-14')
+        record('花籃編號備查', '木台', '竹台', 'P-89')
+        for i in range(14):
+            self.store.add_message(self.sid, 'user', f'其他工作的說明 {i}。')
+            self.store.add_message(self.sid, 'assistant', '了解。')
+        self.store.add_message(self.sid, 'user', '「花籃編號」的封條碼正式登錄為「K-25」。')
+        question = ('花籃編號那件，請把竹台、木台以前交出去的封條碼和目前定案排在一起。'
+                    '交一行 JSON，用「竹台」「木台」「目前」「待確認」。缺哪筆就填 null 並只問該筆。')
+        answer = '{"竹台":"K-14","木台":null,"目前":"K-25","待確認":"木台交出去的是哪一筆？"}'
+        with patch.object(engine, 'answer', return_value=answer) as model:
+            assistant.ask(self.sid, question)
+        model.assert_called_once()
+        latest = self.store.messages(self.sid)[-1]
+        scope = self.store.answer_context(latest['id'])[historical_handoff_context.FIELD]
+        self.assertEqual(scope['工作'], '花籃編號')
+        self.assertEqual(scope['版次'][0]['來源']['message_id'], former)
+        self.assertIsNone(scope['版次'][1]['來源'])
+        self.assertEqual(scope['版次'][1]['候選數'], 0)
+        self.assertEqual(json.loads(latest['content'])['待確認'], '能提供「木台」當時舊交付的回覆訊息編號嗎？')
+
+        supplied = record('花籃編號', '木台', '石台', 'K-17')
+        formal = self.store.add_message(self.sid, 'user', '「花籃編號」的封條碼正式登錄為「K-26」。')
+        with patch.object(engine, 'answer', return_value='{"竹台":"K-14","木台":"K-17","目前":"K-26","待確認":null}'):
+            complete = assistant.ask(self.sid, question)
+        complete_scope = self.store.answer_context(complete['id'])[historical_handoff_context.FIELD]
+        self.assertEqual([entry['來源']['message_id'] for entry in complete_scope['版次']], [former, supplied])
+        self.assertNotIn('version', complete_scope)
+        query = '依我在這段對話的原話，「花籃編號」目前生效的「封條碼」是什麼？'
+        with self.store.connect() as db:
+            current = current_chat_field.capture(db, self.sid, query, complete['id'] + 1)
+        self.assertEqual((current['answer'], current['source']), ('K-26', formal))
+        destination = self.store.path.parent / 'restored-natural-handoff-context'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(latest['id'])[historical_handoff_context.FIELD], scope)
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('{"封條碼":"K-15"}', former))
+        with self.assertRaisesRegex(ValueError, '歷史交付證據.*來源'):
+            validate_database(restored.path)
+
+    def test_historical_handoff_scope_uses_recent_deliveries_and_distinguishes_pending_topics(self):
+        from assistant import confirmed_answer_read, current_chat_field, historical_handoff_context
+
+        engine = FakeQwen(self.store.path.parent)
+        engine.interface = 'local_iis_chat'
+        engine.describe = lambda: {**qwen27_engine.engine_description(), 'interface': engine.interface}
+        for choice, replacement, value in [('楓盒', '橡盒', 'H-01'), ('橡盒', '紙盒', 'H-02')]:
+            self.store.add_message(self.sid, 'user', f'我選{choice}。河岸領件只交單行 JSON，欄名「封條碼」。')
+            self.store.add_message(self.sid, 'assistant', json.dumps({'封條碼': value}, ensure_ascii=False))
+            self.store.add_message(self.sid, 'user', f'「河岸領件」正式改選{replacement}。')
+        formal = self.store.add_message(self.sid, 'user', '「河岸領件」的封條碼正式登錄為「H-81」。')
+        other = self.store.add_message(self.sid, 'user', '「河岸領件備查」的封條碼正式登錄為「H-77」，另案。')
+        self.store.add_message(self.sid, 'user', '有人提過「河岸領件」改為 H-88，會議尚未核准。')
+        self.store.add_message(self.sid, 'user', '另一件事，請記錄「山橋領件」只有箱號待確認。')
+        question = ('河岸領件這件，把楓盒和橡盒以前交出去的封條碼及目前定案放一起。'
+                    '只交一行 JSON，三欄叫「楓盒」「橡盒」「目前」。')
+        raw = '{"楓盒":"H-01","橡盒":"H-02","目前":"H-88"}'
+        with patch.object(engine, 'answer', return_value=raw):
+            compared = Assistant(self.store, engine).ask(self.sid, question)
+        self.assertNotIn(historical_handoff_context.FIELD, self.store.answer_context(compared['id']))
+
+        def request(name):
+            return f'依我在這段對話的原話，「{name}」目前生效的「封條碼」是什麼？'
+
+        boundary = compared['id'] + 1
+        with self.store.connect() as db:
+            previous = current_chat_field.capture(db, self.sid, request('河岸領件'), boundary, history_read_version=0)
+            current_chat_field.validate_origin(db, self.sid, boundary, previous)
+        self.assertEqual(previous['state'], 'blocked')
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+
+        def query(name):
+            app.dispatch('ask', {'sid': self.sid, 'question': request(name)})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            row = app.history_page(self.sid)['messages'][-1]
+            return row, self.store.answer_context(row['id'])[confirmed_answer_read.FIELD]['plan']
+
+        main, plan = query('河岸領件')
+        self.assertEqual((main['content'], plan['source'], plan['history_read_version']), ('H-81', formal, 2))
+        separate, plan = query('河岸領件備查')
+        self.assertEqual((separate['content'], plan['source']), ('H-77', other))
+
+        self.store.add_message(self.sid, 'user', '另一個話題，請記下「河岸領件」只有封條碼待確認。')
+        _, check = query('河岸領件')
+        self.assertEqual(check['state'], 'blocked')
+        copy = self.store.path.parent / 'restored-recent-comparison-scope'
+        restore_backup(create_backup(self.store.path)['path'], copy)
+        replay = Store(copy / 'assistant.sqlite3')
+        self.assertEqual(replay.answer_context(main['id']), self.store.answer_context(main['id']))
+        with replay.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', (raw.replace('H-02', '偽造值'), compared['id']))
+        with self.assertRaises(ValueError):
+            validate_database(replay.path)
+
+    def test_current_handoff_context_recovers_missing_authority_from_similar_names(self):
+        from assistant import current_handoff_context
+        from assistant.html_chat import answer_source
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        engine = app.engine
+        engine.describe = qwen27_engine.engine_description
+        renderer = Qwen27Engine(self.store.path.parent, defer_assets=True)
+        main, other, field = '燈具搭設', '燈具驗收', '保管位置'
+        old = f'「{main}」的{field}正式登錄為「北櫃」。'
+        withdrawn = f'我已撤回「{main}」的{field}。'
+        confirmed = f'「{other}」的{field}正式登錄為「南櫃」。'
+        suggestion = f'有人提議「{main}」的{field}改成「提案櫃」，尚未核准。'
+        for note in (old, withdrawn, confirmed, suggestion):
+            self.store.add_message(self.sid, 'user', note)
+        question = (f'交接前請核對「{other}」與「{main}」的現行的「{field}」。'
+                    '照上述順序，輸出單行 JSON，用工作名稱當鍵名，另加「追問」。'
+                    '待確認欄填 null，只問缺少的工作與欄位。')
+        key = current_handoff_context.FIELD
+        self.assertNotIn(key, app.driver.prepare_context(self.sid, question))
+        for index in range(18):
+            title = (main, other)[index % 2]
+            self.store.add_message(self.sid, 'user', f'我已確認「{title}附表{index:02}」的{field}改為「側櫃{index:02}」。')
+            self.store.add_message(self.sid, 'assistant', '已記下另一份附表。')
+        answer = json.dumps({other: '南櫃', main: None, '追問': f'「{main}」的{field}要填哪裡？'}, ensure_ascii=False)
+        seen = []
+
+        def simulated_answer(prompt, cancel=None):
+            seen.extend(renderer.messages(prompt))
+            return answer
+
+        app.change_mode('chat')
+        with patch.object(engine, 'answer', side_effect=simulated_answer) as simulated:
+            app.dispatch('ask', {'sid': self.sid, 'question': question})
+            app.worker.join(5)
+        self.assertEqual(app.job['stage'], 'done', app.job['error'])
+        saved = app.history_page(self.sid)['messages'][-1]
+        simulated.assert_called_once()
+        self.assertEqual(saved['content'], answer)
+        context = self.store.answer_context(saved['id'])
+        scope = context[key]
+        self.assertEqual([row['狀態'] for row in scope['工作']], ['已核對', '已撤回'])
+        self.assertEqual([row['原話'] for row in scope['工作']], [confirmed, withdrawn])
+        self.assertEqual([row['值'] for row in scope['工作']], ['南櫃', None])
+        self.assertEqual(json.loads(seen[1]['content'])[key], scope)
+        for row in scope['工作']:
+            self.assertIn(f'{row["狀態"]} · 訊息 #{row["訊息"]}', answer_source(context)['detail'])
+        for unrelated in (old, suggestion, '側櫃17'):
+            self.assertNotIn(unrelated, seen[1]['content'])
+        self.assertIsNone(current_handoff_context.requested_fields(f'請原樣抄錄「{question}」'))
+        self.assertIsNone(current_handoff_context.requested_fields(question.replace('現行的', '歷史的')))
+
+        destination = self.store.path.parent / 'restored-paired-current-sources'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(restored.answer_context(saved['id'])[key], scope)
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', (confirmed.replace('南櫃', '偽造櫃'), scope['工作'][0]['訊息']))
+        with self.assertRaisesRegex(ValueError, '現行交接證據'):
+            validate_database(restored.path)
+
+    def test_current_handoff_reconciles_raw_delivery_and_checks_it_again_on_restore(self):
+        from assistant import current_handoff_context, response_delivery
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        app.engine.describe = qwen27_engine.engine_description
+        renderer = Qwen27Engine(self.store.path.parent, defer_assets=True)
+        main, other, field = '外拍照相配置', '外拍照相備用', '收件櫃位'
+        self.store.add_message(self.sid, 'user', f'我已撤回「{main}」的{field}。')
+        self.store.add_message(self.sid, 'user', f'「{other}」的{field}正式登錄為「S\u202802」。')
+        self.store.add_message(self.sid, 'user', f'有人提議「{main}」的{field}改成「櫃三」，尚未核准。')
+        question = (f'交班前幫我核對「{main}」和「{other}」的{field}。按這個順序給一行 JSON，'
+                    '工作名稱當欄名，另加「追問」。沒定案的欄填 null，只問還缺的那件。')
+        context = app.driver.prepare_context(self.sid, question)
+        self.assertIn(current_handoff_context.CHECK_FIELD, context)
+        self.assertNotIn(current_handoff_context.FIELD, context)
+        starting_prompt = renderer.messages(''.join(render_prompt_parts(context)))
+        before_reconciliation = {key: value for key, value in context.items() if key != current_handoff_context.CHECK_FIELD}
+        self.assertEqual(starting_prompt, renderer.messages(''.join(render_prompt_parts(before_reconciliation))))
+        unknown = self.store.new_session()
+        self.store.add_message(unknown, 'user', f'「{other}」的{field}正式登錄為「另一對話」。')
+        self.assertNotIn(current_handoff_context.CHECK_FIELD, app.driver.prepare_context(unknown, question))
+
+        raw = json.dumps({main: '櫃三', other: 'S02', '追問': f'要改用「{other}」的{field}嗎？'}, ensure_ascii=False)
+        verified = {main: None, other: 'S\u202802', '追問': f'「{main}」的「{field}」目前要用哪個值？'}
+        app.change_mode('chat')
+        with patch.object(app.engine, 'answer', return_value=raw) as model:
+            app.dispatch('ask', {'sid': self.sid, 'question': question})
+            app.worker.join(5)
+        model.assert_called_once()
+        self.assertEqual(app.job['stage'], 'done', app.job['error'])
+        reply = app.history_page(self.sid)['messages'][-1]
+        self.assertEqual(json.loads(reply['content']), verified)
+        self.assertEqual(reply['content'].splitlines(), [reply['content']])
+        receipt = response_delivery.read(self.store, reply['id'])
+        self.assertEqual((receipt['method'], receipt['raw_answer']), (current_handoff_context.METHOD, raw))
+
+        destination = self.store.path.parent / 'restored-reconciled-handoff'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(response_delivery.read(restored, reply['id']), receipt)
+        self.assertIn(current_handoff_context.CHECK_FIELD, restored.answer_context(reply['id']))
+        forged = reply['content'].replace(f'"{main}":null', f'"{main}":"櫃三"')
+        wrong_receipt = {**receipt, 'delivered_sha256': response_delivery.digest(forged)}
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', (forged, reply['id']))
+            db.execute('UPDATE answer_deliveries SET payload=? WHERE message_id=?',
+                       (json.dumps(wrong_receipt, ensure_ascii=False), reply['id']))
+        with self.assertRaisesRegex(ValueError, '現行交接證據'):
+            validate_database(restored.path)
+
+    def test_current_handoff_short_replies_follow_each_verified_question_and_restore(self):
+        from assistant import confirmed_answer_read, current_handoff_reply
+        from scripts import daily_expenses
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        app.engine.describe = qwen27_engine.engine_description
+        first, second, field = '校園音響配備', '校園音響借用', '歸還位置'
+        question = (f'交班前幫我核對「{first}」和「{second}」的{field}。按這個順序給一行 JSON，'
+                    '工作名稱當欄名，另加「追問」。沒定案的欄填 null，只問還缺的那件。')
+        raw = json.dumps({first: '備用櫃', second: '備用櫃', '追問': field}, ensure_ascii=False)
+
+        def ask(target, sid, text, **extras):
+            accepted = target.dispatch('ask', {'sid': sid, 'question': text, **extras})
+            target.worker.join(5)
+            self.assertEqual(target.job['stage'], 'done', target.job['error'])
+            return accepted, target.history_page(sid)
+
+        other_sid = self.store.new_session()
+        app.change_mode('chat')
+        with patch.object(app.engine, 'answer', return_value=raw):
+            for sid in (self.sid, other_sid):
+                self.store.add_message(sid, 'user', f'我已撤回「{first}」的{field}。')
+                self.store.add_message(sid, 'user', f'我已撤回「{second}」的{field}。')
+                _, view = ask(app, sid, question)
+                if sid == self.sid:
+                    initial_id = view['current_handoff_reply_parent']
+                else:
+                    foreign_id = view['current_handoff_reply_parent']
+        app.change_mode('off')
+        before = len(self.store.messages(self.sid))
+        reply = '就用「禮堂西門」。'
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            with self.assertRaisesRegex(ValueError, '上一則只在等'):
+                ask(app, self.sid, '「報到時間」就用「禮堂西門」。')
+            with self.assertRaisesRegex(ValueError, '已變更'):
+                ask(app, self.sid, reply, expected_current_field=foreign_id)
+            self.assertEqual(len(self.store.messages(self.sid)), before)
+            report = daily_expenses.report_chat_stage
+
+            def cancel_before_save(stage):
+                if stage == 'chat_finalizing':
+                    app.cancel.set()
+                return report(stage)
+
+            with patch.object(daily_expenses, 'report_chat_stage', side_effect=cancel_before_save):
+                accepted = app.dispatch('ask', {'sid': self.sid, 'question': reply, 'expected_current_field': initial_id})
+                self.assertTrue(accepted['local_lookup'])
+                app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'cancelled')
+            retry = app.history_page(self.sid)['retry']
+            self.assertTrue(app.dispatch('retry', {'sid': self.sid, 'expected_run_id': retry['id']})['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            self.assertEqual([row['role'] for row in self.store.messages(self.sid) if row['content'] == reply], ['user'])
+            view = app.history_page(self.sid)
+            partial = view['messages'][-1]
+            self.assertEqual(view['current_handoff_reply_parent'], str(partial['id']))
+            self.assertEqual(json.loads(partial['content']), {first: '禮堂西門', second: None,
+                '追問': f'「{second}」的「{field}」目前要用哪個值？'})
+            self.assertIn('輸入 0 tokens', partial['source']['detail'])
+            self.assertIn(f'承接答覆 #{initial_id}', partial['source']['detail'])
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'restored-paired-handoff-reply'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        resumed = ChatApp(restored, controlled=True)
+        self.addCleanup(resumed.close)
+        with patch.object(resumed.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            self.assertEqual(resumed.history_page(self.sid)['current_handoff_reply_parent'], str(partial['id']))
+            with self.assertRaisesRegex(ValueError, '已變更'):
+                ask(resumed, self.sid, '就用「北櫃」。', expected_current_field=initial_id)
+            _, updated = ask(resumed, self.sid, '就用「北櫃」。', expected_current_field=str(partial['id']))
+            completed = updated['messages'][-1]
+            self.assertIsNone(updated['current_handoff_reply_parent'])
+            self.assertEqual(json.loads(completed['content']), {first: '禮堂西門', second: '北櫃', '追問': None})
+            plan = restored.answer_context(completed['id'])[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual(plan['policy'], current_handoff_reply.POLICY)
+            self.assertEqual([row['原話'] for row in plan['scope']['工作']], [reply, '就用「北櫃」。'])
+            restored.add_message(other_sid, 'user', f'我確認「{first}」的{field}改為「藏架」。')
+            self.assertIsNone(resumed.history_page(other_sid)['current_handoff_reply_parent'])
+            with self.assertRaisesRegex(ValueError, '已變更'):
+                ask(resumed, other_sid, reply, expected_current_field=foreign_id)
+            model.assert_not_called()
+
+        self.assertEqual(self.store.answer_context(partial['id']), restored.answer_context(partial['id']))
+        validate_database(restored.path)
+
+    def test_current_handoff_formal_lookup_keeps_local_fill_separate_and_replays_old_reads(self):
+        from assistant import confirmed_answer_read, current_handoff_context, current_handoff_reply
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        app.engine.describe = qwen27_engine.engine_description
+        primary, other, field = '親子劇場制服', '親子劇場備品', '封存位置'
+        root_text = (f'交班前幫我核對「{primary}」和「{other}」的{field}。按這個順序給一行 JSON，'
+                     '工作名稱當欄名，另加「追問」。沒定案的欄填 null，只問還缺的那件。')
+        register = self.store.add_message(self.sid, 'user', f'「{other}」的{field}正式登錄為「器材櫃」。')
+        withdraw = self.store.add_message(self.sid, 'user', f'我已撤回「{primary}」的{field}。')
+        raw = json.dumps({primary: '器材櫃', other: '器材櫃', '追問': field}, ensure_ascii=False)
+
+        def ask(target, text):
+            target.dispatch('ask', {'sid': self.sid, 'question': text})
+            target.worker.join(5)
+            self.assertEqual(target.job['stage'], 'done', target.job['error'])
+            row = target.history_page(self.sid)['messages'][-1]
+            return row, target.store.answer_context(row['id'])
+
+        def lookup(item):
+            return f'依我在這段對話的原話，「{item}」目前生效的「{field}」是什麼？'
+
+        app.change_mode('chat')
+        with patch.object(app.engine, 'answer', return_value=raw):
+            root, root_context = ask(app, root_text)
+            self.assertNotIn('history_read_version', root_context[current_handoff_context.CHECK_FIELD])
+        app.change_mode('off')
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            delivery, _ = ask(app, '就用「清潔處」。')
+            self.assertEqual(json.loads(delivery['content']), {primary: '清潔處', other: '器材櫃', '追問': None})
+            with patch.object(current_handoff_reply, 'saved_read', return_value=False):
+                legacy, legacy_context = ask(app, lookup(other))
+            old_plan = legacy_context[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual(old_plan['state'], 'blocked')
+            self.assertNotIn('history_read_version', old_plan)
+
+            found, found_context = ask(app, lookup(other))
+            found_plan = found_context[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual((found['content'], found_plan['source'], found_plan['history_read_version']), ('器材櫃', register, 3))
+            missing, missing_context = ask(app, lookup(primary))
+            missing_plan = missing_context[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual((missing_plan['state'], missing_plan['source'], missing_plan['history_read_version']),
+                             ('withdrawn', withdraw, 3))
+            self.assertNotIn('清潔處', missing['content'])
+            model.assert_not_called()
+
+        app.change_mode('chat')
+        with patch.object(app.engine, 'answer', return_value=raw):
+            reopened, reopened_context = ask(app, root_text)
+            scope = reopened_context[current_handoff_context.CHECK_FIELD]
+            self.assertEqual(scope['history_read_version'], 3)
+            self.assertEqual([row['訊息'] for row in scope['工作']], [withdraw, register])
+            self.assertIsNone(json.loads(reopened['content'])[primary])
+        app.change_mode('off')
+        move = self.store.add_message(self.sid, 'user', f'我確認「{primary}」的{field}改為「東側櫃」。')
+        new, new_context = ask(app, lookup(primary))
+        self.assertEqual((new['content'], new_context[confirmed_answer_read.FIELD]['plan']['source']), ('東側櫃', move))
+
+        folder = self.store.path.parent / 'restored-paired-formal-lookups'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        for row, context in ((root, root_context), (legacy, legacy_context), (found, found_context),
+                             (missing, missing_context), (reopened, reopened_context), (new, new_context)):
+            self.assertEqual(restored.answer_context(row['id']), context)
+        self.store.add_message(self.sid, 'user', '就用「沒有已驗證追問的值」。')
+        _, unbound = ask(app, lookup(other))
+        self.assertEqual(unbound[confirmed_answer_read.FIELD]['plan']['state'], 'blocked')
+
+    def test_paired_handoff_export_keeps_original_values_and_sources_after_formal_changes(self):
+        from assistant import confirmed_answer_read, current_chat_field, paired_handoff_export
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        app.engine.describe = qwen27_engine.engine_description
+        primary, other, field = '汽艇清點交接', '汽艇維修交接', '標牌代碼'
+        opening = (f'交班前幫我核對「{primary}」和「{other}」的{field}。按這個順序給一行 JSON，'
+                   '工作名稱當欄名，另加「追問」。沒定案的欄填 null，只問還缺的那件。')
+
+        def export(mid):
+            return f'把交接 #{mid} 匯出成 CSV。依序保留工作、欄位、交付值、來源訊息編號。'
+
+        def ask(text, sid=None):
+            sid = sid or self.sid
+            accepted = app.dispatch('ask', {'sid': sid, 'question': text})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return accepted, app.history_page(sid)['messages'][-1]
+
+        source = self.store.add_message(self.sid, 'user', f'「{other}」的{field}正式登錄為「007」。')
+        self.store.add_message(self.sid, 'user', f'我已撤回「{primary}」的{field}。')
+        foreign = self.store.new_session()
+        self.store.add_message(foreign, 'user', f'「{primary}」的{field}正式登錄為「A-01」。')
+        self.store.add_message(foreign, 'user', f'「{other}」的{field}正式登錄為「B-1」。')
+        raw = json.dumps({primary: '007', other: '007', '追問': field}, ensure_ascii=False)
+        app.change_mode('chat')
+        with patch.object(app.engine, 'answer', return_value=raw):
+            _, pending = ask(opening)
+            _, foreign_delivery = ask(opening, sid=foreign)
+        app.change_mode('off')
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            count = len(self.store.messages(self.sid))
+            for mid in (pending['id'], foreign_delivery['id'], 2**63):
+                with self.assertRaisesRegex(ValueError, '已完成的指定交接'):
+                    ask(export(mid))
+            self.assertEqual(len(self.store.messages(self.sid)), count)
+
+            _, delivered = ask('就用「０８－Ａ,備用」。')
+            saved = self.store.answer_context(delivered['id'])[confirmed_answer_read.FIELD]['plan']
+            fill = saved['scope']['工作'][0]['訊息']
+            lookup = f'依我在這段對話的原話，「{primary}」目前生效的「{field}」是什麼？'
+            self.store.add_message(self.sid, 'user', f'我確認「{primary}」的{field}改為「009」。')
+            _, actual = ask(lookup)
+            self.assertEqual(actual['content'], '009')
+            accepted, entry = ask(export(delivered['id']))
+            self.assertTrue(accepted['local_lookup'])
+            self.assertEqual(entry['source']['paired_handoff_csv_source'], str(delivered['id']))
+            self.assertIn('輸入 0 tokens', entry['source']['detail'])
+            wanted = ('工作,欄位,交付值,來源訊息編號\r\n'
+                      f'{primary},{field},"０８－Ａ,備用",{fill}\r\n{other},{field},007,{source}\r\n')
+            content = current_chat_field.download_historical_csv(self.store, self.sid, entry['id'])
+            self.assertEqual(content.encode('utf-8'), wanted.encode('utf-8'))
+            with self.assertRaises(ValueError):
+                current_chat_field.download_historical_csv(self.store, foreign, entry['id'])
+            _, unchanged = ask(lookup)
+            self.assertEqual(unchanged['content'], '009')
+            _, foreign_entry = ask(export(foreign_delivery['id']), sid=foreign)
+            self.assertIn(f'{primary},{field},A-01,', current_chat_field.download_historical_csv(
+                self.store, foreign, foreign_entry['id']))
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'restored-two-work-handoff-csv'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        self.assertEqual(current_chat_field.download_historical_csv(restored, self.sid, entry['id']), wanted)
+        context = restored.answer_context(entry['id'])
+        plan = context[confirmed_answer_read.FIELD]['plan']
+        self.assertEqual(plan['policy'], paired_handoff_export.POLICY)
+        self.assertEqual(plan['sha256'], hashlib.sha256(wanted.encode('utf-8')).hexdigest())
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('就用「另一處」。', fill))
+        with self.assertRaises(ValueError):
+            current_chat_field.download_historical_csv(restored, self.sid, entry['id'])
+
+    def test_paired_handoff_opens_with_verified_sources_while_model_is_off(self):
+        from assistant import confirmed_answer_read, current_chat_field, current_handoff_context
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        first, second, field = '材料入庫點收', '材料移交點收', '對照編號'
+        opening = (f'交班前幫我核對「{first}」和「{second}」的{field}。按這個順序給一行 JSON，'
+                   '工作名稱當欄名，另加「追問」。沒定案的欄填 null，只問還缺的那件。')
+
+        def ask(question, *, target=app, sid=self.sid, **options):
+            result = target.dispatch('ask', {'sid': sid, 'question': question, **options})
+            self.assertTrue(result['local_lookup'])
+            target.worker.join(5)
+            self.assertEqual(target.job['stage'], 'done', target.job['error'])
+            return target.history_page(sid)['messages'][-1]
+
+        second_source = self.store.add_message(self.sid, 'user', f'「{second}」的{field}正式登錄為「0019」。')
+        first_source = self.store.add_message(self.sid, 'user', f'「{first}」的{field}正式登錄為「００８／B」。')
+        self.store.add_message(self.sid, 'user', f'有人提議「{first}」的{field}改成「DEMO-8」，尚未核准。')
+        foreign = self.store.new_session()
+        self.store.add_message(foreign, 'user', f'「{first}」的{field}正式登錄為「他處」。')
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            self.assertEqual(app.status()['mode'], 'off')
+            with self.assertRaisesRegex(ValueError, '缺少可核對的正式原話'):
+                ask(opening, sid=foreign)
+            self.assertEqual(len(self.store.messages(foreign)), 1)
+
+            with patch.object(confirmed_answer_read, 'output', side_effect=EngineError('模擬中止', 'cancelled')):
+                app.dispatch('ask', {'sid': self.sid, 'question': opening})
+                app.worker.join(5)
+            retry = app.history_page(self.sid)['retry']
+            self.assertTrue(retry['local_lookup'])
+            app.change_mode('chat')
+            self.assertTrue(app.dispatch('retry', {'sid': self.sid, 'expected_run_id': retry['id']})['local_lookup'])
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            app.change_mode('off')
+            messages = app.history_page(self.sid)['messages']
+            self.assertEqual([row['id'] for row in messages if row['content'] == opening], [retry['user_message_id']])
+            delivered = messages[-1]
+            self.assertEqual(delivered['content'],
+                             f'{{"{first}":"００８／B","{second}":"0019","追問":null}}')
+            context = self.store.answer_context(delivered['id'])
+            plan = context[confirmed_answer_read.FIELD]['plan']
+            self.assertEqual(plan['policy'], current_handoff_context.LOCAL_POLICY)
+            self.assertNotIn('engine_selection', context)
+            detail = delivered['source']['detail']
+            self.assertIn(f'訊息 #{first_source}', detail)
+            self.assertIn(f'訊息 #{second_source}', detail)
+            self.assertIn('輸入 0 tokens · 回覆 0 tokens', detail)
+            self.assertIsNone(app.history_page(self.sid)['current_handoff_reply_parent'])
+
+            read = ask(f'依我在這段對話的原話，「{first}」目前生效的「{field}」是什麼？')
+            self.assertEqual(read['content'], '００８／B')
+            for name in (first, second):
+                self.store.add_message(self.sid, 'user', f'我已撤回「{name}」的{field}。')
+            pending = ask(opening, zero_model_tokens=True)
+            self.assertEqual(json.loads(pending['content']),
+                             {first: None, second: None, '追問': f'「{first}」的「{field}」目前要用哪個值？'})
+            one = ask('就用「020」。', expected_current_field=str(pending['id']))
+            self.assertEqual(json.loads(one['content']),
+                             {first: '020', second: None, '追問': f'「{second}」的「{field}」目前要用哪個值？'})
+            model.assert_not_called()
+
+        folder = self.store.path.parent / 'restored-offline-paired-handoff'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        resumed = ChatApp(restored, controlled=True)
+        self.addCleanup(resumed.close)
+        self.assertEqual(resumed.history_page(self.sid)['current_handoff_reply_parent'], str(one['id']))
+        final = ask('就用「021」。', target=resumed, expected_current_field=str(one['id']))
+        self.assertEqual(json.loads(final['content']), {first: '020', second: '021', '追問': None})
+        command = f'把交接 #{delivered["id"]} 匯出成 CSV。依序保留工作、欄位、交付值、來源訊息編號。'
+        export = ask(command, target=resumed)
+        self.assertEqual(current_chat_field.download_historical_csv(restored, self.sid, export['id']),
+                         '工作,欄位,交付值,來源訊息編號\r\n'
+                         f'{first},{field},００８／B,{first_source}\r\n{second},{field},0019,{second_source}\r\n')
+
+    def test_paired_handoff_confirmed_csv_keeps_the_original_pending_question(self):
+        from assistant import current_chat_field, current_handoff_reply, paired_handoff_export
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        app.engine.describe = qwen27_engine.engine_description
+        primary, other, field = '走讀校圖', '走讀印圖', '圖版代碼'
+        opening = (f'交班前幫我核對「{primary}」和「{other}」的{field}。按這個順序給一行 JSON，'
+                   '工作名稱當欄名，另加「追問」。沒定案的欄填 null，只問還缺的那件。')
+
+        def export(mid, confirmed=True):
+            selection = ' 的已確認工作' if confirmed else ''
+            return f'把交接 #{mid}{selection} 匯出成 CSV。依序保留工作、欄位、交付值、來源訊息編號。'
+
+        def ask(text, *, target=app, sid=self.sid, **options):
+            accepted = target.dispatch('ask', {'sid': sid, 'question': text, **options})
+            target.worker.join(5)
+            self.assertEqual(target.job['stage'], 'done', target.job['error'])
+            return accepted, target.history_page(sid)['messages'][-1]
+
+        source = self.store.add_message(self.sid, 'user', f'「{other}」的{field}正式登錄為「００７－Ａ」。')
+        no_confirmed = self.store.new_session()
+        for sid in (self.sid, no_confirmed):
+            self.store.add_message(sid, 'user', f'我已撤回「{primary}」的{field}。')
+            self.store.add_message(sid, 'user', f'有人提議「{primary}」的{field}改成「TMP-17」，尚未核准。')
+        self.store.add_message(no_confirmed, 'user', f'我已撤回「{other}」的{field}。')
+        raw = json.dumps({primary: 'TMP-17', other: '007', '追問': field}, ensure_ascii=False)
+        app.change_mode('chat')
+        with patch.object(app.engine, 'answer', return_value=raw):
+            _, original = ask(opening)
+            _, empty = ask(opening, sid=no_confirmed)
+        app.change_mode('off')
+        parent = str(original['id'])
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            for sid, mid in ((self.sid, empty['id']), (no_confirmed, empty['id'])):
+                count = len(self.store.messages(sid))
+                with self.assertRaisesRegex(ValueError, paired_handoff_export.PARTIAL_ERROR):
+                    ask(export(mid), sid=sid)
+                self.assertEqual(len(self.store.messages(sid)), count)
+            with self.assertRaisesRegex(ValueError, '已完成的指定交接'):
+                ask(export(original['id'], confirmed=False))
+            accepted, partial = ask(export(original['id']))
+            self.assertTrue(accepted['local_lookup'])
+            self.assertTrue(partial['source']['paired_handoff_csv_confirmed_only'])
+            self.assertIn(f'原交接待補「{primary}」的「{field}」', partial['content'])
+            _, repeated = ask(export(original['id']))
+            self.assertEqual(app.history_page(self.sid)['current_handoff_reply_parent'], parent)
+            model.assert_not_called()
+
+        headers = '工作,欄位,交付值,來源訊息編號\r\n'
+        known_row = f'{other},{field},００７－Ａ,{source}\r\n'
+        csv_text = current_chat_field.download_historical_csv
+        self.assertEqual(csv_text(self.store, self.sid, partial['id']), headers + known_row)
+        folder = self.store.path.parent / 'restored-partial-paired-handoff'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        resumed = ChatApp(restored, controlled=True)
+        self.addCleanup(resumed.close)
+        self.assertEqual(resumed.history_page(self.sid)['current_handoff_reply_parent'], parent)
+        with patch.object(resumed.engine, 'answer', side_effect=AssertionError('unexpected inference')) as model:
+            _, filled = ask('就用「008,新版」。', target=resumed, expected_current_field=parent)
+            self.assertEqual(json.loads(filled['content']), {primary: '008,新版', other: '００７－Ａ', '追問': None})
+            with restored.connect() as db:
+                scope = current_handoff_reply.saved_evidence(db, self.sid, filled['id'])
+            fill_id = scope['工作'][0]['訊息']
+            _, complete = ask(export(filled['id'], confirmed=False), target=resumed)
+            wanted = headers + f'{primary},{field},"008,新版",{fill_id}\r\n' + known_row
+            self.assertEqual(csv_text(restored, self.sid, complete['id']), wanted)
+            for entry in (partial, repeated):
+                self.assertEqual(csv_text(restored, self.sid, entry['id']), headers + known_row)
+            _, old = ask(export(original['id']), target=resumed)
+            self.assertIsNone(resumed.history_page(self.sid)['current_handoff_reply_parent'])
+            self.assertEqual(csv_text(restored, self.sid, old['id']), headers + known_row)
+            _, complete_confirmed = ask(export(filled['id']), target=resumed)
+            self.assertEqual(csv_text(restored, self.sid, complete_confirmed['id']), wanted)
+            model.assert_not_called()
+
+    def test_historical_handoff_clarification_names_two_verified_replies(self):
+        from assistant import chat_message_compare, historical_handoff_context, response_delivery
+
+        engine = FakeQwen(self.store.path.parent)
+        engine.interface = 'local_iis_chat'
+        engine.describe = lambda: {**qwen27_engine.engine_description(), 'interface': engine.interface}
+        assistant = Assistant(self.store, engine)
+        picks = []
+        for before, after, value in [('竹台', '木台', 'R-14'), ('木台', '竹台', 'R-18'), ('竹台', '石台', 'R-19')]:
+            self.store.add_message(self.sid, 'user', f'我選{before}。紙片覆點只交單行 JSON，欄名「封條碼」。')
+            picks.append(self.store.add_message(self.sid, 'assistant', json.dumps({'封條碼': value}, ensure_ascii=False)))
+            self.store.add_message(self.sid, 'user', f'「紙片覆點」正式改選{after}。')
+        self.store.add_message(self.sid, 'user', '「紙片覆點」的封條碼正式登錄為「R-25」。')
+        question = ('紙片覆點這件，請把竹台和木台交出去的封條碼和目前定案並排。'
+                    '用一行 JSON，欄順序「竹台」「木台」「目前」「須確認」。缺一筆填 null，只問該筆。')
+        raw = '{"竹台":null, "木台":"R-18", "目前":"R-25", "須確認":"竹台"}'
+        with patch.object(engine, 'answer', return_value=raw):
+            answer = assistant.ask(self.sid, question)
+        text = f'「竹台」的舊交付要採用訊息 #{picks[0]}還是訊息 #{picks[2]}？'
+        self.assertEqual(answer['content'], raw.replace('"竹台"}', json.dumps(text, ensure_ascii=False) + '}'))
+        receipt = response_delivery.read(self.store, answer['id'])
+        self.assertEqual((receipt['method'], receipt['raw_answer']), (historical_handoff_context.METHOD, raw))
+        context = self.store.answer_context(answer['id'])
+        self.assertIsNone(historical_handoff_context.clarify_delivery(context, raw.replace('R-18', 'R-19')))
+        self.assertIsNone(historical_handoff_context.clarify_delivery(context, raw.replace('"竹台":null', '"竹台":"R-14"')))
+        destination = self.store.path.parent / 'restored-historical-handoff-clarification'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        self.assertEqual(response_delivery.read(restored, answer['id']), receipt)
+        app = ChatApp(restored, controlled=True)
+        self.addCleanup(app.close)
+
+        def choose(text):
+            app.dispatch('ask', {'sid': self.sid, 'question': text, 'zero_model_tokens': True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('called the model')) as model:
+            invalid = choose(f'#{picks[1]}')
+            self.assertEqual(invalid['content'], text)
+            resolved = choose(f'#{picks[2]}')
+            self.assertEqual(resolved['content'], '{"竹台":"R-19", "木台":"R-18", "目前":"R-25", "須確認":null}')
+            self.assertIn(f'訊息 #{picks[2]}', resolved['source']['detail'])
+            current = restored.add_message(self.sid, 'user', '我確認「紙片覆點」的封條碼改為「R-31」。')
+            command = f'接續舊交付比較 #{answer["id"]}，選訊息 #{picks[0]}。'
+            updated = choose(command)
+            self.assertEqual(json.loads(updated['content']), {'竹台': 'R-14', '木台': 'R-18', '目前': 'R-31', '須確認': None})
+            with_current = restored.answer_context(updated['id'])[chat_message_compare.FIELD]['plan']
+            self.assertEqual(with_current['current']['source'], current)
+            restored.add_message(self.sid, 'user', '我撤回「紙片覆點」的封條碼。')
+            withdrawn = choose(command)
+            self.assertEqual(json.loads(withdrawn['content']), {'竹台': 'R-14', '木台': 'R-18', '目前': None,
+                '須確認': '請確認「紙片覆點」目前生效的「封條碼」。'})
+            self.assertIn('撤回來源訊息', withdrawn['source']['detail'])
+            model.assert_not_called()
+        validate_database(restored.path)
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', ('{"封條碼":"R-15"}', picks[0]))
+        with self.assertRaisesRegex(ValueError, '歷史交付證據.*來源'):
+            validate_database(restored.path)
+
+    def test_historical_handoff_resolves_two_pending_slots_across_restore(self):
+        from assistant import chat_message_compare, historical_handoff_selection
+
+        engine = FakeQwen(self.store.path.parent)
+        engine.interface = 'local_iis_chat'
+        engine.describe = lambda: {**qwen27_engine.engine_description(), 'interface': engine.interface}
+        assistant = Assistant(self.store, engine)
+        ids = []
+        for old, new, literal in [('竹籃', '木籃', '6.00'), ('木籃', '竹籃', '7'),
+                                  ('竹籃', '木籃', '1.00e+1'), ('木籃', '石籃', '8.0')]:
+            self.store.add_message(self.sid, 'user', f'我選{old}。霜紋驗收只交單行 JSON，欄名「移架碼」。')
+            ids.append(self.store.add_message(self.sid, 'assistant', '{"移架碼":' + literal + '}'))
+            self.store.add_message(self.sid, 'user', f'「霜紋驗收」正式改選{new}。')
+        self.store.add_message(self.sid, 'user', '「霜紋驗收」的移架碼正式登錄為「F-12」。')
+        question = ('霜紋驗收這件，請把竹籃和木籃以前交出去的移架碼及目前定案並排。'
+                    '交一行 JSON，欄依序「竹籃」「木籃」「目前」「須確認」。缺的填 null，每次只問一筆。')
+        with patch.object(engine, 'answer', return_value='{"竹籃":null,"木籃":null,"目前":"F-12","須確認":"兩個都要選"}'):
+            original = assistant.ask(self.sid, question)
+        self.assertEqual(json.loads(original['content'])['須確認'], f'「竹籃」的舊交付要採用訊息 #{ids[0]}還是訊息 #{ids[2]}？')
+
+        def choose(app, text):
+            with patch.object(app.engine, 'answer', side_effect=AssertionError('called the model')) as model:
+                app.dispatch('ask', {'sid': self.sid, 'question': text, 'zero_model_tokens': True})
+                app.worker.join(5)
+                model.assert_not_called()
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            return app.history_page(self.sid)['messages'][-1]
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        invalid = choose(app, f'#{ids[3]}')
+        self.assertIn('「竹籃」', invalid['content'])
+        partial = choose(app, f'#{ids[2]}')
+        self.assertEqual(partial['content'],
+                         '{"竹籃":1.00e+1,"木籃":null,"目前":"F-12","須確認":'
+                         + f'"「木籃」的舊交付要採用訊息 #{ids[1]}還是訊息 #{ids[3]}？"' + '}')
+        repeat = choose(app, f'#{ids[0]}')
+        self.assertEqual(repeat['content'], json.loads(partial['content'])['須確認'])
+        self.store.add_message(self.sid, 'user', '我確認「霜紋驗收」的移架碼改為「F-15」。')
+
+        destination = self.store.path.parent / 'restored-multiple-historical-choices'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        resumed = ChatApp(restored, controlled=True)
+        self.addCleanup(resumed.close)
+        command = f'接續舊交付比較 #{repeat["id"]}，選訊息 #{ids[3]}。'
+        final = choose(resumed, command)
+        self.assertEqual(final['content'], '{"竹籃":1.00e+1,"木籃":8.0,"目前":"F-15","須確認":null}')
+        self.assertIn(f'竹籃 · 採用的舊回覆訊息 #{ids[2]}', final['source']['detail'])
+        self.assertIn(f'木籃 · 採用的舊回覆訊息 #{ids[3]}', final['source']['detail'])
+        plan = restored.answer_context(final['id'])[chat_message_compare.FIELD]['plan']
+        self.assertEqual(plan['schema'], historical_handoff_selection.MULTI_SCHEMA)
+        self.assertEqual(plan['remaining'], [])
+        self.assertEqual(plan['parent'], original['id'])
+        validate_database(restored.path)
+
+    def test_historical_handoff_compound_selection_and_decision_stay_independent(self):
+        from assistant import chat_message_compare, current_chat_field, historical_handoff_context, historical_handoff_selection
+
+        engine = FakeQwen(self.store.path.parent)
+        engine.interface = 'local_iis_chat'
+        engine.describe = lambda: {**qwen27_engine.engine_description(), 'interface': engine.interface}
+        assistant = Assistant(self.store, engine)
+        ids = []
+        for old, new, literal in [('宿格', '早格', '1.0'), ('早格', '宿格', '2'),
+                                  ('宿格', '早格', '3.00'), ('早格', '新格', '4.0')]:
+            self.store.add_message(self.sid, 'user', f'我選{old}。掛架覆點只交單行 JSON，欄名「收錄碼」。')
+            ids.append(self.store.add_message(self.sid, 'assistant', '{"收錄碼":' + literal + '}'))
+            self.store.add_message(self.sid, 'user', f'「掛架覆點」正式改選{new}。')
+        self.store.add_message(self.sid, 'user', '「掛架覆點」的收錄碼正式登錄為「R-56」。')
+        question = ('掛架覆點這件，請把宿格和早格以前交出去的收錄碼、目前定案並排。'
+                    '交一行 JSON，欄依序「宿格」「早格」「目前」「須確認」。缺的填 null，每次只問一筆。')
+        raw = '{"宿格":null,"早格":null,"目前":"R-56","須確認":"兩個都要選"}'
+        with patch.object(engine, 'answer', return_value=raw):
+            original = assistant.ask(self.sid, question)
+        self.assertIn('宿格', json.loads(original['content'])['須確認'])
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+
+        def choose(app, text):
+            with patch.object(app.engine, 'answer', side_effect=AssertionError('called the model')) as model:
+                app.dispatch('ask', {'sid': self.sid, 'question': text, 'zero_model_tokens': True})
+                app.worker.join(5)
+                model.assert_not_called()
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            row = app.history_page(self.sid)['messages'][-1]
+            return row, json.loads(row['content'])
+
+        proposed, first = choose(app, f'先選訊息 #{ids[2]}。有人提議「掛架覆點」的收錄碼改為「R-77」，尚未核准。')
+        self.assertEqual(first['宿格'], 3)
+        self.assertIn('"宿格":3.00', proposed['content'])
+        self.assertEqual(first['目前'], 'R-56')
+        self.assertIn('「早格」', first['須確認'])
+        _, conditional = choose(app, f'再選訊息 #{ids[0]}。若主管核准，就把「掛架覆點」的收錄碼改為「R-99」。')
+        self.assertEqual(conditional, first)
+        correction = f'我確認「掛架覆點」的收錄碼改為「R-６１」。再選訊息 #{ids[0]}。'
+        rejected, updated = choose(app, correction)
+        self.assertEqual(updated, {**first, '目前': 'R-６１'})
+        plan = self.store.answer_context(rejected['id'])[chat_message_compare.FIELD]['plan']
+        self.assertEqual(plan['schema'], historical_handoff_selection.COMPOUND_SCHEMA)
+        self.assertIsNone(plan['source'])
+        with self.store.connect() as db:
+            uid, = db.execute('SELECT id FROM messages WHERE session_id=? AND content=?', (self.sid, correction)).fetchone()
+        self.assertEqual(plan['current']['source'], uid)
+
+        directory = self.store.path.parent / 'restored-historical-compound'
+        restore_backup(create_backup(self.store.path)['path'], directory)
+        restored = Store(directory / 'assistant.sqlite3')
+        resumed = ChatApp(restored, controlled=True)
+        self.addCleanup(resumed.close)
+        final, completed = choose(resumed, f'#{ids[3]}')
+        self.assertEqual(completed, {'宿格': 3, '早格': 4, '目前': 'R-６１', '須確認': None})
+        self.assertIn('"早格":4.0', final['content'])
+        self.assertEqual(restored.answer_context(final['id'])[chat_message_compare.FIELD]['plan']['current']['source'], uid)
+        query = '依我在這段對話的原話，「掛架覆點」目前生效的「收錄碼」是什麼？'
+        with restored.connect() as db:
+            current = current_chat_field.capture(db, self.sid, query, rejected['id'] + 1)
+            old = current_chat_field.capture(db, self.sid, query, final['id'] + 1, policy=current_chat_field.POLICY)
+        self.assertEqual((current['answer'], current['source']), ('R-６１', uid))
+        self.assertEqual(old['state'], 'blocked')
+
+        restored.add_message(self.sid, 'user', '如果負責人正式核准，就把「掛架覆點」的收錄碼改成「R-88」。')
+        resumed.dispatch('ask', {'sid': self.sid, 'question': query})
+        resumed.worker.join(5)
+        self.assertEqual(resumed.job['stage'], 'done', resumed.job['error'])
+        answer = resumed.history_page(self.sid)['messages'][-1]
+        plan = restored.answer_context(answer['id'])['confirmed_answer_read']['plan']
+        self.assertEqual((answer['content'], plan['source']), ('R-６１', uid))
+        self.assertIn('輸入 0 tokens', answer['source']['detail'])
+
+        other_note = '「掛架覆點」的封袋批號正式登錄為「Ｂ-52」。'
+        other_source = restored.add_message(self.sid, 'user', other_note)
+        batch = '依我在這段對話的原話，「掛架覆點」目前生效的「封袋批號」和「收錄碼」是什麼？'
+        before = other_source + 1
+        with restored.connect() as db:
+            legacy = current_chat_field.capture(db, self.sid, batch, before, history_read_version=0)
+            current = current_chat_field.capture(db, self.sid, batch, before)
+            self.assertEqual([field['state'] for field in legacy['fields']], ['found', 'blocked'])
+            self.assertEqual([field['source'] for field in current['fields']], [other_source, uid])
+            self.assertNotIn('history_read_version', legacy)
+            self.assertEqual(current['history_read_version'], 1)
+            for saved_plan in (legacy, current):
+                current_chat_field.validate_origin(db, self.sid, before, saved_plan)
+
+        structured = ('請幫我填「掛架覆點」的「封袋批號」和「收錄碼」現在各是什麼？'
+                      '請只回一行 JSON，欄位為「值」、「原話」和「追問」。')
+        resumed.dispatch('ask', {'sid': self.sid, 'question': structured})
+        resumed.worker.join(5)
+        self.assertEqual(resumed.job['stage'], 'done', resumed.job['error'])
+        result = resumed.history_page(self.sid)['messages'][-1]
+        delivered = json.loads(result['content'])
+        self.assertEqual(list(delivered['值']), ['封袋批號', '收錄碼'])
+        self.assertEqual(delivered, {'值': {'封袋批號': 'Ｂ-52', '收錄碼': 'R-６１'},
+                                    '原話': {'封袋批號': other_note, '收錄碼': correction.split('。', 1)[0] + '。'},
+                                    '追問': []})
+        self.assertEqual(current_chat_field.download_json(restored, self.sid, result['id']), result['content'])
+
+        unverified = restored.add_message(self.sid, 'user', '#123456')
+        with restored.connect() as db:
+            after_unverified = current_chat_field.capture(db, self.sid, query, unverified + 1,
+                                                          policy=current_chat_field.HISTORY_READ_POLICY)
+        self.assertEqual(after_unverified['state'], 'blocked')
+
+        mixed = question + '「掛架覆點」的收錄碼目前正式使用「R-91」。'
+        with patch.object(engine, 'answer', return_value=raw):
+            mixed_answer = Assistant(restored, engine).ask(self.sid, mixed)
+        self.assertIn(historical_handoff_context.FIELD, restored.answer_context(mixed_answer['id']))
+        with restored.connect() as db:
+            mixed_user, = db.execute('SELECT user_message_id FROM answer_runs WHERE answer_message_id=?',
+                                     (mixed_answer['id'],)).fetchone()
+            self.assertFalse(historical_handoff_selection.saved_read(db, self.sid, mixed_user, mixed,
+                                                                     mixed_answer['id'] + 1))
+        validate_database(restored.path)
+
+    def test_historical_handoff_comparison_includes_current_decision_and_only_asks_for_missing_source(self):
+        from assistant import chat_message_compare
+
+        app = ChatApp(self.store, controlled=True)
+        self.addCleanup(app.close)
+        job, field = '礫箱交班', '封條碼'
+
+        def historical(pick, change, value):
+            self.store.add_message(self.sid, 'user', f'我選{pick}。{job}只交單行 JSON，欄名「{field}」。')
+            reply = self.store.add_message(self.sid, 'assistant', '{"封條碼":' + value + '}')
+            self.store.add_message(self.sid, 'user', f'「{job}」正式改選{change}。')
+            return reply
+
+        left = historical('北架', '南架', '1.20e+1')
+        right = historical('南架', '北架', '12')
+        newer = historical('北架', '東架', '15')
+        invalid = self.store.add_message(self.store.new_session('異案'), 'assistant', '{"封條碼":999}')
+        live = self.store.add_message(self.sid, 'user', f'「{job}」的{field}正式登錄為「0019」。')
+
+        def ask(question):
+            app.dispatch('ask', {'sid': self.sid, 'question': question, 'zero_model_tokens': True})
+            app.worker.join(5)
+            self.assertEqual(app.job['stage'], 'done', app.job['error'])
+            row = app.history_page(self.sid)['messages'][-1]
+            return row['id'], json.loads(row['content'])
+
+        prefix = f'比較「{job}」的舊交付訊息 #{left} 和 #'
+        suffix = f'，欄位「{field}」，也列出目前定案。'
+        with patch.object(app.engine, 'answer', side_effect=AssertionError('called the model')) as model:
+            partial, first = ask(prefix + str(invalid) + suffix)
+            self.assertEqual(first['版本'], [{'來源訊息': left, '值': 12},
+                                                {'來源訊息': None, '值': None, '指定訊息': invalid}])
+            self.assertEqual(first['目前'], {'狀態': '生效', '值': '0019', '來源訊息': live})
+            self.assertEqual(len(first['待確認']), 1)
+            self.assertIn(f'#{invalid}', first['待確認'][0])
+
+            def replace(anchor, source):
+                return ask(f'接續舊交付比較 #{anchor}，將第二個版本改為訊息 #{source}。')
+
+            fixed, complete = replace(partial, right)
+            self.assertEqual(complete['版本'][0], first['版本'][0])
+            self.assertEqual(complete['目前'], first['目前'])
+            self.assertEqual(complete['待確認'], [])
+            withdrawn = self.store.add_message(self.sid, 'user', f'我撤回「{job}」的{field}。')
+            revised, after = replace(fixed, newer)
+            self.assertEqual([row['來源訊息'] for row in after['版本']], [left, newer])
+            self.assertEqual(after['目前'], {'狀態': '已撤回', '值': None, '來源訊息': withdrawn})
+            self.assertEqual(len(after['待確認']), 1)
+            restored_source = self.store.add_message(
+                self.sid, 'user', f'我確認「{job}」的{field}改為「0023」。')
+            refreshed, last = ask(f'接續舊交付比較 #{revised}，只重查目前定案。')
+            self.assertEqual(last['版本'], after['版本'])
+            self.assertEqual(last['目前'], {'狀態': '生效', '值': '0023', '來源訊息': restored_source})
+            self.assertEqual(last['待確認'], [])
+            model.assert_not_called()
+
+        destination = self.store.path.parent / 'restored-mixed-historical-comparison'
+        restore_backup(create_backup(self.store.path)['path'], destination)
+        restored = Store(destination / 'assistant.sqlite3')
+        for mid in (partial, fixed, revised, refreshed):
+            self.assertEqual(restored.answer_context(mid), self.store.answer_context(mid))
+        self.assertEqual(restored.answer_context(fixed)[chat_message_compare.FIELD]['plan']['current']['source'], live)
+        with restored.connect() as db:
+            db.execute('UPDATE messages SET content=? WHERE id=?', (f'「{job}」的{field}正式登錄為「0020」。', live))
+        with self.assertRaisesRegex(ValueError, '舊交付比較.*來源'):
+            validate_database(restored.path)
 
     def test_numbered_message_diff_compares_exact_lines_without_using_a_model(self):
         app = ChatApp(self.store, controlled=True)
@@ -16580,12 +20885,13 @@ class HtmlChatTests(unittest.TestCase):
         self.store.add_message(self.sid, 'user', '下一則用英文回答。')
         self.assertIn('下一則用英文回答。', messages(self.app.driver.prepare_context(self.sid, question))[1]['content'])
 
-    def test_27b_load_progress_uses_bound_server_events_and_clears_after_readiness(self):
+    def test_27b_progress_uses_native_loading_events_and_completion_slot_counts(self):
         root = self.store.path.parent
         executable, weights = root / 'synthetic.exe', root / 'synthetic.gguf'
         executable.touch()
         weights.touch()
-        initial, advance, seen, ready, responding, finish = (Event() for _ in range(6))
+        listening, initial, advance, last_sample, allow_complete, ready, responding, finish = (Event() for _ in range(8))
+        prefill, generating = Event(), Event()
 
         def frame(value, *, model=ALIAS, current='text_model', status='loading'):
             return b'data: ' + json.dumps({'event': 'status_change', 'model': model, 'data': {
@@ -16597,28 +20903,43 @@ class HtmlChatTests(unittest.TestCase):
 
             def readline(self, limit):
                 line = super().readline(limit)
+                if line == frame(0).removesuffix(b'\n') and not listening.wait(4):
+                    return b''
                 if b'"value": 0.379' in line:
                     initial.set()
                     if not advance.wait(4):
                         return b''
-                if b'"status": "loaded"' in line:
-                    seen.set()
+                if line == frame(1.0).removesuffix(b'\n'):
+                    last_sample.set()
+                    if not allow_complete.wait(4):
+                        return b''
                 return line
 
-        stream = Stream(frame(0) + frame(0.006) + frame(0.379) + frame(0.27) + frame(0.99, model='another-model') +
-                        frame(0.99, current='mmproj_model') + frame(True) + frame(0, status='loaded'))
+        stream = Stream(frame(0) + frame(0.006) + frame(0.379) + frame(0.27) + frame(1.0, model='another-model') +
+                        frame(1.0, current='mmproj_model') + frame(True) + frame(1.0) + frame(0, status='loaded'))
         process = Mock()
         process.poll.return_value = None
-        def query(route, body):
+        def request_to_model(route, body=None, *, timeout=900):
+            if route == '/health':
+                if not listening.is_set():
+                    raise URLError(ConnectionRefusedError())
+                if not ready.is_set():
+                    raise HTTPError('http://127.0.0.1/health', 503, 'loading', {}, BytesIO(b'{}'))
+                return {'status': 'ok'}
             if route == '/apply-template':
                 return {'prompt': 'mock'}
             if route == '/tokenize':
                 return {'tokens': [1] * 4061}
+            if route == '/slots':
+                return [{'is_processing': True, 'n_prompt_tokens_processed': 128 if prefill.is_set() else 0,
+                         'next_token': [{'n_decoded': 1 if generating.is_set() else 0}]}]
             self.assertEqual(route, '/v1/chat/completions')
             responding.set()
-            self.assertTrue(finish.wait(4))
+            if not finish.wait(9):
+                raise TimeoutError('test completion was not released')
             return {'choices': [{'finish_reason': 'stop', 'message': {'content': '甲'}}],
                     'usage': {'prompt_tokens': 4061, 'completion_tokens': 1}}
+
         with (
             patch('assistant.html_chat.Qwen27Engine', Qwen27Engine),
             patch('assistant.qwen27_engine.model_assets', return_value=(executable, weights)),
@@ -16626,34 +20947,58 @@ class HtmlChatTests(unittest.TestCase):
             patch('assistant.qwen27_engine.gpu_lease', return_value=nullcontext()),
             patch('assistant.qwen27_engine.windows_process', return_value=nullcontext(process)),
             patch.object(LlamaSession, 'open_response', return_value=stream) as open_events,
-            patch.object(LlamaSession, 'request', side_effect=lambda *a, **kw: {'status': 'ok' if ready.is_set() else 'loading'}),
-            patch.object(LlamaSession, 'query', side_effect=query),
+            patch.object(LlamaSession, 'request', side_effect=request_to_model),
         ):
             app = ChatApp(self.store, controlled=True)
             app.change_mode('chat')
             address, token = self.enterContext(server_for(app))
             app.dispatch('ask', {'sid': self.sid, 'question': '請回答甲。'})
+
+            def wait_for_status(predicate):
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    latest = app.status()
+                    if predicate(latest):
+                        return latest
+                    time.sleep(.03)
+                self.fail(f'The expected loading status was not reported. Last status: {latest}')
+
             try:
+                pending = wait_for_status(lambda state: state['stage'] == 'chat_listening')
+                self.assertNotIn('load_percent', pending)
+                listening.set()
                 self.assertTrue(initial.wait(3))
-                pending = app.status()
-                self.assertEqual(pending['stage'], 'chat_loading')
+                pending = wait_for_status(lambda state: state['stage'] == 'chat_loading')
                 self.assertNotIn('load_percent', pending)
                 advance.set()
-                self.assertTrue(seen.wait(3))
-                live = app.status()
-                self.assertEqual((live['stage'], live['load_percent']), ('chat_loading', 37))
+                self.assertTrue(last_sample.wait(3))
+                live = wait_for_status(lambda state: state.get('load_percent') == 37)
+                self.assertEqual(live['stage'], 'chat_loading')
                 self.assertNotIn('input_budget', live)
                 open_events.assert_called_once_with('/models/sse', timeout=2)
+                allow_complete.set()
+                live = wait_for_status(lambda state: state['stage'] == 'chat_initializing')
+                self.assertNotIn('load_percent', live)
+                self.assertFalse(responding.is_set())
                 ready.set()
                 self.assertTrue(responding.wait(3))
                 request = Request(address + '/api/status', headers={'Authorization': 'Bearer ' + token})
                 with urlopen(request, timeout=3) as response:
                     live = json.load(response)
                 self.assertEqual(live['stage'], 'chat_completing')
-                self.assertEqual(live['input_budget'], {'tokens': 4061, 'limit': CONTEXT - REPLY_TOKENS - 4})
+                budget = {'tokens': 4061, 'limit': CONTEXT - REPLY_TOKENS - 4}
+                self.assertEqual(live['input_budget'], budget)
                 self.assertNotIn('load_percent', live)
+                prefill.set()
+                live = wait_for_status(lambda state: state['stage'] == 'chat_prefill')
+                self.assertEqual(live['input_budget'], budget)
+                generating.set()
+                live = wait_for_status(lambda state: state['stage'] == 'chat_generating')
+                self.assertEqual(live['input_budget'], budget)
             finally:
+                listening.set()
                 advance.set()
+                allow_complete.set()
                 ready.set()
                 finish.set()
                 app.worker.join(timeout=3)
@@ -16661,6 +21006,14 @@ class HtmlChatTests(unittest.TestCase):
             self.assertNotIn('load_percent', app.status())
             self.assertNotIn('input_budget', app.status())
             self.assertEqual(app.view(self.sid)['messages'][-1]['source']['usage']['input_tokens'], 4061)
+            saved = self.store.answer_context(self.store.messages(self.sid)[-1]['id'])
+            stages = saved[answer_runs.TIMING_FIELD]['stages']
+            phases = [row['stage'] for row in stages]
+            self.assertEqual(phases.count('chat_initializing'), 1)
+            self.assertEqual(phases.count('chat_loading'), 1)
+            self.assertLess(phases.index('chat_listening'), phases.index('chat_loading'))
+            self.assertLess(phases.index('chat_loading'), phases.index('chat_initializing'))
+            self.assertEqual(stages[phases.index('chat_loading')]['load_percent'], 100)
             app.change_mode('off')
 
     def test_27b_reuses_loaded_process_and_releases_it_on_model_change_idle_and_power_off(self):
@@ -16731,19 +21084,20 @@ class HtmlChatTests(unittest.TestCase):
                 self.assertEqual(app.status()['stage'], 'done')
                 return [stage for stage, _ in app.model_task.phase_starts]
 
-            self.assertIn('chat_loading', ask(1))
+            self.assertIn('chat_listening', ask(1))
             self.assertIs(app.status()['chat_model_loaded'], True)
-            self.assertNotIn('chat_loading', ask(2))
+            self.assertNotIn('chat_listening', ask(2))
             self.assertEqual((len(starts), len(exits)), (1, 0))
             self.assertIs(completions[0].process, completions[1].process)
             self.assertIsNot(completions[0].cancel, completions[1].cancel)
+            self.assertIs(completions[0]._formatted_token_counts, completions[1]._formatted_token_counts)
             with self.assertRaises(RuntimeError), gpu_lease(root / 'synthetic.lock'):
                 pass
             app.dispatch('select', {'model': Q8_ALIAS})
             self.assertEqual(starts, exits)
             expired.clear()
             self.assertIs(app.status()['chat_model_loaded'], False)
-            self.assertIn('chat_loading', ask(3))
+            self.assertIn('chat_listening', ask(3))
             timer = app.engine._resident_timer
             self.assertEqual(timers.call_args.args[0], qwen27_engine.RESIDENT_IDLE_SECONDS)
             timer.function()
@@ -16752,7 +21106,7 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(starts, exits)
             with gpu_lease(root / 'synthetic.lock'):
                 pass
-            self.assertIn('chat_loading', ask(4))
+            self.assertIn('chat_listening', ask(4))
             app.dispatch('ask', {'sid': self.sid, 'question': '請撰寫第五組參觀邀請詞。'})
             try:
                 self.assertTrue(waiting.wait(4))
@@ -16845,6 +21199,97 @@ class HtmlChatTests(unittest.TestCase):
                 session.answer([])
             self.assertEqual(query.call_count, 2)
 
+    def test_qwen_session_reuses_counts_when_native_formatting_is_identical(self):
+        session = LlamaSession(None, None, None, Event(), time.monotonic() + 5, context=64)
+        original = [{'role': 'system', 'content': '保留時間。'}, {'role': 'user', 'content': '入口 09:40。'}]
+        padded = [original[0], {**original[1], 'content': ' 入口 09:40。\n'}]
+        revised = [original[0], {'role': 'user', 'content': '入口 15:20。'}]
+        sent = []
+
+        def serve(route, body):
+            if route == '/apply-template':
+                return {'prompt': body['messages'][-1]['content'].strip()}
+            if route == '/tokenize':
+                return {'tokens': [1] * (21 if '09:40' in body['content'] else 25)}
+            self.assertEqual(route, '/v1/chat/completions')
+            sent.append(body['messages'])
+            return {'choices': [{'finish_reason': 'stop', 'message': {'content': '收到'}}],
+                    'usage': {'prompt_tokens': 21, 'completion_tokens': 1}}
+
+        with patch.object(session, 'query', side_effect=serve) as query:
+            self.assertEqual(session.answer(original, max_tokens=16, candidates=(padded,)), '收到')
+            self.assertEqual(session.answer(original, max_tokens=16), '收到')
+            with self.assertRaisesRegex(EngineError, '21 tokens'):
+                session.answer(original, max_tokens=40)
+            self.assertEqual(session.answer(revised, max_tokens=16), '收到')
+        self.assertEqual(sent, [original, original, revised])
+        routes = [call.args[0] for call in query.call_args_list]
+        self.assertEqual(routes.count('/apply-template'), 3)
+        self.assertEqual(routes.count('/tokenize'), 2)
+
+    def test_preflight_reuses_only_a_matching_count_from_a_live_27b_server(self):
+        root = self.store.path.parent
+        engine = Qwen27Engine(root, defer_assets=True)
+        engine.executable, engine.model = root / 'llama-server.exe', root / 'model.gguf'
+        process = Mock()
+        process.poll.return_value = None
+        server = LlamaSession(None, None, process, Event(), time.monotonic() + 5)
+        engine._resident = Mock(), server
+        original = [{'role': 'system', 'content': '保留正確時間。'},
+                    {'role': 'user', 'content': '活動在 09:40。' * 1200}]
+        revised = [original[0], {'role': 'user', 'content': original[1]['content'].replace('09:40', '15:20')}]
+        limit = engine.context - REPLY_TOKENS - 4
+        response = {'choices': [{'finish_reason': 'stop', 'message': {'content': '收到'}}],
+                    'usage': {'prompt_tokens': 830, 'completion_tokens': 1}}
+        with (patch.object(engine, 'verify') as verify,
+              patch.object(qwen27_engine, 'bf16_metadata_matches', return_value=True) as metadata,
+              patch.object(qwen27_engine, 'count_input_tokens', return_value=limit - 1) as offline,
+              patch.object(server, 'query', side_effect=[{'prompt': 'mock'}, {'tokens': [1] * 830}, response]) as query,
+              web_model_task('chat')):
+            self.assertEqual(server.answer(original), '收到')
+            self.assertEqual(query.call_args.args[1]['messages'], original)
+            engine.preflight(original, None)
+            offline.assert_not_called()
+            metadata.assert_not_called()
+            verify.assert_called_once_with()
+
+            engine.preflight(revised, None)
+            offline.assert_called_once()
+            offline.reset_mock()
+
+            process.poll.return_value = 0
+            offline.return_value = limit + 1
+            same_text = [{**original[0], 'content': ' ' + original[0]['content'] + ' '}, original[1]]
+            with self.assertRaisesRegex(EngineError, f'{limit + 1:,} tokens'):
+                engine.preflight(original, None, candidates=(same_text,))
+            offline.assert_called_once()
+            self.assertEqual(query.call_count, 3)
+            offline.reset_mock()
+            unsupported = [*original, {'role': 'assistant', 'content': '前文'}]
+            engine.preflight(original, None, candidates=(unsupported,))
+            offline.assert_not_called()
+
+    def test_27b_records_layout_savings_only_when_native_input_count_agrees(self):
+        server = LlamaSession(None, None, None, None, None)
+        original = [{'role': 'system', 'content': '保留有效定案。'}, {'role': 'user', 'content': '入口 09:40。'}]
+        compact = [original[0], {'role': 'user', 'content': '入口｜09:40'}]
+        response = {'choices': [{'finish_reason': 'stop', 'message': {'content': '收到'}}],
+                    'usage': {'prompt_tokens': 350, 'completion_tokens': 3}}
+        with (web_model_task('chat'), patch.object(server, 'query', side_effect=[
+            {'prompt': 'initial'}, {'tokens': [1] * 900}, {'prompt': 'chosen'}, {'tokens': [1] * 350}, response,
+        ]) as query):
+            self.assertEqual(server.answer(original, candidates=(compact,)), '收到')
+            self.assertEqual(query.call_count, 5)
+            self.assertEqual(query.call_args.args[1]['messages'], compact)
+            self.assertEqual(chat_token_usage(), {'input_tokens': 350, 'output_tokens': 3, 'model_calls': 1,
+                                                  'initial_input_tokens': 900})
+
+        response['usage']['prompt_tokens'] = 351
+        with web_model_task('chat'), patch.object(server, 'query', return_value=response) as query:
+            server.answer(original, candidates=(compact,))
+            self.assertEqual(query.call_count, 1)
+            self.assertEqual(chat_token_usage(), {'input_tokens': 351, 'output_tokens': 3, 'model_calls': 1})
+
     def test_q8_brief_chat_sizes_the_context_without_dropping_input_or_reply_budget(self):
         from assistant.context import BRIEF_MESSAGE_PREFIX
 
@@ -16903,7 +21348,8 @@ class HtmlChatTests(unittest.TestCase):
             self.assertEqual(sent[-1][1]['content'], title)
             self.assertEqual(submit('週末市集下雨時，可沿用南門提案嗎？'), [])
             self.assertIn('上週的市集提案在南門', sent[-1][1]['content'])
-            self.assertNotIn('chat_loading', [stage for stage, _ in app.model_task.phase_starts])
+            phases = {stage for stage, _ in app.model_task.phase_starts}
+            self.assertFalse(phases & {'chat_listening', 'chat_loading'})
             disputed.add(long)
             self.assertEqual(submit(f'{BRIEF_MESSAGE_PREFIX}\n{long}'), [Q8_CONTEXT])
             self.assertEqual(sent[-1][1]['content'], long)
@@ -16919,7 +21365,8 @@ class HtmlChatTests(unittest.TestCase):
 
     def test_usage_is_omitted_when_any_chat_call_has_unavailable_counts(self):
         with web_model_task('chat'):
-            report_chat_usage(14, 2)
+            report_chat_usage(14, 2, initial_input_tokens=40)
+            self.assertEqual(chat_token_usage()['initial_input_tokens'], 40)
             report_chat_usage(19, 3)
             self.assertEqual(chat_token_usage(), {'input_tokens': 33, 'output_tokens': 5, 'model_calls': 2})
             report_chat_usage(10, None)
@@ -17480,6 +21927,7 @@ with owner(path):
         self.assertEqual(row['content'], f'{first}｜MN-21｜西窗架 R-4｜2\n{second}｜XA-39｜東側櫃 W-7｜1')
 
     def test_published_handoff_revision_preserves_history_and_rejects_stale_versions(self):
+        from assistant import current_chat_field
         from assistant import scoped_handoff_table as table
 
         app = ChatApp(self.store, controlled=True)
@@ -17500,6 +21948,7 @@ with owner(path):
         with patch.object(app.engine, 'answer', side_effect=AssertionError('unexpected model call')) as model:
             pending = send(app, opening)['scoped_handoff_pending']
             original = send(app, 'QF-86。', expected_scoped_handoff_parent=pending['id'])['messages'][-1]
+            original_csv = current_chat_field.download_csv(self.store, self.sid, original['id'])
             self.assertIn(f'交付 #{original["id"]}', original['source']['detail'])
             self.store.add_message(self.sid, 'user', '換個話題。把木尺收回抽屜。')
             self.store.add_message(self.sid, 'assistant', '已記下抽屜的位置。')
@@ -17518,6 +21967,11 @@ with owner(path):
             waiting = send(app, removal)
             current = waiting['scoped_handoff_pending']
             self.assertEqual((current['title'], current['field']), (first, '封條'))
+            with self.assertRaisesRegex(ValueError, '較新的版本'):
+                current_chat_field.download_csv(self.store, self.sid, original['id'])
+            self.assertEqual(current_chat_field.download_historical_csv(self.store, self.sid, original['id']), original_csv)
+            with self.assertRaisesRegex(ValueError, '補答'):
+                current_chat_field.download_historical_csv(self.store, self.sid, int(current['id']))
             with self.assertRaisesRegex(ValueError, table.REVISION_UNAVAILABLE):
                 app.dispatch('ask', {'sid': self.sid, 'question': removal})
             model.assert_not_called()
@@ -17537,6 +21991,7 @@ with owner(path):
             model.assert_not_called()
         with restored.store.connect() as db:
             table.validate_saved(db, final['id'], restored.store.answer_context(final['id']))
+        self.assertEqual(current_chat_field.download_historical_csv(restored.store, self.sid, original['id']), original_csv)
 
     def test_spoken_handoff_amendment_binds_original_request_to_selected_batch(self):
         from assistant.current_chat_field import download_csv
@@ -18009,13 +22464,250 @@ with owner(path):
         restored = ChatApp(Store(folder / 'assistant.sqlite3'), controlled=True)
         self.assertEqual(restored.view(self.sid)['retry'], view['retry'])
 
+    def test_bf16_lora_answer_checks_training_sources_in_the_save_transaction(self):
+        app = ChatApp(self.store, controlled=True)
+        item = learning_queue.confirm(self.store, '合成工作要以哪個代號交件？', '北班')
+        selection = [{k: item[k] for k in ('id', 'revision')}]
+        holdout = {'prompt': '這批新備份要用哪種標籤？', 'answer': '綠牌'}
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {}))):
+            batch = qwen27_learning.prepare(self.store, selection, holdout)
+        path = qwen27_learning.job_path(self.store.path.parent, batch)
+        _, receipt = qwen27_learning.read_job(path)
+        adapter = (path / 'adapter.gguf', 'a' * 64)
+        qwen27_learning.save_receipt(path, {**receipt, 'status': 'validated', 'adapter_sha256': adapter[1]})
+        with (patch('assistant.html_chat.Qwen27Engine', Qwen27Engine),
+              patch.object(Qwen27Engine, '_load_assets'),
+              patch.object(Qwen27Engine, '_candidate', return_value=adapter)):
+            app.set_engine(ALIAS, batch)
+        ask = '請用一個字猜這張合成卡片的內容。'
+        after = self.store.new_session()
+        original_finish = answer_runs.finish
+
+        def withdraw_at_save(*args, **kwargs):
+            learning_queue.withdraw(self.store, item['id'], item['revision'])
+            return original_finish(*args, **kwargs)
+
+        with (patch.object(qwen27_learning, 'available_candidate', return_value=adapter),
+              patch.object(app.engine, 'answer', return_value='甲') as model):
+            app.change_mode('chat')
+            try:
+                app.dispatch('ask', {'sid': self.sid, 'question': ask})
+                app.worker.join(5)
+                self.assertEqual(app.job['stage'], 'done')
+                with patch.object(answer_runs, 'finish', side_effect=withdraw_at_save):
+                    app.dispatch('ask', {'sid': after, 'question': ask})
+                    app.worker.join(5)
+                self.assertEqual(app.job['stage'], 'failed')
+                self.assertEqual(model.call_count, 2)
+                self.assertEqual([row['role'] for row in self.store.messages(after)], ['user'])
+                self.assertEqual(answer_runs.runs(self.store, after)[0]['error_code'], 'local_adapter_source_changed')
+                self.assertEqual(self.store.messages(self.sid)[-1]['content'], '甲')
+            finally:
+                app.change_mode('off')
+
+    def test_lora_inference_stops_if_its_confirmed_example_is_withdrawn_during_generation(self):
+        root = self.store.path.parent
+        executable, weights = root / 'synthetic.exe', root / 'synthetic.gguf'
+        executable.touch()
+        weights.touch()
+        item = learning_queue.confirm(self.store, '合成工作要以哪個代號交件？', '北班')
+        selected = {field: item[field] for field in ('id', 'revision')}
+        entered, unrelated_checked, finish_request, released = (Event() for _ in range(4))
+        process = Mock()
+        process.poll.return_value = None
+
+        @contextmanager
+        def launch(*args, **kwargs):
+            try:
+                yield process
+            finally:
+                released.set()
+
+        def request(_server, route, body=None, *, timeout=900):
+            if route == '/health':
+                return {'status': 'ok'}
+            if route == '/slots':
+                return []
+            if route == '/apply-template':
+                return {'prompt': 'synthetic'}
+            if route == '/tokenize':
+                return {'tokens': [1, 2]}
+            self.assertEqual(route, '/v1/chat/completions')
+            entered.set()
+            if not finish_request.wait(8):
+                raise TimeoutError('synthetic request still waiting')
+            return {'choices': [{'finish_reason': 'stop', 'message': {'content': '甲'}}],
+                    'usage': {'prompt_tokens': 2, 'completion_tokens': 1}}
+
+        with (patch('assistant.html_chat.Qwen27Engine', Qwen27Engine),
+              patch.object(qwen27_engine, 'model_assets', return_value=(executable, weights)),
+              patch.object(qwen27_engine, 'ASSETS', root),
+              patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {})),
+              patch.object(qwen27_engine, 'gpu_lease', return_value=nullcontext()),
+              patch.object(qwen27_engine, 'windows_process', side_effect=launch),
+              patch.object(LlamaSession, 'watch_loading', return_value=None),
+              patch.object(LlamaSession, 'request', autospec=True, side_effect=request)):
+            job = qwen27_learning.prepare(self.store, [selected],
+                                          {'prompt': '這批新備份要用哪種標籤？', 'answer': '綠牌'})
+            folder = qwen27_learning.job_path(root, job)
+            _, receipt = qwen27_learning.read_job(folder)
+            adapter = folder / 'adapter.gguf', 'a' * 64
+            qwen27_learning.save_receipt(folder, {**receipt, 'status': 'validated', 'adapter_sha256': adapter[1]})
+            app = ChatApp(self.store, controlled=True)
+            self.addCleanup(app.close)
+            with patch.object(Qwen27Engine, '_candidate', return_value=adapter):
+                app.set_engine(ALIAS, job)
+                original = app.engine.model_source_check
+
+                def observed(store, db, selection):
+                    original(store, db, selection)
+                    if db is not None:
+                        unrelated_checked.set()
+
+                app.change_mode('chat')
+                try:
+                    with (patch.object(app.engine, 'model_source_check', side_effect=observed),
+                          patch.object(qwen27_learning, 'available_candidate', return_value=adapter)):
+                        app.dispatch('ask', {'sid': self.sid, 'question': '請用一個字猜這張合成卡片的內容。'})
+                        self.assertTrue(entered.wait(3))
+                        learning_queue.confirm(self.store, '灰色卡片編號？', '七')
+                        self.assertTrue(unrelated_checked.wait(3))
+                        self.assertFalse(released.is_set())
+                        app.dispatch('withdraw', selected)
+                        self.assertTrue(released.wait(3))
+                        app.worker.join(3)
+                        self.assertFalse(app.worker.is_alive())
+                        self.assertFalse(finish_request.is_set())
+                        self.assertEqual(app.status()['model_issue']['source_state'], 'withdrawn')
+                        self.assertEqual([row['role'] for row in self.store.messages(self.sid)], ['user'])
+                        self.assertEqual(answer_runs.runs(self.store, self.sid)[0]['error_code'],
+                                         'local_adapter_source_changed')
+                finally:
+                    finish_request.set()
+                    app.change_mode('off')
+
+    def test_bridge_releases_an_idle_lora_after_a_committed_withdrawal(self):
+        item = learning_queue.confirm(self.store, '哪組處理六月合成收件？', '甲組')
+        selected = {field: item[field] for field in ('id', 'revision')}
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {}))):
+            batch = qwen27_learning.prepare(self.store, [selected],
+                                            {'prompt': '八月備份先掛哪張標牌？', 'answer': '白牌'})
+        path = qwen27_learning.job_path(self.store.path.parent, batch)
+        _, receipt = qwen27_learning.read_job(path)
+        adapter = path / 'adapter.gguf', 'a' * 64
+        qwen27_learning.save_receipt(path, {**receipt, 'status': 'validated', 'adapter_sha256': adapter[1]})
+        resources = Mock()
+        resident = SimpleNamespace(process=Mock())
+        resident.process.poll.return_value = None
+        with (patch('assistant.html_chat.Qwen27Engine', Qwen27Engine),
+              patch.object(Qwen27Engine, '_load_assets'),
+              patch.object(Qwen27Engine, '_candidate', return_value=adapter)):
+            app = ChatApp(self.store, controlled=True)
+            self.addCleanup(app.close)
+            app.dispatch('select', {'id': batch})
+            app.change_mode('chat')
+            app.engine._resident = resources, resident
+            app.enforce_sql_power()
+            resources.close.assert_not_called()
+            self.assertIs(app.status()['chat_model_loaded'], True)
+
+            learning_queue.withdraw(self.store, item['id'], item['revision'])
+            app.enforce_sql_power()
+            resources.close.assert_called_once_with()
+            state = app.status()
+            self.assertEqual(state['mode'], 'chat')
+            self.assertIs(state['chat_model_loaded'], False)
+            self.assertEqual(state['selection'], {'id': ALIAS, 'batch': batch})
+            self.assertEqual(state['model_issue']['source_state'], 'withdrawn')
+            self.assertIsNone(app.worker)
+
+    def test_selected_lora_status_reports_a_withdrawn_source_without_changing_the_choice(self):
+        app = ChatApp(self.store, controlled=True)
+        item = learning_queue.confirm(self.store, '哪組處理合成收件？', '甲組')
+        request = {'selection': [{key: item[key] for key in ('id', 'revision')}],
+                   'holdout': {'prompt': '備份先掛哪張標牌？', 'answer': '白牌'}}
+        with (patch.object(qwen27_learning, 'model_assets'),
+              patch.object(qwen27_learning, 'training_assets', return_value=(None, None, {}))):
+            batch = qwen27_learning.prepare(self.store, **request)
+        path = qwen27_learning.job_path(self.store.path.parent, batch)
+        _, receipt = qwen27_learning.read_job(path)
+        adapter = (path / 'adapter.gguf', 'a' * 64)
+        qwen27_learning.save_receipt(path, {**receipt, 'status': 'validated', 'adapter_sha256': adapter[1]})
+        with (patch('assistant.html_chat.Qwen27Engine', Qwen27Engine),
+              patch.object(Qwen27Engine, '_load_assets'),
+              patch.object(Qwen27Engine, '_candidate', return_value=adapter)):
+            app.dispatch('select', {'id': batch})
+            self.assertNotIn('model_issue', app.status())
+            app.dispatch('withdraw', request['selection'][0])
+            status = app.status()
+            self.assertEqual(status['mode'], 'off')
+            self.assertEqual(status['selection']['batch'], batch)
+            self.assertEqual(status['model_issue']['batch'], batch)
+            self.assertEqual(status['model_issue']['source_state'], 'withdrawn')
+            self.assertIn('LoRA', status['model_issue']['message'])
+            self.assertNotIn('model_issue', app.status(details=False))
+            with self.assertRaisesRegex(ValueError, '其他分頁已變更模型'):
+                app.dispatch('select', {'id': None, 'expected_model': {'id': ALIAS, 'batch': None}})
+            self.assertEqual(app.model_state(), status['selection'])
+            app.dispatch('select', {'id': None, 'expected_model': status['selection']})
+            self.assertEqual(app.status()['selection']['batch'], None)
+            self.assertEqual(app.mode, 'off')
+            self.assertNotIn('model_issue', app.status())
+
+    def test_restart_keeps_saved_lora_unavailable_until_an_explicit_selection(self):
+        batch = 'ab' * 16
+        selection = {'model': ALIAS, 'batch': batch}
+        choice = self.app.choice
+        choice.parent.mkdir(parents=True, exist_ok=True)
+        learning_batches.save(choice, selection)
+        saved_bytes = choice.read_bytes()
+        with (patch('assistant.html_chat.Qwen27Engine', Qwen27Engine),
+              patch.object(Qwen27Engine, '_load_assets'),
+              patch.object(qwen27_engine, 'windows_process') as launch):
+            app = ChatApp(self.store, controlled=True)
+            self.addCleanup(app.close)
+            state = app.status()
+            self.assertEqual(state['mode'], 'off')
+            self.assertEqual(state['selection'], {'id': ALIAS, 'batch': batch})
+            self.assertEqual(state['model_issue']['batch'], batch)
+            self.assertEqual(app.view(self.sid)['selection'], state['selection'])
+            self.assertTrue(app.learning()['active_unavailable'])
+
+            app.dispatch('ask', {'sid': self.sid, 'question': '請計算 12+3。', 'zero_model_tokens': True})
+            app.worker.join(5)
+            self.assertEqual(app.status()['stage'], 'done')
+            self.assertIn('15', self.store.messages(self.sid)[-1]['content'])
+            stored = self.store.messages(self.sid)
+
+            app.change_mode('chat')
+            with self.assertRaisesRegex(EngineError, '上次選用的 LoRA 無法使用'):
+                app.dispatch('ask', {'sid': self.sid, 'question': '請寫一首夜間散步的短詩。',
+                                     'expected_model': state['selection']})
+            with self.assertRaises(EngineError):
+                app.start('goal', lambda *_: self.fail('Blocked model entered a goal'))
+            self.assertEqual(self.store.messages(self.sid), stored)
+            self.assertEqual(choice.read_bytes(), saved_bytes)
+            launch.assert_not_called()
+
+            adapter = qwen27_learning.job_path(self.store.path.parent, batch) / 'adapter.gguf', 'a' * 64
+            with (patch.object(Qwen27Engine, '_candidate', return_value=adapter),
+                  patch.object(Qwen27Engine, 'model_source_check')):
+                self.assertEqual(app.dispatch('select', {'id': batch, 'expected_model': state['selection']})['selection'],
+                                 state['selection'])
+                self.assertNotIn('model_issue', app.status())
+                self.assertFalse(app.learning()['active_unavailable'])
+            app.change_mode('off')
+
     def test_answer_source_is_pinned_to_the_completed_reply_and_survives_restore(self):
         app = ChatApp(self.store)
         batch = 'ae13a7be' + '0' * 24
         selection_27b = {'runs_on_this_computer': True, 'model': 'Qwen3.8-27B', 'precision': 'BF16',
                          'revision': 'a' * 40, 'confirmed_batch': True, 'adapter_batch': batch}
         def fake_answer(*args):
-            report_chat_usage(1341, 17)
+            report_chat_usage(1341, 17, initial_input_tokens=1780)
             return '甲'
 
         with web_model_task('chat'), patch.object(app.engine, 'describe', return_value=selection_27b), patch.object(
@@ -18041,7 +22733,9 @@ with owner(path):
                 forbidden.assert_not_called()
         rows = {item['id']: item for item in app.view(self.sid)['messages'] if item['role'] == 'assistant'}
         self.assertEqual(rows[first['id']]['source']['label'], 'Qwen3.8-27B BF16 · LoRA ae13a7be')
-        self.assertEqual(rows[first['id']]['source']['usage'], {'input_tokens': 1341, 'output_tokens': 17, 'model_calls': 1})
+        self.assertEqual(rows[first['id']]['source']['usage'], {
+            'input_tokens': 1341, 'output_tokens': 17, 'model_calls': 1, 'initial_input_tokens': 1780,
+        })
         self.assertIn(batch, rows[first['id']]['source']['detail'])
         self.assertIn(selection_27b['revision'], rows[first['id']]['source']['detail'])
         self.assertEqual(rows[legacy]['source']['label'], '當時選用 Qwen3.8-27B BF16 · LoRA ae13a7be')
@@ -18080,6 +22774,8 @@ with owner(path):
         def complete(*args):
             stamp[0] = 101.0
             report_chat_stage('chat_loading')
+            report_chat_load(0.42)
+            report_chat_load(0.4)
             stamp[0] = 109.0
             report_chat_stage('chat_completing')
             stamp[0] = 113.0
@@ -18089,8 +22785,10 @@ with owner(path):
         def cancelled(*args):
             stamp[0] = 201.0
             report_chat_stage('chat_loading')
+            report_chat_load(0.375)
             stamp[0] = 213.0
             task.force_stop()
+            report_chat_load(1.0)
             stamp[0] = 222.0  # Simulate cleanup after the user requested stop.
             raise EngineError('合成使用者取消', 'cancelled')
 
@@ -18110,11 +22808,16 @@ with owner(path):
         success = app.view(self.sid)['messages'][-1]['source']['timing']
         self.assertEqual(success, {'total_ms': 13000, 'stages': [
             {'stage': 'queued', 'elapsed_ms': 100}, {'stage': 'chat_context', 'elapsed_ms': 900},
-            {'stage': 'chat_loading', 'elapsed_ms': 8000}, {'stage': 'chat_completing', 'elapsed_ms': 4000},
+            {'stage': 'chat_loading', 'elapsed_ms': 8000, 'load_percent': 42},
+            {'stage': 'chat_completing', 'elapsed_ms': 4000},
             {'stage': 'chat_finalizing', 'elapsed_ms': 0},
         ], 'inference': {'input_ms': 3130, 'generation_ms': 650}})
         malformed = {**success, 'inference': {'input_ms': -1, 'generation_ms': 650}}
         self.assertEqual(answer_runs.checked_timing(malformed), {k: success[k] for k in ('total_ms', 'stages')})
+        misplaced = [{**success['stages'][0], 'load_percent': 42}, *success['stages'][1:]]
+        self.assertIsNone(answer_runs.checked_timing({**success, 'stages': misplaced}))
+        out_of_range = [*success['stages'][:2], {**success['stages'][2], 'load_percent': 101}, *success['stages'][3:]]
+        self.assertIsNone(answer_runs.checked_timing({**success, 'stages': out_of_range}))
         saved = self.store.answer_context(delivered['id'])
         self.assertNotIn(answer_runs.TIMING_FIELD, ''.join(render_prompt_parts(saved)))
         retry = app.view(later)['retry']
@@ -18122,7 +22825,7 @@ with owner(path):
         self.assertEqual(retry['source'], '當時選用 Qwen3.8-27B BF16 · 底座')
         self.assertEqual(retry['timing'], {'total_ms': 13000, 'stages': [
             {'stage': 'queued', 'elapsed_ms': 100}, {'stage': 'chat_context', 'elapsed_ms': 900},
-            {'stage': 'chat_loading', 'elapsed_ms': 12000},
+            {'stage': 'chat_loading', 'elapsed_ms': 12000, 'load_percent': 37},
         ]})
         self.assertEqual(len(self.store.messages(later)), 1)
 
@@ -18312,6 +23015,14 @@ with owner(path):
                 save_draft({'revision': 0, 'draft': {**draft, 'baseline': None}})
             self.assertEqual(stale.exception.code, 409)
             self.assertEqual(save_draft(), saved)
+            continuation = 'b' * 32
+            with self.assertRaises(HTTPError) as conflicting_origin:
+                save_draft({'revision': 1, 'draft': {**draft, 'continue_from': continuation}})
+            self.assertEqual(conflicting_origin.exception.code, 400)
+            self.assertEqual(save_draft(), saved)
+            continued = {**draft, 'baseline': None, 'continue_from': continuation}
+            saved = save_draft({'revision': 1, 'draft': continued})
+            self.assertEqual(saved, {'revision': 2, 'draft': continued})
             self.assertEqual(app.mode, 'off')
             self.assertIsNone(app.model_task)
             self.assertFalse((self.store.path.parent / 'learning-batches' / '_qwen27_jobs').exists())
@@ -18319,7 +23030,8 @@ with owner(path):
         learning_queue.confirm(self.store, item['prompt'], '丙組', item_id=item['id'], expected_revision=item['revision'])
         restarted = ChatApp(self.store, controlled=True)
         with self.assertRaisesRegex(ValueError, '仍有效的已確認例子'):
-            restarted.dispatch('learn-check', {'selection': selected, 'holdout': draft['holdout']})
+            restarted.dispatch('learn-check', {'selection': selected, 'holdout': draft['holdout'],
+                                               'continue_from': continuation})
         archive = create_backup(self.store.path)
         destination = self.store.path.parent / 'learning-draft-restored'
         restore_backup(archive['path'], destination)
@@ -18567,6 +23279,183 @@ with owner(path):
                 self.assertEqual(observed, ['測試通過'])
             finally:
                 app.change_mode('off')
+
+    def test_qwen_fit_rechecks_source_and_sql_power_before_releasing_worker_ticket(self):
+        for invalidation in ('withdrawn', 'power_off'):
+            with self.subTest(invalidation=invalidation):
+                row = learning_queue.confirm(self.store, f'備料盒 {invalidation} 的核定收件人？', '甲組')
+                folder = self.store.path.parent / invalidation
+                folder.mkdir()
+                authorized = True
+                with self.store.connect() as db:
+                    item = learning_queue.latest(db, row['id'])
+                gate = qwen27_learning.EvaluationGate(self.store, {'items': [item]}, None, 20)
+                pipe = Mock()
+                process = Mock(stdin=nullcontext(pipe), returncode=0)
+                process.poll.return_value = 0
+
+                @contextmanager
+                def launch(*args, **kwargs):
+                    nonlocal authorized
+                    if invalidation == 'withdrawn':
+                        learning_queue.withdraw(self.store, row['id'], row['revision'])
+                    else:
+                        authorized = False
+                    yield process
+
+                task = WebModelTask('training', power_check=lambda: authorized)
+                with (patch.object(qwen27_learning, 'gpu_lease', return_value=nullcontext()),
+                      patch.object(qwen27_learning, 'windows_process', side_effect=launch), task.activate()):
+                    failure = learning_batches.Stale if invalidation == 'withdrawn' else ModelPowerRequired
+                    with self.assertRaises(failure):
+                        qwen27_learning.process_job(folder, 'fit', ['research-stub'], gate, gpu=True)
+                pipe.write.assert_not_called()
+                self.assertFalse((folder / 'fit-admission.json').exists())
+
+    def test_qwen_fit_worker_rejects_a_changed_manifest_before_tokenizing(self):
+        from scripts.learning import qwen27_worker
+
+        folder = self.store.path.parent
+        path = folder / 'manifest.json'
+        approved = {'items': [{'prompt': '封條的簽收組？', 'answer': '甲組'}]}
+        changed = {'items': [{'prompt': '封條的簽收組？', 'answer': '丙組'}]}
+        fingerprint = learning_queue.digest(approved)
+        with (web_model_task('training'), patch.dict(os.environ),
+              patch.object(qwen27_worker, 'TrainingTokenizer', side_effect=ValueError('tokenizer reached')) as tokenizer):
+            learning_batches.save(path, changed)
+            with self.assertRaisesRegex(ValueError, '批次檔案已變更'):
+                qwen27_worker.fit(folder, manifest_sha256=fingerprint)
+            tokenizer.assert_not_called()
+            learning_batches.save(path, approved)
+            with self.assertRaisesRegex(ValueError, 'tokenizer reached'):
+                qwen27_worker.fit(folder, manifest_sha256=fingerprint)
+            tokenizer.assert_called_once()
+
+    def test_qwen_fit_worker_rechecks_confirmed_source_after_parent_admission(self):
+        from scripts.learning import qwen27_worker
+
+        for change in ('withdraw_after_ticket', 'revise_during_tokenization'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                store = Store(root / 'test-source.sqlite3')
+                saved = learning_queue.confirm(store, '合成簽收用哪個名牌？', '薄荷籤')
+                with store.connect() as db:
+                    item = learning_queue.latest(db, saved['id'])
+                manifest = {'items': [item]}
+                learning_batches.save(root / 'manifest.json', manifest)
+
+                def tokenize(row):
+                    self.assertEqual(row['revision'], 1)
+                    learning_queue.confirm(store, item['prompt'], '青色籤', item_id=item['id'],
+                                           expected_revision=item['revision'])
+                    return [1, 2, 3], [3]
+
+                with (web_model_task('training'), patch.dict(os.environ), patch.dict(sys.modules, {'torch': None}),
+                      patch.object(qwen27_worker, 'TrainingTokenizer') as tokenizer, fit_launch_ticket(root) as ticket):
+                    qwen27_learning.examples_current(store, manifest)
+                    if change == 'withdraw_after_ticket':
+                        learning_queue.withdraw(store, item['id'], item['revision'])
+                    consume_fit_ticket(root, ticket)
+                    tokenizer.return_value.example.side_effect = tokenize
+                    with self.assertRaisesRegex(learning_batches.Stale, '確認例子、回饋來源或撤回狀態已變更'):
+                        qwen27_worker.fit(root, manifest_sha256=learning_queue.digest(manifest),
+                                         source_database=store.path)
+                    self.assertEqual(tokenizer.call_count, int(change == 'revise_during_tokenization'))
+                self.assertFalse((root / 'progress.json').exists())
+                self.assertFalse((root / 'adapter').exists())
+                self.assertFalse((root / 'assistant.sqlite3').exists())
+
+    def test_qwen_fit_worker_rejects_asset_changes_before_and_during_tokenization(self):
+        from scripts.learning import qwen27_worker
+
+        root = self.store.path.parent
+        pinned = {'tokenizer.json': [8, 20]}
+        changed = {'tokenizer.json': [8, 24]}
+        manifest = {'items': [{'prompt': '固定標記是什麼？', 'answer': '九點'}],
+                    'train_revision': qwen27_learning.TRAIN_REVISION, 'weights': pinned}
+        learning_batches.save(root / 'manifest.json', manifest)
+        for during in (False, True):
+            assets = [pinned, changed] if during else [changed]
+            with (self.subTest(during=during), web_model_task('training'), patch.dict(os.environ),
+                  patch.dict(sys.modules, {'torch': None}),
+                  patch.object(qwen27_worker, 'TrainingTokenizer') as tokenizer,
+                  patch.object(qwen27_learning, 'training_assets', side_effect=[(None, None, entry) for entry in assets])):
+                tokenizer.return_value.example.return_value = ([1, 2, 3], [3])
+                with self.assertRaisesRegex(learning_batches.Stale, '權重或分詞檔自準備後已有變更'):
+                    qwen27_worker.fit(root, manifest_sha256=learning_queue.digest(manifest))
+                self.assertEqual(tokenizer.call_count, int(during))
+                self.assertFalse((root / 'progress.json').exists())
+                self.assertFalse((root / 'fit.json').exists())
+
+    def test_qwen_fit_worker_rejects_training_token_changes_before_loading_weights(self):
+        from scripts.learning import qwen27_worker
+        from scripts.learning.qwen27_inputs import training_input_evidence
+
+        root = self.store.path.parent
+        manifest = {'items': [{'prompt': '標記放哪？', 'answer': '乙格'}],
+                    'training_inputs': [training_input_evidence([1, 2, 3], [3])]}
+        learning_batches.save(root / 'manifest.json', manifest)
+        with (web_model_task('training'), patch.dict(os.environ), patch.dict(sys.modules, {'torch': None}),
+              patch.object(qwen27_worker, 'TrainingTokenizer') as tokenizer):
+            tokenizer.return_value.example.return_value = ([1, 2, 4], [4])
+            with self.assertRaisesRegex(learning_batches.Stale, '訓練分詞與批次準備時不同'):
+                qwen27_worker.fit(root, manifest_sha256=learning_queue.digest(manifest))
+        self.assertFalse((root / 'progress.json').exists())
+
+    def test_qwen_fit_worker_rejects_revision_during_base_load(self):
+        from scripts.learning import qwen27_worker
+
+        root = self.store.path.parent
+        saved = learning_queue.confirm(self.store, '收音測試用哪張識別卡？', '雲雀')
+        with self.store.connect() as db:
+            item = learning_queue.latest(db, saved['id'])
+        manifest = {'items': [item]}
+        learning_batches.save(root / 'manifest.json', manifest)
+        base = Mock()
+
+        def load(*args, **kwargs):
+            learning_queue.confirm(self.store, item['prompt'], '黑燕', item_id=item['id'],
+                                   expected_revision=item['revision'])
+            return base
+
+        torch = Mock(nn=SimpleNamespace(Module=object))
+        model_module = 'transformers.models.qwen3_5.modeling_qwen3_5'
+        dependencies = {
+            'torch': torch, 'torch.func': SimpleNamespace(functional_call=Mock()),
+            'peft': SimpleNamespace(LoraConfig=Mock(), TaskType=Mock(), get_peft_model=Mock()),
+            model_module: SimpleNamespace(Qwen3_5ForConditionalGeneration=SimpleNamespace(from_pretrained=load)),
+        }
+        with (patch.dict(sys.modules, dependencies), patch.dict(os.environ), web_model_task('training'),
+              patch.object(qwen27_worker, 'TrainingTokenizer') as tokenizer):
+            tokenizer.return_value.example.return_value = ([1, 2, 3], [3])
+            with self.assertRaises(learning_batches.Stale):
+                qwen27_worker.fit(root, manifest_sha256=learning_queue.digest(manifest),
+                                 source_database=self.store.path)
+        base.requires_grad_.assert_not_called()
+        self.assertFalse((root / 'fit.json').exists())
+        self.assertFalse((root / 'adapter').exists())
+        self.assertEqual(json.loads((root / 'progress.json').read_bytes())['phase'], 'loading')
+
+    def test_qwen_fit_receipt_rechecks_the_sources_after_reading_adapter_files(self):
+        root = self.store.path.parent
+        saved = learning_queue.confirm(self.store, '裝訂架原單的核准標色？', '米黃')
+        with self.store.connect() as db:
+            item = learning_queue.latest(db, saved['id'])
+        manifest = {'items': [item]}
+        read = []
+
+        def hash_file(path):
+            if not read:
+                learning_queue.withdraw(self.store, item['id'], item['revision'])
+            read.append(path.relative_to(root).as_posix())
+            return 'f' * 64
+
+        with patch.object(qwen27_learning, 'file_hash', side_effect=hash_file):
+            with self.assertRaises(learning_batches.Stale):
+                qwen27_learning.save_fit_result(root, manifest, {'initial': 'old', 'weights': 'new'},
+                    check_sources=lambda: qwen27_learning.examples_current(self.store, manifest))
+        self.assertEqual(read, list(qwen27_learning.FIT_ADAPTER_FILES))
+        self.assertFalse((root / 'fit.json').exists())
 
     def test_worker_ticket_is_required_and_single_use(self):
         folder = self.store.path.parent

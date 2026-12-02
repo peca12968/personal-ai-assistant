@@ -2,7 +2,7 @@
 
 雙擊桌面的「個人助理對話」捷徑或專案裡的 [Start.cmd](Start.cmd) 開啟本機 IIS 的 ASP.NET Core 聊天頁。使用模型和訓練每次登入後首次啟動都預設關閉。要聊天時開啟「使用模型」，在下方輸入框按 **Ctrl + Enter** 或「送出」。
 
-Python 助理、IIS 網頁和 Chrome 附加工具都在這個儲存庫。請參考 [IIS 建置與部署](web/README.md#建置與部署)。
+Python 助理、IIS 網頁、Chrome 附加工具和訓練程式統一在 F 槽 `F:\Projects\personal-ai-assistant` 的本機 `main` 分支維護。正式 IIS 使用 `web/deploy` 的發佈包，SQLite 歷史保存在主專案的 `data/`。這台電腦的桌面連線設定使用受 Windows 權限保護的 `C:\ProgramData\PersonalAiAssistant\runtime`。[IIS 建置與部署](web/README.md#建置與部署)
 
 IIS 聊天頁使用本機 Qwen3.8-27B BF16。更正回答後可確認完整問答，再切換到「訓練」安排閒置微調與保留題驗收。開關互斥，切換時等目前模型程序退出。歷史使用同一份 SQLite，可移到回收筒、還原或永久刪除該對話的聊天資料。`Start.cmd --classic` 開啟原工具視窗，原本的命令列模型選項仍可使用。
 

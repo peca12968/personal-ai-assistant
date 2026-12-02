@@ -1,8 +1,11 @@
 """Reading aids for a named return to an ordered choice or an answer to a clarification."""
 import json
 import re
+from unicodedata import normalize
 
 from . import pair_revisions
+from .acceptance import strict_json
+from .context import _instruction_text
 
 
 GUIDANCE = (
@@ -22,6 +25,95 @@ _VALUE = r'「([^「」\x00-\x1f]{1,100})」'
 _PAIR = re.compile(r'我在' + _VALUE + r'(?:跟|和|與)' + _VALUE + r'之間(?:挑|選|猶豫)[。！!]?$')
 _DISPLAY = re.compile(r'(?:我(?:剛)?列的順序是|依序是)' + _VALUE + r'[、，]' + _VALUE + r'[。][^「」。？！]{0,24}[？?]')
 _PICK = re.compile(r'(?P<shown>照你排的[，,])?(?:這[款張件條]先用|先用|就用|就選|就)(?P<side>前|後)面那[個款項件張條](?:吧)?[。！!]')
+_ORDERED_NAME = r'[\w][\w -]{1,31}'
+_ORDER_CHINESE = '一二三四五六'
+_ORDINAL_NUMBER = rf'[{_ORDER_CHINESE}1-6１-６]'
+_ORDER_COUNTER = r'[個項筆份張]'
+_ORDER_RETURN = re.compile(
+    rf'^(?:回到|接續)(?:「(?P<quoted>{_ORDERED_NAME})」|(?P<name>{_ORDERED_NAME}))[。.]\s*'
+    rf'(?:請)?(?:選|用|採用)(?:撤回後|當時)?你列出的(?:第(?P<ordinal>{_ORDINAL_NUMBER})|最後一)'
+    rf'{_ORDER_COUNTER}(?:[。.]|$)')
+_ORDER_CANCEL = re.compile(rf'^正式撤回「(?P<name>{_ORDERED_NAME})」(?:選定的|的)(?:站點|位置|地點|選擇)[。.]')
+_ORDER_OPTION = r'(?:「[\w -]{1,24}」|(?:(?!還是|或)[\w -]){1,24})'
+_ORDER_OPTIONS = (rf'(?P<options>{_ORDER_OPTION}(?:[ \t]*[、，,][ \t]*{_ORDER_OPTION}){{0,4}}'
+                  rf'[ \t]*(?:還是|或|[、，,])[ \t]*{_ORDER_OPTION})')
+_ORDER_TERMS = re.compile(rf'還是|或|(?P<option>{_ORDER_OPTION})')
+_ORDER_LIST = re.compile(rf'(?:^|[。！？；，,])\s*(?:最後一欄)?(?P<ask>只問(?:要)?選){_ORDER_OPTIONS}[。.]?\s*$')
+_ORDER_DISPLAY = re.compile(rf'(?:請問你指的是|請問要選|要選|你要選|請選){_ORDER_OPTIONS}[？?]')
+_ORDER_UPDATE = re.compile(r'(?:^|[。！？；，,:：])\s*(?:(?:我(?:已|就)?|就)?(?:改選|選(?:了|定)?|採用|就用)'
+                           rf'|(?:第{_ORDINAL_NUMBER}|最後一){_ORDER_COUNTER}(?:[。. ]|$))')
+_RETAINED_ORDER_FIELDS = {'工作名稱', '撤回訊息', '顯示訊息', '選項原句', '本輪所指', '該項原文'}
+_RETAINED_ORDER_GUIDANCE = (
+    '\n本輪接續的該項原文已依當時顯示順序核對。只套用於工作名稱所指的選擇，'
+    '其他欄位及別件工作依仍有效的使用者原文交付。')
+
+
+def retained_order_request(context):
+    question = context.get('current_request', '')
+    if (len(question) <= 1000 and not any(context.get(key) for key in (
+            'image_inputs', 'context_scope', 'calculation_mode', 'named_topic', 'scoped_named_topics',
+            'scoped_handoff_reply', 'decision_sources')) and not any(context.get('documents', {}).values())):
+        return _ORDER_RETURN.match(question.strip())
+    return None
+
+
+def _order_options(match):
+    return tuple(term['option'].strip().strip('「」') for term in _ORDER_TERMS.finditer(match['options'])
+                 if term['option'] and term['option'].strip())
+
+
+def retained_order(request, history):
+    """Find the shown order for a named, still-pending choice after an explicit withdrawal."""
+    name = request['quoted'] or request['name']
+    for index in range(len(history) - 1, -1, -1):
+        row = history[index]
+        if row['role'] != 'user':
+            continue
+        text = row['content']
+        recorded = _ORDER_CANCEL.match(text)
+        if recorded and recorded['name'] == name:
+            break
+        remaining = text[recorded.end():] if recorded else text
+        if name in remaining or _ORDER_UPDATE.search(_instruction_text(remaining, mask_unclosed=True)):
+            return None
+    else:
+        return None
+    if index + 1 == len(history) or history[index + 1]['role'] != 'assistant':
+        return None
+    listed = _ORDER_LIST.search(text)
+    if not listed:
+        return None
+    source = _instruction_text(text, mask_unclosed=True)
+    start = len(normalize('NFKC', text[:listed.start('ask')]))
+    end = start + len(normalize('NFKC', listed['ask']))
+    if source[start:end] != listed['ask']:
+        return None
+    options = _order_options(listed)
+    shown = history[index + 1]
+    if len(set(options)) != len(options) or not all(value.strip() for value in options) or len(shown['content']) > 1200:
+        return None
+    try:
+        payload = strict_json(shown['content'])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    questions = [value for value in payload.values() if isinstance(value, str) and value.endswith(('？', '?'))]
+    display = _ORDER_DISPLAY.fullmatch(questions[0]) if len(questions) == 1 else None
+    if not display:
+        return None
+    order = _order_options(display)
+    if len(order) != len(options) or set(order) != set(options):
+        return None
+    ordinal = normalize('NFKC', request['ordinal'] or '')
+    if not ordinal:
+        position = len(order) - 1
+    else:
+        position = int(ordinal) - 1 if ordinal.isascii() else _ORDER_CHINESE.index(ordinal)
+    if position >= len(order):
+        return None
+    return {'工作名稱': name, '撤回訊息': row['id'], '顯示訊息': shown['id'], '選項原句': questions[0],
+            '本輪所指': f'當時顯示的第{_ORDER_CHINESE[position]}個選項', '該項原文': order[position]}
 
 
 def _previous_choice(history, question):
@@ -118,8 +210,18 @@ def for_request(context):
     return _previous_choice(history, question)
 
 
+def retained_order_guidance(context):
+    reference = context.get('本輪接續')
+    if isinstance(reference, dict) and reference.keys() == _RETAINED_ORDER_FIELDS:
+        return _RETAINED_ORDER_GUIDANCE
+    return ''
+
+
 def guidance(context):
-    return pair_revisions.GUIDANCE if '目前各欄' in context['本輪接續'] else GUIDANCE
+    reference = context['本輪接續']
+    if order := retained_order_guidance(context):
+        return order
+    return pair_revisions.GUIDANCE if '目前各欄' in reference else GUIDANCE
 
 
 def describe_pair(context):

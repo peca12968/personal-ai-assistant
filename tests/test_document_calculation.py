@@ -5,7 +5,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
-from assistant import answer_runs, document_calculation, feedback_improvement
+from assistant import answer_runs, chat_transcription, document_calculation, feedback_improvement, mixed_trial
 from assistant.backup import create_backup, restore_backup
 from assistant.engine import Assistant, EngineError
 from assistant.store import Store
@@ -457,6 +457,121 @@ class DocumentCalculationTests(unittest.TestCase):
         restored = Store(restored_path / 'assistant.sqlite3')
         self.assertEqual(document_calculation.read(restored, answer['id']), receipt)
         self.assertEqual(document_calculation.read(restored, fourth['id']), self.receipt(fourth))
+
+    def test_named_formal_work_keeps_older_work_separate_and_reads_the_archived_trial(self):
+        self.attach('箱數：19 箱。', '晨班一線.txt')
+        self.attach('箱數：9 箱。', '共用清單.txt')
+        self.attach('箱數：65 箱。', '晚班二線.txt')
+        app = DailyAssistant(self.store, NoModel())
+
+        def formal(document, count):
+            question = (f'文件問答：計算 [{document}:L1] 的箱數 加上 [D2:L1] 的箱數，單位為箱。'
+                        '假設 [D2:L1] 的箱數改為 2 箱，只做試算。')
+            original = app.ask(self.sid, question)
+            return app.ask(self.sid, f'沿用文件試算 #{original["id"]}，核對正式更正與一次試算。\n'
+                           f'正式把 [{document}:L1] 的「箱數」改為 {count} 箱。若 [D2:L1] 的「箱數」改為 4 箱。')
+
+        first, second = formal('D1', 17), formal('D3', 60)
+        note = '撤回 [D1:L1] 的「箱數」的正式值。'
+        with self.assertRaisesRegex(ValueError, rf'#{second["id"]}、#{first["id"]}'):
+            app.ask(self.sid, f'沿用「共用清單」的工作，{note}')
+        self.assertEqual(self.store.messages(self.sid)[-1]['id'], second['id'])
+        pending = app.ask(self.sid, f'沿用「晨班一線」的工作，{note}')
+        pending_receipt = self.receipt(pending)
+        self.assertEqual(pending_receipt['schema'], mixed_trial.NAMED_FOLLOWUP_RECEIPT)
+        self.assertEqual(pending_receipt['plan']['root_answer_id'], first['id'])
+        self.assertIsNone(pending_receipt['formal_values'][0])
+        confirmed = app.ask(self.sid, '待補的那欄填上 31 箱，請把合計再算完。')
+        confirmed_receipt = self.receipt(confirmed)
+        self.assertEqual(confirmed_receipt['plan']['formal_source']['answer_id'], pending['id'])
+        self.assertEqual(confirmed_receipt['formal_result']['exact'], '40')
+        self.assertEqual(self.receipt(second)['formal_result']['exact'], '69')
+
+        history = f'只查正式結果 #{first["id"]} 當時的一次試算。'
+        archived = app.ask(self.sid, history)
+        proof = self.receipt(archived)
+        self.assertEqual(proof['schema'], mixed_trial.TRIAL_READ_RECEIPT)
+        self.assertEqual(proof['plan']['saved_trial']['exact'], '21')
+        self.assertIn('21 箱', archived['content'])
+        latest = app.ask(self.sid, '沿用「晨班一線.txt」的工作，若 [D2:L1] 的「箱數」改為 4 箱，只做一次試算。')
+        self.assertEqual(self.receipt(latest)['plan']['formal_source']['answer_id'], confirmed['id'])
+        self.assertEqual(self.receipt(latest)['trial_result']['exact'], '35')
+        newer = app.ask(self.sid, '沿用「晨班一線」的工作，撤回 [D2:L1] 的「箱數」的正式值。')
+        self.assertIsNone(self.receipt(newer)['formal_result'])
+        former_trial = app.ask(self.sid, f'只查正式結果 #{latest["id"]} 當時的一次試算。')
+        self.assertEqual(self.receipt(former_trial)['plan']['saved_trial']['exact'], '35')
+
+        different = self.store.new_session()
+        with self.assertRaisesRegex(ValueError, '本對話'):
+            app.ask(different, history)
+        with self.assertRaisesRegex(ValueError, '本對話'):
+            app.ask(different, f'沿用「晨班一線」的工作，{note}')
+        self.assertEqual(self.store.messages(different), [])
+        folder = self.root / 'formal-work-restored'
+        restore_backup(create_backup(self.store.path)['path'], folder)
+        restored = Store(folder / 'assistant.sqlite3')
+        for result in (first, second, pending, confirmed, archived, latest, newer, former_trial):
+            self.assertEqual(document_calculation.read(restored, result['id']), self.receipt(result))
+
+    def test_confirmed_formal_reference_does_not_follow_proposals_or_cross_work_boundaries(self):
+        self.attach('用量：19 公斤。', '音響纜線.txt')
+        self.attach('用量：9 公斤。', '共用用量.txt')
+        self.attach('用量：65 公斤。', '光學平台.txt')
+        app = DailyAssistant(self.store, NoModel())
+
+        def seed(document, count):
+            original = app.ask(self.sid, f'文件問答：計算 [{document}:L1] 的用量 加上 [D2:L1] 的用量，單位為公斤。'
+                               '假設 [D2:L1] 的用量改為 2 公斤，只做試算。')
+            return app.ask(self.sid, f'沿用文件試算 #{original["id"]}，核對正式更正與一次試算。\n'
+                           f'正式把 [{document}:L1] 的「用量」改為 {count} 公斤。若 [D2:L1] 的「用量」改為 4 公斤。')
+
+        def apply(question, kind):
+            receipt = self.receipt(app.ask(self.sid, question))
+            self.assertEqual(receipt['plan']['action']['kind'], kind)
+            return receipt
+
+        cancellation = '那筆先取消，現在可以交單嗎？'
+        first = seed('D1', 17)
+        binding = apply('我確認『那筆』指 [D1:L1] 的「用量」正式值。', 'bind_formal')
+        self.assertEqual(binding['plan']['root_answer_id'], first['id'])
+        quoted = app.ask(self.sid, f'請逐字讀回這句引文「{cancellation}」。')
+        self.assertEqual(quoted['content'], cancellation)
+        self.assertFalse(chat_transcription.read(self.store, quoted['id'])['model_called'])
+        self.store.add_message(self.sid, 'assistant', '我建議把那筆改指「共用用量」。')
+        self.store.add_message(self.sid, 'user', '有人提議改指試算，但先保留現有指代。')
+
+        second = seed('D3', 60)
+        unresolved = apply(cancellation, 'clarify_source')
+        self.assertEqual(unresolved['plan']['root_answer_id'], second['id'])
+        apply(f'我確認「那筆」指一次試算 #{second["id"]}。', 'bind_trial')
+        only_trial = apply(cancellation, 'cancel_trial')
+        self.assertIn('目前正式結果為 69 公斤', only_trial['output'])
+        self.assertNotIn('formal_values', only_trial)
+        historical = app.ask(self.sid, f'只查正式結果 #{second["id"]} 當時的一次試算。')
+        self.assertEqual(self.receipt(historical)['plan']['saved_trial']['exact'], '64')
+        apply(cancellation, 'clarify_source')
+
+        older = apply(f'沿用「音響纜線」的工作，{cancellation}', 'withdraw')
+        self.assertEqual(older['plan']['root_answer_id'], first['id'])
+        self.assertEqual(older['formal_values'], [None, '9'])
+        confirmed = app.ask(self.sid, '待補的那欄填上 17 公斤，請把合計再算完。')
+        self.assertEqual(self.receipt(confirmed)['formal_result']['exact'], '26')
+        apply(cancellation, 'clarify_source')
+        apply('我確認『那筆』改指 [D1:L1] 的「用量」正式值。', 'bind_formal')
+        apply('我撤回『那筆』的指代。', 'clear')
+        apply(cancellation, 'clarify_source')
+
+        separate = self.store.new_session()
+        result = self.receipt(app.ask(separate, cancellation))
+        self.assertEqual(result['plan']['action']['kind'], 'clarify_work')
+        self.assertEqual(result['plan']['documents'], {'catalog': [], 'excerpts': []})
+        restored_path = self.root / 'restored-formal-references'
+        restore_backup(create_backup(self.store.path)['path'], restored_path)
+        restored = Store(restored_path / 'assistant.sqlite3')
+        saved = [row for row in self.store.messages(self.sid) if row['role'] == 'assistant' and row['id'] != quoted['id']]
+        for row in saved:
+            self.assertEqual(document_calculation.read(restored, row['id']),
+                             document_calculation.read(self.store, row['id']))
 
     def test_short_original_followup_uses_only_the_adjacent_scenario_and_actual_values(self):
         self.attach('甲重量為十二公斤。', 'a.txt')

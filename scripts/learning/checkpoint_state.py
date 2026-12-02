@@ -50,20 +50,33 @@ def publish(folder, tensors, metadata):
     return sha
 
 
-def read(folder, sha, binding):
+def read_bytes(folder, sha):
     if not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{64}', sha):
         raise ValueError('Invalid checkpoint identifier')
     with (Path(folder) / (sha + '.safetensors')).open('rb') as stream:
         raw = stream.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES or digest(raw) != sha:
         raise ValueError('Checkpoint digest mismatch')
+    return raw
+
+
+def decode(raw):
     import torch
+    from safetensors import SafetensorError
     from safetensors.torch import load
-    tensors = load(raw)
-    header = tensors.pop('metadata')
-    if header.dtype != torch.uint8 or header.ndim != 1 or header.numel() > 2**20:
+
+    try:
+        tensors = load(raw)
+    except SafetensorError as exc:
+        raise ValueError('Invalid checkpoint tensors') from exc
+    header = tensors.pop('metadata', None)
+    if header is None or header.dtype != torch.uint8 or header.ndim != 1 or header.numel() > 2**20:
         raise ValueError('Invalid checkpoint metadata')
-    metadata = json.loads(tensor_bytes(header))
+    return tensors, json.loads(tensor_bytes(header))
+
+
+def read(folder, sha, binding):
+    tensors, metadata = decode(read_bytes(folder, sha))
     schema = 'cuda_adamw_boundary_v1' if binding.get('device') == 'cuda:0' else 'cpu_adamw_boundary_v1'
     if not isinstance(metadata, dict) or metadata.get('schema') != schema or metadata.get('binding') != binding:
         raise ValueError('Checkpoint source, recipe or data binding mismatch')

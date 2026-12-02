@@ -1,5 +1,6 @@
 """Web-authorized model tasks and process-held advisory GPU leases."""
 from contextvars import ContextVar
+import errno
 import hashlib
 import json
 import os
@@ -9,22 +10,29 @@ import secrets
 from threading import Event, RLock
 import time
 
+from .protocol import digest
+
 ROOT = Path(__file__).resolve().parents[2]
 GPU_LOCK = ROOT / 'data/learning/gpu.lock'
 LOCAL_LOOKUP = 'lookup'
+CHAT_INPUT_BUDGET_STAGES = {'chat_completing', 'chat_prefill', 'chat_generating'}
 _WEB_TASK = ContextVar('web_model_task', default=None)
 _EVALUATION_OBSERVER = ContextVar('evaluation_observer', default=None)
 _EVALUATION_REPORTS = ContextVar('evaluation_reports', default=None)
 CHAT_STAGES = {
     'chat_context', 'chat_checking', 'chat_launch', 'chat_runtime', 'chat_assets',
-    'chat_preflight', 'chat_tokenizing', 'chat_loading', 'chat_prefill', 'chat_generating',
+    'chat_preflight', 'chat_tokenizing', 'chat_listening', 'chat_loading', 'chat_initializing', 'chat_prefill', 'chat_generating',
     'chat_completing', 'chat_finalizing',
 }
-EVALUATION_STAGES = {'chat_context', 'chat_checking', 'chat_launch', 'chat_loading',
+EVALUATION_STAGES = {'chat_context', 'chat_checking', 'chat_launch', 'chat_listening', 'chat_loading', 'chat_initializing',
                      'chat_tokenizing', 'chat_completing', 'chat_finalizing'}
 
 
 class ModelPowerRequired(PermissionError):
+    pass
+
+
+class GpuLeaseBusy(RuntimeError):
     pass
 
 
@@ -63,8 +71,9 @@ class WebModelTask:
         self.terminators = set()
         self.phase_starts = [('queued', time.monotonic())]
         self.stop_requested = None
-        self.load_percent = None
+        self.load_reports = {}
         self.input_budget = None
+        self.learning_wait = None
 
     @contextmanager
     def activate(self):
@@ -73,6 +82,10 @@ class WebModelTask:
             yield
         finally:
             _WEB_TASK.reset(context)
+
+    @property
+    def load_percent(self):
+        return self.load_reports.get(len(self.phase_starts) - 1)
 
     def force_stop(self):
         self.cancel.set()
@@ -104,12 +117,18 @@ def observe_evaluation_stages(callback):
 
 @contextmanager
 def capture_evaluation_reports():
-    reports = []
+    reports = ([], [])
     token = _EVALUATION_REPORTS.set(reports)
     try:
         yield reports
     finally:
         _EVALUATION_REPORTS.reset(token)
+
+
+def report_evaluation_request(body, compare):
+    reports = _EVALUATION_REPORTS.get()
+    if reports is not None:
+        reports[1].append({'request_sha256': digest(body), 'adapter_neutral_sha256': digest(compare(body))})
 
 
 def report_chat_stage(stage, *, input_budget=None):
@@ -125,11 +144,19 @@ def report_chat_stage(stage, *, input_budget=None):
         if task.cancel.is_set() or task.phase_starts[-1][0] == stage:
             return
         task.phase_starts.append((stage, time.monotonic()))
-        task.load_percent = None
         task.input_budget = input_budget
     if task.on_progress is not None:
         task.on_progress(stage)
     return True
+
+
+def chat_completion_budget():
+    if not web_chat_routes_allowed():
+        return None
+    task = _WEB_TASK.get()
+    with task.lock:
+        if task.phase_starts[-1][0] == 'chat_completing':
+            return task.input_budget
 
 
 def report_chat_load(fraction):
@@ -139,8 +166,18 @@ def report_chat_load(fraction):
     percent = int(fraction * 100)
     with task.lock:
         if not task.cancel.is_set() and task.phase_starts[-1][0] == 'chat_loading':
-            if task.load_percent is None or percent > task.load_percent:
-                task.load_percent = percent
+            index = len(task.phase_starts) - 1
+            if percent > task.load_reports.get(index, 0):
+                task.load_reports[index] = percent
+
+
+def report_learning_wait(reason, idle_seconds, required_seconds):
+    task = _WEB_TASK.get()
+    if task is None or task.mode != 'training':
+        return
+    with task.lock:
+        if not task.cancel.is_set():
+            task.learning_wait = {'reason': reason, 'idle_seconds': idle_seconds, 'required_seconds': required_seconds}
 
 
 def chat_timing():
@@ -153,12 +190,15 @@ def chat_timing():
             return None
         ended = task.stop_requested if task.stop_requested is not None else time.monotonic()
         inference = dict(task.inference_timing) if task.inference_timing and not task.cancel.is_set() else None
+        load_reports = dict(task.load_reports)
     origin = points[0][1]
     offsets = [round((stamp - origin) * 1000) for _, stamp in points]
     total = round((ended - origin) * 1000)
     durations = [finish - start for start, finish in zip(offsets, offsets[1:] + [total], strict=True)]
-    timing = {'total_ms': total, 'stages': [{'stage': name, 'elapsed_ms': duration}
-                                          for (name, _), duration in zip(points, durations, strict=True)]}
+    stages = [{'stage': name, 'elapsed_ms': duration} for (name, _), duration in zip(points, durations, strict=True)]
+    for index, percent in load_reports.items():
+        stages[index]['load_percent'] = percent
+    timing = {'total_ms': total, 'stages': stages}
     if inference is not None:
         timing['inference'] = inference
     return timing
@@ -173,7 +213,7 @@ def _reported_inference_timing(timings):
     return {key: round(value) for key, value in values.items()}
 
 
-def report_chat_usage(input_tokens, output_tokens, *, timings=None):
+def report_chat_usage(input_tokens, output_tokens, *, timings=None, initial_input_tokens=None):
     task = _WEB_TASK.get()
     if task is None or task.cancel.is_set():
         return
@@ -182,7 +222,7 @@ def report_chat_usage(input_tokens, output_tokens, *, timings=None):
         return
     inference = _reported_inference_timing(timings)
     if reports is not None:
-        reports.append((input_tokens, output_tokens, inference))
+        reports[0].append((input_tokens, output_tokens, inference))
     if task.mode != 'chat':
         return
     if task.inference_timing is not None:
@@ -199,6 +239,10 @@ def report_chat_usage(input_tokens, output_tokens, *, timings=None):
     task.token_usage['input_tokens'] += input_tokens
     task.token_usage['output_tokens'] += output_tokens
     task.token_usage['model_calls'] += 1
+    if task.token_usage['model_calls'] > 1:
+        task.token_usage.pop('initial_input_tokens', None)
+    elif type(initial_input_tokens) is int and input_tokens <= initial_input_tokens < 2**53:
+        task.token_usage['initial_input_tokens'] = initial_input_tokens
 
 
 def chat_token_usage():
@@ -291,7 +335,8 @@ def gpu_lease(path=None):
         try:
             acquire()
         except OSError as exc:
-            raise RuntimeError('Another local learning/inference process holds the GPU lease') from exc
+            error = GpuLeaseBusy if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK) else RuntimeError
+            raise error('Another local learning/inference process holds the GPU lease') from exc
         try:
             yield
         finally:

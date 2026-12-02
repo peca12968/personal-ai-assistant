@@ -87,6 +87,26 @@ class LocalChatBudgetTests(unittest.TestCase):
         layouts = local_chat_budget.compact_prompt_layouts(request_messages(pinned), pinned['prompt'])
         self.assertTrue(all(row[0]['content'] != local_chat_budget.BRIEF_MESSAGE_GUIDANCE for row in layouts))
 
+    def test_bf16_retained_choice_order_stays_in_the_compact_prompt(self):
+        from assistant.qwen27_engine import ALIAS, DAILY_IIS_GUIDANCE, Qwen27Engine, engine_description
+
+        question = '回到展牌校對。用撤回後你列出的第二個。請交單行 JSON，只填位置。'
+        context = make_context(question, [], [])
+        reference = {'工作名稱':'展牌校對','撤回訊息':3,'顯示訊息':4,'選項原句':'要選黑格還是銀格？',
+                     '本輪所指':'當時顯示的第二個選項','該項原文':'銀格'}
+        context.update(engine_selection={**engine_description(), 'interface':'local_iis_chat'},
+                       documents={'catalog': [], 'excerpts': []}, 本輪接續=reference)
+        with web_model_task('chat'):
+            actual = Qwen27Engine.format_messages(render_prompt(context), alias=ALIAS, live_description=engine_description)
+            legacy = Qwen27Engine.format_messages(render_prompt({**context, '本輪接續':{'目前各欄':{}}}),
+                                                   alias=ALIAS, live_description=engine_description)
+        self.assertTrue(actual[0]['content'].startswith(DAILY_IIS_GUIDANCE))
+        self.assertIn('只套用於工作名稱所指的選擇', actual[0]['content'])
+        data = json.loads(actual[1]['content'].split('\n', 1)[1])
+        self.assertEqual(data['本輪接續'], reference)
+        self.assertEqual(data['current_request'], question)
+        self.assertFalse(legacy[0]['content'].startswith(DAILY_IIS_GUIDANCE))
+
     def test_scoped_q8_form_layout_preserves_current_confirmation_and_dialogue(self):
         from assistant.qwen27_engine import ALIAS, Q8_ALIAS, Qwen27Engine
 

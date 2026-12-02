@@ -247,9 +247,14 @@ def _delivery(db, sid, gid):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def published_names(db, sid, gid):
+def published_files(db, sid, gid):
     delivery = _delivery(db, sid, gid)
-    return [receipt['name'] for receipt in delivery[2]] if delivery else []
+    files = []
+    for receipt in delivery[2] if delivery else ():
+        digest = receipt.get('sha256')
+        files.append({'name': receipt['name'],
+                      'sha256': digest if isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest) else None})
+    return files
 
 
 def available(db, sid, gid, names, earlier=()):
@@ -369,6 +374,73 @@ def read_sources(steps, names):
             and source['filename'].casefold() in names]
 
 
+def withdrawn_references(steps, names):
+    return {source['citation']: source['filename'] for step in steps
+            if (source := step['observation'].get('previous_file'))
+            and source['filename'].casefold() not in names}
+
+
+def withdrawn_steps(steps, withdrawn):
+    if not withdrawn:
+        return {}
+    affected = {}
+    for step in steps:
+        observation = step['observation']
+        references = [entry['citation'] for entry in observation.get('previous_file_citations', ())]
+        if isinstance(failed := observation.get('failed_action'), dict):
+            references.extend(_references(failed, observation))
+        files = list(dict.fromkeys(withdrawn[ref] for ref in references if ref in withdrawn))
+        if files:
+            affected[step['sequence']] = files
+    return affected
+
+
+def prompt_steps(steps, seen, withdrawn):
+    excluded = {'companion_profile', 'engine_selection', 'previous_file'}
+    result = []
+    for step in steps:
+        action = step['action']
+        if files := withdrawn.get(step['sequence']):
+            observation = {'error': '原步驟引用已撤回的上一階段檔案，請依現行來源接續。',
+                           'withdrawn_previous_files': files}
+            if action['tool'] == 'write_artifact':
+                observation['unavailable_draft'] = action['args']['filename']
+            action = {'tool': 'invalid', 'args': {}, 'note': '原步驟保留於歷史。'}
+        else:
+            observation = {key: value for key, value in step['observation'].items()
+                           if key not in excluded or (key == 'previous_file' and value in seen)}
+        result.append({**step, 'action': action, 'observation': observation})
+    return result
+
+
+def question_uses_withdrawn_file(question, withdrawn):
+    return any(token in withdrawn for token in _MARKER.findall(question))
+
+
+def prompt_replies(replies, withdrawn):
+    projected = goal_reply_sources.without_positions(replies)
+    replacements = []
+    if withdrawn:
+        for source, reply in zip(replies, projected, strict=True):
+            if not question_uses_withdrawn_file(source['question'], withdrawn):
+                continue
+            reply['question'] = '原提問引用已撤回的檔案。只採用這則補充中可獨立確認的內容。'
+            start = source['notes_start']
+            end = start + len(goal_reply_sources.note(source['question'], source['answer']))
+            replacements.append((start, end, goal_reply_sources.note(reply['question'], source['answer'])))
+    return projected, replacements
+
+
+def check_delivery_scope(action, steps, withdrawn):
+    if action['tool'] != 'deliver' or not withdrawn:
+        return
+    blocked = {step['action']['args']['filename'].casefold() for step in steps
+               if step['sequence'] in withdrawn and step['action']['tool'] == 'write_artifact'}
+    for name in action['args']['filenames']:
+        if name.casefold() in blocked:
+            raise ValueError(f'「{name}」引用已撤回的上一階段檔案。請依現行來源另存後交付。')
+
+
 def catalog(names, files, seen):
     observed = {source['filename'].casefold():source['citation'] for source in seen}
     return [{'filename':name,'available':key in files,
@@ -383,22 +455,24 @@ def recovery(action, metadata):
     return None
 
 
+def _references(action, observation):
+    args = action.get('args')
+    if action.get('tool') == 'ask' and isinstance(args, dict) and isinstance(question := args.get('question'), str):
+        yield from _MARKER.findall(question)
+    if isinstance(report := goal_reply_sources.saved_report(action, observation), str):
+        yield from _MARKER.findall(report)
+
+
 def citations(action, seen, observation=None):
-    args = action['args']
-    report = goal_reply_sources.saved_report(action, observation or {})
-    parts = [args['question']] if action['tool'] == 'ask' else []
-    if isinstance(report, str):
-        parts.append(report)
     by_token = {item['citation']:item for item in seen}
     checks = []
-    for part in parts:
-        for match in _MARKER.finditer(part):
-            source = by_token.get(match[0])
-            if source is None:
-                raise ValueError('成果或問題引用了本階段尚未查讀或已撤回的上一階段檔案。')
-            origin = ('supplement_goal_id', 'question_step') if 'supplement_goal_id' in source else (
-                'parent_goal_id', 'delivery_sequence')
-            checks.append({key: source[key] for key in ('citation', 'filename', *origin, 'sha256')})
+    for reference in _references(action, observation or {}):
+        source = by_token.get(reference)
+        if source is None:
+            raise ValueError('成果或問題引用了本階段尚未查讀或已撤回的上一階段檔案。')
+        origin = ('supplement_goal_id', 'question_step') if 'supplement_goal_id' in source else (
+            'parent_goal_id', 'delivery_sequence')
+        checks.append({key: source[key] for key in ('citation', 'filename', *origin, 'sha256')})
     return checks
 
 

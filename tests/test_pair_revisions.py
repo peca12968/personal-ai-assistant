@@ -4,6 +4,8 @@ from tempfile import TemporaryDirectory
 
 from assistant import conversation_reference, response_delivery
 from assistant.backup import create_backup, restore_backup
+from assistant.engine import Assistant
+from assistant.qwen27_engine import engine_description
 from assistant.store import Store
 from scripts.daily_delivery import DailyLocalEngine
 from scripts.daily_expenses import DailyAssistant
@@ -128,3 +130,88 @@ class PairRevisionTests(unittest.TestCase):
             for draft in ('左框／右框\n待定／山、谷', '右框／左框\n舊值／山、谷',
                           '先寫舊值。\n右框／左框\n待定／山、谷'):
                 self.assertEqual(conversation_reference.omit_pair_header(ctx,draft), draft)
+
+
+class RetainedChoiceOrderTests(unittest.TestCase):
+    withdrawal = '正式撤回「展牌校對」選定的位置。木格已停用，最後一欄只問要選銀格還是黑格。'
+    shown = '{"待確認":"請問你指的是「黑格」還是「銀格」？"}'
+    request = '回到展牌校對。用撤回後你列出的第二個。請交單行 JSON，只填位置。'
+
+    def start(self, root, *, shown=None, later=None):
+        store = Store(root / 'original' / 'assistant.sqlite3')
+        sid = store.new_session()
+        before = store.add_message(sid, 'user', self.withdrawal)
+        displayed = store.add_message(sid, 'assistant', self.shown if shown is None else shown)
+        for index in range(24):
+            store.add_message(sid, 'user', f'另一件事，清點插畫第 {index + 1} 套。')
+            store.add_message(sid, 'assistant', '已記下套數。')
+        if later:
+            store.add_message(sid, 'user', later)
+            store.add_message(sid, 'assistant', '了解。')
+        return store, sid, before, displayed
+
+    def test_ordinal_follows_displayed_order_after_a_long_interruption_and_restore(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            store, sid, before, displayed = self.start(root)
+            restore_backup(create_backup(store.path)['path'], root / 'copy')
+            copy = Store(root / 'copy' / 'assistant.sqlite3')
+            class BF16(LocalDescription):
+                def describe(self):
+                    return engine_description()
+
+            reply = Assistant(copy, BF16()).ask(sid, self.request)
+            context = copy.answer_context(reply['id'])
+            self.assertNotIn(self.shown, [row['content'] for row in context['recent_conversation']])
+            reference = context['本輪接續']
+            self.assertEqual(reference['該項原文'], '銀格')
+            self.assertEqual(reference['撤回訊息'], before)
+            self.assertEqual(reference['顯示訊息'], displayed)
+
+    def test_ordinal_does_not_bind_an_unverified_choice_or_another_work(self):
+        for shown, later, request in (
+                (self.shown.replace('黑格', '木格'), None, self.request),
+                (self.shown, '展牌校對改選黑格。', self.request),
+                (self.shown, '我已選黑格。', self.request),
+                (self.shown, '補充：我就選黑格。', self.request),
+                (self.shown, None, self.request.replace('展牌校對', '展牌撤場')),
+                (self.shown, None, '請翻譯「' + self.request + '」。')):
+            with self.subTest(shown=shown, later=later, request=request), TemporaryDirectory() as folder:
+                store, sid, _, _ = self.start(Path(folder), shown=shown, later=later)
+                reply = Assistant(store, LocalDescription()).ask(sid, request)
+                self.assertNotIn('本輪接續', store.answer_context(reply['id']))
+
+    def test_named_orders_keep_multiple_pending_works_separate(self):
+        from assistant.conversation_reference import retained_order, retained_order_request
+
+        notes = [
+            ('user', '正式撤回「色卡核對」選定的位置。最後一欄只問要選月臺、東廊還是窗台。'),
+            ('assistant', '{"位置":null,"待確認":"請問你指的是「窗台」、「月臺」還是「東廊」？"}'),
+            ('user', '正式撤回「色卡核對備份」選定的位置。最後一欄只問要選紅櫃、綠櫃、藍櫃或白櫃。'),
+            ('assistant', '{"位置":null,"待確認":"要選藍櫃、白櫃、紅櫃還是綠櫃？"}'),
+        ]
+        history = [{'id': mid, 'role': role, 'content': text} for mid, (role, text) in enumerate(notes, 1)]
+        cases = (
+            ('回到色卡核對。用撤回後你列出的第三個。', '東廊', 2),
+            ('接續色卡核對備份。採用當時你列出的第４項。', '綠櫃', 4),
+            ('接續色卡核對備份。採用當時你列出的最後一項。', '綠櫃', 4),
+            ('接續色卡核對。用撤回後你列出的第四個。', None, None),
+            ('採用當時你列出的第三個。', None, None),
+        )
+        for question, expected, displayed in cases:
+            with self.subTest(question=question):
+                request = retained_order_request({'current_request': question})
+                reference = retained_order(request, history) if request else None
+                self.assertEqual(reference['該項原文'] if reference else None, expected)
+                self.assertEqual(reference['顯示訊息'] if reference else None, displayed)
+
+        request = retained_order_request({'current_request': cases[0][0]})
+        self.assertIsNotNone(request)
+        for display in (
+            notes[1][1].replace('「窗台」', '「東廊」'),
+            notes[1][1].replace('「窗台」', '「後院」'),
+            notes[1][1].replace('「月臺」', '「月臺」、「月臺」'),
+        ):
+            with self.subTest(display=display):
+                revised = [history[0], {**history[1], 'content': display}, *history[2:]]
+                self.assertIsNone(retained_order(request, revised))

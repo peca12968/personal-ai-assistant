@@ -8,6 +8,9 @@ MODE = 'local_setting_followup'
 FIELD = 'setting_followup'
 PARENT_CHANGED = '原先的設定追問已變更，請重新查閱。'
 OWNER_QUESTION = '請問你指的是哪一位？'
+NAMED_TURN_FOCUS = 'named_setting_turn'
+RESOLVED_TURN_FOCUS = 'resolved_setting_turn'
+FOCUS_RULES = (NAMED_TURN_FOCUS, RESOLVED_TURN_FOCUS)
 _NAME = named_setting_read._NAME
 _REPLY_PREFIX = r'(?:我指(?:的)?(?:是)?|這次說的是)?'
 _OWNER_REPLY = re.compile(rf'(?!{_REPLY_PREFIX}(?:不是|不要|不查|別查|先別|除了)){_REPLY_PREFIX}(?P<owner>{_NAME})[。！]?')
@@ -42,16 +45,29 @@ def reply_owner(question):
 
 
 def pending(db, sid, before):
-    rows = db.execute('''SELECT m.id,m.role,m.content,c.payload FROM messages m
+    rows = db.execute('''SELECT m.id,m.role,m.content,
+                         CASE WHEN length(CAST(c.payload AS BLOB))<=? AND json_valid(c.payload)
+                            THEN CASE WHEN json_extract(c.payload,'$.response_mode') IN (?,?) THEN c.payload END END
+                         FROM messages m
                          LEFT JOIN answer_contexts c ON c.message_id=m.id
-                         WHERE m.session_id=? AND m.id<? ORDER BY m.id DESC LIMIT 33''', (sid, before))
+                         WHERE m.session_id=? AND m.id<? ORDER BY m.id DESC LIMIT 33''',
+                      (local_answer_receipts.MAX_JSON_BYTES, MODE, named_setting_read.MODE, sid, before))
     for mid, role, text, raw in rows:
         if role == 'user' and named_setting_read._claims(text):
             continue
-        if role != 'assistant' or not raw or text != OWNER_QUESTION:
+        if role != 'assistant' or not raw:
             return None
         context = local_answer_receipts.load_context(raw)
-        if not isinstance(context, dict) or context.get('response_mode') != MODE:
+        if not isinstance(context, dict):
+            return None
+        if context.get('response_mode') == named_setting_read.MODE:
+            receipt = context.get(named_setting_read.FIELD)
+            if isinstance(receipt, dict) and isinstance(receipt.get('plan'), dict) and 'update' in receipt['plan']:
+                local_answer_receipts.checked_row(db, mid, context, named_setting_read.MODE,
+                                                 named_setting_read.FIELD, named_setting_read.validate,
+                                                 validate_origin=named_setting_read.validate_origin)
+                continue
+        if text != OWNER_QUESTION or context.get('response_mode') != MODE:
             return None
         # Validate the original question and its conversation boundary before reusing its field.
         receipt = local_answer_receipts.checked_row(db, mid, context, MODE, FIELD, validate,
@@ -60,16 +76,44 @@ def pending(db, sid, before):
     return None
 
 
-def _focus(db, sid, before, field):
+def _resolved_owner(db, sid, before, user_id, owner):
+    row = db.execute('''SELECT m.id,
+                         CASE WHEN length(CAST(c.payload AS BLOB))<=? AND json_valid(c.payload)
+                            THEN CASE WHEN json_extract(c.payload,'$.response_mode')=? THEN c.payload END END
+                        FROM messages m JOIN answer_contexts c ON c.message_id=m.id
+                        JOIN answer_runs r ON r.answer_message_id=m.id
+                        WHERE m.id=(SELECT id FROM messages WHERE session_id=? AND id<?
+                                    ORDER BY id DESC LIMIT 1)
+                          AND r.user_message_id=?''',
+                     (local_answer_receipts.MAX_JSON_BYTES, MODE, sid, before, user_id)).fetchone()
+    if row is None or row[1] is None:
+        return False
+    context = local_answer_receipts.load_context(row[1])
+    receipt = local_answer_receipts.checked_row(db, row[0], context, MODE, FIELD, validate,
+                                                validate_origin=validate_origin)
+    plan = receipt['plan']
+    return plan['parent'] is not None and plan['owner'] == owner
+
+
+def _focus(db, sid, before, field, *, focus_rule):
     latest = db.execute("""SELECT id,content FROM messages WHERE session_id=? AND role='user' AND id<?
                            ORDER BY id DESC LIMIT 1""", (sid, before)).fetchone()
     if latest is None:
         return None, None
-    mid, text = latest
-    explicit = _FOCUS.fullmatch(text.strip())
+    mid, raw = latest
+    text = raw.strip()
+    explicit = _FOCUS.fullmatch(text)
     if explicit:
         return explicit['owner'], mid
-    owners = {who for who, claimed, _, action, _ in named_setting_read._claims(text)
+    if focus_rule in FOCUS_RULES:
+        if update := named_setting_read._update(text):
+            return update['owner'], mid
+        if lookup := named_setting_read._request(text):
+            return lookup['owner'], mid
+    if (focus_rule == RESOLVED_TURN_FOCUS and (owner := reply_owner(text))
+            and _resolved_owner(db, sid, before, mid, owner)):
+        return owner, mid
+    owners = {who for who, claimed, _, action, _ in named_setting_read._claims(raw)
               if claimed == field and action != 'withdraw'}
     return (next(iter(owners)), mid) if len(owners) == 1 else (None, mid)
 
@@ -84,13 +128,15 @@ def accepts(store, sid, question, before):
         return False
     with store.connect() as db:
         db.execute('BEGIN')
-        return _focus(db, sid, before, spec[0])[0] is not None if spec else pending(db, sid, before) is not None
+        if spec:
+            return _focus(db, sid, before, spec[0], focus_rule=RESOLVED_TURN_FOCUS)[0] is not None
+        return pending(db, sid, before) is not None
 
 
-def capture(db, sid, question, *, before, expected_parent=None):
+def capture(db, sid, question, *, before, expected_parent=None, focus_rule=RESOLVED_TURN_FOCUS):
     if spec := opening(question):
         field, missing_literal = spec
-        owner, focus = _focus(db, sid, before, field)
+        owner, focus = _focus(db, sid, before, field, focus_rule=focus_rule)
         parent = None
     else:
         owner = reply_owner(question)
@@ -104,8 +150,11 @@ def capture(db, sid, question, *, before, expected_parent=None):
         raise ValueError(PARENT_CHANGED)
     sources = named_setting_read.capture(db, sid, _literal(owner, field, missing_literal),
                                          before=before)['sources'] if owner else []
-    return {'request': question, 'owner': owner, 'field': field, 'missing_literal': missing_literal,
+    plan = {'request': question, 'owner': owner, 'field': field, 'missing_literal': missing_literal,
             'focus': focus, 'parent': parent, 'sources': sources}
+    if spec and focus_rule is not None:
+        plan['focus_rule'] = focus_rule
+    return plan
 
 
 def _literal(owner, field, missing_literal):
@@ -114,8 +163,10 @@ def _literal(owner, field, missing_literal):
 
 
 def evaluate(plan):
-    if (not isinstance(plan, dict)
-            or set(plan) != {'request', 'owner', 'field', 'missing_literal', 'focus', 'parent', 'sources'}):
+    fields = {'request', 'owner', 'field', 'missing_literal', 'focus', 'parent', 'sources'}
+    if (not isinstance(plan, dict) or set(plan) not in (fields, fields | {'focus_rule'})
+            or ('focus_rule' in plan and
+                (plan['focus_rule'] not in FOCUS_RULES or plan['parent'] is not None))):
         raise ValueError('設定接續紀錄格式不符。')
     question, owner, field = plan['request'], plan['owner'], plan['field']
     parent, focus, missing_literal = plan['parent'], plan['focus'], plan['missing_literal']
@@ -149,7 +200,8 @@ def validate(receipt, delivered, question):
 
 
 def validate_origin(db, sid, before, plan):
-    if capture(db, sid, plan['request'], before=before, expected_parent=plan['parent']) != plan:
+    if capture(db, sid, plan['request'], before=before, expected_parent=plan['parent'],
+               focus_rule=plan.get('focus_rule')) != plan:
         raise ValueError('設定接續的原文或對話來源已變更。')
 
 

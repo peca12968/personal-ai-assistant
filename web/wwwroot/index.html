@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>個人 AI 助理</title>
-  <link rel="stylesheet" href="/chat.css?v=revision-types-v1">
+  <link rel="stylesheet" href="/chat.css?v=learning-preflight-v1">
   <script src="/game-player.js?v=1" defer></script>
   <script src="/snake-player.js?v=1" defer></script>
-  <script src="/chat.js?v=adjacent-formal-confirmation-v1" defer></script>
+  <script src="/chat.js?v=qwen-saved-load-progress-v1" defer></script>
 </head>
 <body>
   <aside class="sidebar" id="sidebar">
@@ -25,8 +25,13 @@
       <div class="conversation"><h1 id="title">新對話</h1></div>
       <div class="model-settings">
         <label class="sr-only" for="model-select">聊天模型</label>
-        <select id="model-select" aria-describedby="model-quota" disabled><option>正在取得本機模型</option></select>
+        <select id="model-select" aria-describedby="model-quota model-availability" disabled><option>正在取得本機模型</option></select>
         <p id="model-quota" aria-live="polite"></p>
+        <p id="model-availability" role="status" hidden></p>
+        <div id="model-recovery" hidden>
+          <button id="model-source-details" type="button">查看更正狀態</button>
+          <button id="model-recover-base" type="button" disabled>改用 BF16 底座</button>
+        </div>
       </div>
       <div class="power-panel" role="group" aria-label="模型運作模式">
         <div class="power">
@@ -140,7 +145,7 @@
       <p id="work-goal-detail-parent" class="document-example" hidden></p>
       <section id="work-goal-parent-files" class="work-goal-evidence" aria-labelledby="work-goal-parent-files-title" hidden>
         <h4 id="work-goal-parent-files-title">上一階段已交付的檔案</h4>
-        <ul id="work-goal-parent-files-list"></ul>
+        <ul id="work-goal-parent-files-list" class="documents-items"></ul>
       </section>
       <section id="work-goal-stage-confirmation" class="work-goal-evidence" aria-labelledby="work-goal-stage-confirmation-title" hidden>
         <h4 id="work-goal-stage-confirmation-title">本階段核定</h4>
@@ -263,11 +268,17 @@
   <dialog id="message-lines-dialog" aria-labelledby="message-lines-title">
     <div class="dialog-title"><h2 id="message-lines-title">指定訊息行號</h2><button type="button" data-close="message-lines-dialog" aria-label="關閉">×</button></div>
     <form id="message-lines-form">
-      <p>依原文的換行計算。</p>
-      <label for="message-lines-start">起始行</label>
-      <input id="message-lines-start" type="number" min="1" max="999999" step="1" required>
-      <label for="message-lines-end">結束行（選填）</label>
-      <input id="message-lines-end" type="number" min="1" max="999999" step="1">
+      <div class="message-line-fields">
+        <label>起始行<input id="message-lines-start" type="number" min="1" max="999999" step="1" required></label>
+        <label>結束行（選填）<input id="message-lines-end" type="number" min="1" max="999999" step="1"></label>
+      </div>
+      <p class="dialog-status">點選原文可選一行，再點另一行可選範圍。</p>
+      <div class="message-line-navigation">
+        <p id="message-lines-caption" class="dialog-status" role="status"></p>
+        <button id="message-lines-previous" type="button" aria-controls="message-lines-preview" disabled>上一頁</button>
+        <button id="message-lines-next" type="button" aria-controls="message-lines-preview" disabled>下一頁</button>
+      </div>
+      <div id="message-lines-preview" class="message-line-preview" aria-label="原文行預覽"></div>
       <p id="message-lines-status" role="status"></p>
       <div class="dialog-actions"><button type="submit" class="primary">套用到草稿</button></div>
     </form>
@@ -408,7 +419,7 @@
   </dialog>
   <dialog id="learning-dialog" class="learning-dialog">
     <div class="dialog-title"><h2>本機模型學習</h2><button type="button" data-close="learning-dialog" aria-label="關閉">×</button></div>
-    <p class="training-model">微調底座為 Qwen3.8-27B BF16。</p>
+    <p class="training-model" id="learning-starting-model" role="status">微調起點為原始 Qwen3.8-27B BF16。</p>
     <form id="learning-form">
       <div id="learning-edit-fields">
       <fieldset><legend>已確認的例子</legend><div id="examples"></div></fieldset>
@@ -429,10 +440,12 @@
       </div>
       <button id="refresh-learning" type="button">重新整理例子</button>
       <button id="clear-learning-baseline" type="button" hidden>改為重新驗收底座</button>
+      <button id="clear-learning-continuation" type="button" hidden>改從原始 BF16 開始</button>
       <label for="holdout-question">驗收問題（使用和訓練題不同的情境、事實或條件）</label>
       <textarea id="holdout-question" rows="2" maxlength="2000" required></textarea>
       <label for="holdout-answer">驗收的完整答案</label>
       <textarea id="holdout-answer" rows="2" maxlength="2000" required></textarea>
+      <label><input id="holdout-question-recall" type="checkbox"> 無提示回想（答案不得出現在題目或前文）</label>
       <details id="holdout-question-alternate-options">
         <summary>接受另一種完整答案</summary>
         <label for="holdout-question-alternate">替代答案</label>
@@ -458,6 +471,7 @@
         <textarea id="holdout-question-2" rows="2" maxlength="2000"></textarea>
         <label for="holdout-answer-2">第二道的完整答案</label>
         <textarea id="holdout-answer-2" rows="2" maxlength="2000"></textarea>
+        <label><input id="holdout-question-2-recall" type="checkbox"> 無提示回想（答案不得出現在題目或前文）</label>
         <details id="holdout-question-2-alternate-options">
           <summary>接受另一種完整答案</summary>
           <label for="holdout-question-2-alternate">第二道未見題的替代答案</label>

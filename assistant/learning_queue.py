@@ -114,6 +114,17 @@ def latest(db, item_id):
     return decode(row)
 
 
+def latest_for_feedback(db, message_id):
+    entries = []
+    for raw in db.execute(LATEST + " WHERE q.source_json<>'null'"):
+        entry = decode(raw)
+        if entry['source']['message_id'] == message_id:
+            entries.append(entry)
+    if len(entries) > 1:
+        raise ValueError('這則回覆有多個學習例子，請先從學習佇列核對。')
+    return entries[0] if entries else None
+
+
 def observed(store, db, row):
     row['readiness'] = ('withdrawn' if row['status'] == 'withdrawn' else
                         'ready' if source_current(store, db, row['source']) else 'needs_review')

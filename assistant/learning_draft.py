@@ -26,9 +26,11 @@ def _choices(selection, limit):
 
 def validate_case(case):
     if not isinstance(case, dict) or not {'prompt', 'answer'} <= case.keys() <= {
-        'prompt', 'answer', 'history', 'alternate_answer'
+        'prompt', 'answer', 'history', 'alternate_answer', 'recall'
     }:
         raise ValueError('微調題目需包含問題與答案，可選填前文與一種替代答案。')
+    if 'recall' in case and case['recall'] is not True:
+        raise ValueError('無提示回想欄位只能勾選或省略。')
     values = [case['prompt'], case['answer']]
     if 'alternate_answer' in case:
         values.append(case['alternate_answer'])
@@ -58,7 +60,8 @@ def history_messages(case):
 
 
 def validate(draft):
-    if not isinstance(draft, dict) or set(draft) != {'selection', 'holdout', 'second_holdout', 'retention', 'baseline'}:
+    required = {'selection', 'holdout', 'second_holdout', 'retention', 'baseline'}
+    if not isinstance(draft, dict) or not required <= draft.keys() <= required | {'continue_from'}:
         raise ValueError('微調草稿欄位不符。')
     _choices(draft['selection'], MAX_ITEMS)
     retention = draft['retention']
@@ -67,6 +70,10 @@ def validate(draft):
     for case in [draft['holdout'], draft['second_holdout'], *retention]:
         validate_case(case)
     baseline = draft['baseline']
+    if 'continue_from' in draft:
+        identifier(draft['continue_from'])
+        if baseline is not None:
+            raise ValueError('接續微調草稿需由原適配器重新作答，不能同時沿用底座驗收。')
     if baseline is not None:
         required = {'id', 'selection', 'retention'}
         if (not isinstance(baseline, dict) or set(baseline) not in (required, required | {'kind'})

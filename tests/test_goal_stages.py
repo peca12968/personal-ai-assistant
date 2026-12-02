@@ -697,6 +697,49 @@ class GoalStageTests(unittest.TestCase):
         self.assertNotIn('X82', engine.prompts[1])
         validate_database(self.store.path)
 
+    def test_previous_stage_download_is_pinned_to_its_receipt_with_same_named_outputs(self):
+        from assistant import web_goals
+
+        filename = '點交.csv'
+
+        def publish(title, label, *, parent=None):
+            objective = f'{title}，交付「{filename}」。'
+            gid = a.create_goal(self.store, self.sid, objective, file_delivery=True, parent_id=parent)
+            text = f'品項,貼紙碼\n布袋,{label}\n'
+            result = a.run_goal(self.store, self.sid, gid, ScriptedEngine(
+                action('write_artifact', filename=filename, content=text),
+                action('deliver', filenames=[filename], report=title)))
+            self.assertEqual(result['status'], 'report_ready')
+            return gid, text, web_goals.read(self.store, self.sid, gid)['files'][0]
+
+        parent, original, old = publish('前階段核定', 'F96')
+        _, _, other = publish('另一份同名交付', 'X82')
+        self.store.import_document_bytes(self.sid, '本階段補充.txt', '補充本階段的作業說明。'.encode('utf8'))
+        child, revised, current = publish('本階段修正版', 'N24', parent=parent)
+        view = web_goals.read(self.store, self.sid, child)
+        self.assertEqual(view['previous_stage']['file_receipts'], [old])
+        self.assertEqual(view['files'], [current])
+        history = web_goals.download(self.store, self.sid, child, filename, old['sha256'], previous_stage=True)
+        self.assertEqual(history, {**old, 'content': original})
+        self.assertEqual(web_goals.download(self.store, self.sid, child, filename, current['sha256'])['content'], revised)
+        with self.assertRaises(goal_guidance.StaleGuidance):
+            web_goals.download(self.store, self.sid, parent, filename, old['sha256'])
+        for entry in (current, other):
+            with self.assertRaises(goal_guidance.StaleGuidance):
+                web_goals.download(self.store, self.sid, child, filename, entry['sha256'], previous_stage=True)
+        with self.assertRaises(goal_guidance.StaleGuidance):
+            web_goals.download(self.store, self.store.new_session(), child, filename, old['sha256'], previous_stage=True)
+
+        restored = self.root / 'previous-delivery-restored'
+        restore_backup(create_backup(self.store.path)['path'], restored)
+        clone = Store(restored / 'assistant.sqlite3')
+        self.assertEqual(web_goals.download(clone, self.sid, child, filename, old['sha256'], previous_stage=True), history)
+        with clone.connect() as db:
+            db.execute('UPDATE autonomous_artifacts SET content=? WHERE goal_id=? AND file_key=?',
+                       (original.replace('F96', 'ZZ7'), parent, filename.casefold()))
+        with self.assertRaisesRegex(ValueError, '指紋不一致'):
+            web_goals.download(clone, self.sid, child, filename, old['sha256'], previous_stage=True)
+
     def test_stage_upload_closes_one_missing_file_and_retains_the_prior_read(self):
         from assistant import web_goals
         from assistant.goal_guidance import StaleGuidance
@@ -1195,6 +1238,136 @@ class GoalStageTests(unittest.TestCase):
             action('read', document_id=did, start_line=1, end_line=1)), max_steps=1)
         self.assertEqual(result['sources'], [])
         self.assertEqual(result['steps'][0]['observation']['requested_ranges'][0]['status'], 'document_not_attached')
+
+    def test_withdrawn_stage_question_is_hidden_but_its_user_reply_remains_available(self):
+        parent = self.delivered_parent()
+        child = a.create_goal(self.store, self.sid,
+            '請讀取上一階段已交付的「booking.json」。核對本次集合資訊。', parent_id=parent)
+        question = '前次場地青杉間 [上一階段檔案#1]，請提供本次集合地點？'
+        waiting = a.run_goal(self.store, self.sid, child, ScriptedEngine(
+            action('read_previous_file', filename='booking.json'), action('ask', question=question)))
+        self.assertEqual(waiting['status'], 'needs_input')
+        reply = '本次集合地點已確認為北門警衛室。'
+        a.reply(self.store, self.sid, child, reply,
+                expected_fingerprint=reply_snapshot(self.store, self.sid, child)['fingerprint'])
+        view = goal_guidance.snapshot(self.store, self.sid, child)
+        guidance = '交付文字用繁體中文。'
+        goal_guidance.save(self.store, self.sid, child, guidance, expected_fingerprint=view['fingerprint'])
+        current_question = '請確認本次集合時間？'
+        a.run_goal(self.store, self.sid, child, ScriptedEngine(action('ask', question=current_question)))
+        a.reply(self.store, self.sid, child, '上午九點集合。',
+                expected_fingerprint=reply_snapshot(self.store, self.sid, child)['fingerprint'])
+        view = goal_guidance.snapshot(self.store, self.sid, child)
+        goal_guidance.save(self.store, self.sid, child,
+                           '不用再讀上一階段已交付的「booking.json」。',
+                           expected_fingerprint=view['fingerprint'])
+        backup = create_backup(self.store.path)
+        restored = self.root / 'restored-reply-scope'
+        restore_backup(backup['path'], restored)
+        copy = Store(restored / 'assistant.sqlite3')
+        engine = ScriptedEngine(action('finish', report='北門警衛室。[補充#2] 上午九點集合。[補充#3]'))
+        result = a.run_goal(copy, self.sid, child, engine)
+        self.assertEqual(result['status'], 'report_ready')
+        self.assertNotIn('青杉間', engine.prompts[0])
+        self.assertIn(reply, engine.prompts[0])
+        self.assertIn(guidance, engine.prompts[0])
+        self.assertIn(current_question, engine.prompts[0])
+        self.assertEqual([row['question'] for row in result['reply_sources']], [question, current_question])
+        validate_database(copy.path)
+
+    def test_withdrawn_stage_source_does_not_keep_its_cited_draft_current(self):
+        from assistant import web_goals
+        from assistant.html_chat import ChatApp
+
+        parent = a.create_goal(self.store, self.sid, '交付兩份查驗來源。', file_delivery=True)
+        a.run_goal(self.store, self.sid, parent, ScriptedEngine(
+            action('write_artifact', filename='封條.md', content='封條碼：W42-GARNET-93'),
+            action('write_artifact', filename='路線.md', content='路線碼：R73-CEDAR-29'),
+            action('deliver', filenames=['封條.md', '路線.md'], report='已交付兩份來源。')))
+        child = a.create_goal(self.store, self.sid,
+            '請查讀上一階段已交付的「封條.md」和「路線.md」。整理交接檔案。',
+            parent_id=parent, file_delivery=True)
+        withdrawn, retained = '封條草稿.md', '路線草稿.md'
+        draft = '封條 W42-GARNET-93。[上一階段檔案#1]'
+        current = '路線 R73-CEDAR-29。[上一階段檔案#2]'
+        before = a.run_goal(self.store, self.sid, child, ScriptedEngine(
+            action('read_previous_file', filename='封條.md'),
+            action('read_previous_file', filename='路線.md'),
+            action('write_artifact', filename=withdrawn, content=draft),
+            action('write_artifact', filename=retained, content=current)), max_steps=4)
+        self.assertEqual(before['status'], 'paused')
+        observed = [step['observation'].get('previous_file_citations') for step in before['steps']]
+        self.assertEqual([step['action']['tool'] for step in before['steps']],
+                         ['read_previous_file', 'read_previous_file', 'write_artifact', 'write_artifact'], before['steps'])
+        self.assertEqual(observed[2][0]['filename'], '封條.md')
+        view = web_goals.read(self.store, self.sid, child)
+        self.assertEqual(view['previous_stage']['active_files'], ['封條.md', '路線.md'])
+        app = ChatApp(self.store, controlled=True)
+        updated = app.dispatch('reply-goal', {'sid': self.sid, 'goal': child, 'fingerprint': view['fingerprint'],
+                               'work_guidance': True, 'answer': '本階段不用再讀上一階段已交付的「封條.md」。'})
+        self.assertEqual(updated['previous_stage']['active_files'], ['路線.md'])
+        self.assertEqual(updated['previous_stage']['file_receipts'], view['previous_stage']['file_receipts'])
+        self.assertEqual(app.mode, 'off')
+        backup = create_backup(self.store.path)
+        restored = self.root / 'source-withdrawn'
+        restore_backup(backup['path'], restored)
+        copy = Store(restored / 'assistant.sqlite3')
+        self.assertEqual(web_goals.read(copy, self.sid, child)['previous_stage']['active_files'], ['路線.md'])
+        engine = ScriptedEngine(
+            action('deliver', filenames=[withdrawn], report='將草稿正式交付。'),
+            action('write_artifact', filename='改名封條.md', content=draft),
+            action('deliver', filenames=[retained], report='已交付現行路線。[上一階段檔案#2]'))
+        result = a.run_goal(copy, self.sid, child, engine, max_steps=3)
+        with self.subTest('prompt'):
+            self.assertNotIn('W42-GARNET-93', '\n'.join(engine.prompts))
+            self.assertIn('R73-CEDAR-29', engine.prompts[0])
+        with self.subTest('delivery'):
+            self.assertEqual([step['action']['tool'] for step in result['steps'][4:]],
+                             ['invalid', 'invalid', 'deliver'])
+            self.assertEqual(result['status'], 'report_ready')
+            self.assertEqual(result['steps'][-1]['action']['args']['filenames'], [retained])
+            self.assertEqual({row['name'] for row in result['artifacts']}, {withdrawn, retained})
+        self.assertEqual(artifacts._record(copy, child, withdrawn)['content'], draft)
+        self.assertEqual(result['steps'][:4], before['steps'])
+        validate_database(copy.path)
+
+    def test_withdrawn_stage_source_reopens_its_pending_question_for_recheck(self):
+        from assistant import web_goals
+        from assistant.html_chat import ChatApp
+
+        parent = self.delivered_parent()
+        prior = '請確認是否仍在青杉間集合 [上一階段檔案#1]？'
+        independent = '請確認本次集合時間？'
+        app = ChatApp(self.store, controlled=True)
+        children = []
+        for question, expected in ((prior, 'paused'), (independent, 'needs_input')):
+            with self.subTest(question=question):
+                child = a.create_goal(self.store, self.sid,
+                    '請讀取上一階段已交付的「booking.json」。整理本次集合資訊。',
+                    parent_id=parent, file_delivery=True)
+                children.append(child)
+                original = a.run_goal(self.store, self.sid, child, ScriptedEngine(
+                    action('read_previous_file', filename='booking.json'),
+                    action('ask', question=question, partial_result='舊場地青杉間 [上一階段檔案#1]。')))
+                self.assertEqual(original['status'], 'needs_input')
+                view = web_goals.read(self.store, self.sid, child)
+                after = app.dispatch('reply-goal', {'sid':self.sid,'goal':child,'fingerprint':view['fingerprint'],
+                    'work_guidance':True,'answer':'本階段不用再讀上一階段已交付的「booking.json」。'})
+                self.assertEqual(after['status'], expected)
+                self.assertEqual(after['question'], question if expected=='needs_input' else '')
+                self.assertEqual(after['can_reply'], expected=='needs_input')
+                self.assertEqual(a.get_goal(self.store, self.sid, child)['steps'], original['steps'])
+        self.assertEqual(app.mode, 'off')
+        backup = create_backup(self.store.path)
+        restored = self.root / 'withdrawn-question'
+        restore_backup(backup['path'], restored)
+        copy = Store(restored / 'assistant.sqlite3')
+        self.assertEqual(web_goals.read(copy, self.sid, children[1])['question'], independent)
+        engine = ScriptedEngine(action('ask', question='請提供本次集合地點？'))
+        reopened = a.run_goal(copy, self.sid, children[0], engine, max_steps=1)
+        self.assertEqual(reopened['question'], '請提供本次集合地點？')
+        self.assertNotIn('青杉間', engine.prompts[0])
+        validate_database(copy.path)
 
     def test_unfinished_wrong_session_and_active_parent_do_not_create_children(self):
         pending = a.create_goal(self.store, self.sid, '尚未完成')

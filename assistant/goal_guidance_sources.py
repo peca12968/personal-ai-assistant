@@ -79,19 +79,30 @@ def read(db, gid, notes, step_count):
     return sources
 
 
-def prompt_notes(notes, sources):
+def prompt_notes(notes, sources, *, replacements=()):
+    def history(start, end):
+        if not replacements:
+            return notes[start:end]
+        parts = []
+        cursor = start
+        for left, right, display in replacements:
+            if start <= left < right <= end:
+                parts.extend((notes[cursor:left], display))
+                cursor = right
+        return ''.join((*parts, notes[cursor:end]))
+
     if not sources:
-        return notes
+        return history(0, len(notes))
     segments = []
     cursor = 0
     for source in sources:
         start = source['notes_start']
         if start > cursor:
-            segments.append({'history': notes[cursor:start]})
+            segments.append({'history': history(cursor, start)})
         segments.append({key: source[key] for key in ('citation', 'steps_seen', 'content')})
         cursor = start + len(note(source['content'], source['steps_seen'], source['recorded_at']))
     if cursor < len(notes):
-        segments.append({'history': notes[cursor:]})
+        segments.append({'history': history(cursor, len(notes))})
     return segments
 
 

@@ -6,6 +6,9 @@ using System.Text;
 using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: false)
+    .AddEnvironmentVariables()
+    .AddCommandLine(args);
 builder.Services.AddHttpClient("localBridge", client => client.Timeout = TimeSpan.FromSeconds(40))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
     {
@@ -15,8 +18,10 @@ builder.Services.AddHttpClient("localBridge", client => client.Timeout = TimeSpa
     });
 var app = builder.Build();
 var runtimePath = Path.GetFullPath(app.Configuration["RuntimePath"] ?? "runtime", app.Environment.ContentRootPath);
-var readable = new HashSet<string> { "view", "status", "learning", "learn-draft", "trash", "draft", "correction", "documents", "document-line", "profile",
-    "improvement-previews", "improvement-preview", "game-html", "schedule-json", "current-field-json", "current-field-csv", "goals", "goal" };
+var readable = new HashSet<string> { "view", "status", "learning", "learn-draft", "trash", "draft", "correction", "documents", "document-line", "message-lines", "profile",
+    "improvement-previews", "improvement-preview", "game-html", "schedule-json", "current-field-json", "current-field-partial-json",
+    "current-field-history-json", "current-field-csv", "current-field-history-csv",
+    "comparison-json", "comparison-partial-json", "goals", "goal" };
 var writable = new HashSet<string>
 {
     "new", "ask", "retry", "confirm", "withdraw", "withdraw-correction", "learn", "learn-check", "learn-draft", "stop", "select",

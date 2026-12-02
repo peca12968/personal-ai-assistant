@@ -12,8 +12,9 @@ POLICY = 'personal_confirmation_format_v1'
 REPLY_POLICY = 'personal_confirmation_format_reply_v1'
 CHOICE_POLICY = 'personal_confirmation_format_choice_v1'
 CHOICE_REPLY_POLICY = 'personal_confirmation_format_choice_reply_v1'
+HANDOFF_REPLY_POLICY = 'personal_confirmation_handoff_reply_v1'
 OPENING_POLICIES = (POLICY, CHOICE_POLICY)
-REPLY_POLICIES = (REPLY_POLICY, CHOICE_REPLY_POLICY)
+REPLY_POLICIES = (REPLY_POLICY, CHOICE_REPLY_POLICY, HANDOFF_REPLY_POLICY)
 POLICIES = (*OPENING_POLICIES, *REPLY_POLICIES)
 MAX_CHOICES = 8
 MAX_MESSAGES = 48
@@ -87,6 +88,7 @@ class Pending(NamedTuple):
     contract: Contract
     original_user: int
     choices: list
+    handoff: dict | None = None
 
 
 def _topic(value):
@@ -115,6 +117,8 @@ def reply(request):
 
 def _replies_to(match, contract):
     scope = match.scope
+    if contract.format == 'settings_json':
+        return scope == contract.key and match.position is None
     if scope is None:
         return True
     if contract.work:
@@ -122,7 +126,7 @@ def _replies_to(match, contract):
     return scope == contract.key or (re.fullmatch(_TOPIC, scope) is not None and _topic(scope) == contract.topic)
 
 
-def pending(db, sid, before=2**63 - 1, *, request=None):
+def pending(db, sid, before=2**63 - 1, *, request=None, previous_fills=None):
     from . import confirmed_answer_read as confirmation
 
     match = reply(request) if request is not None else None
@@ -142,26 +146,44 @@ def pending(db, sid, before=2**63 - 1, *, request=None):
             return None
         receipt = context.get(confirmation.FIELD)
         plan = receipt.get('plan') if isinstance(receipt, dict) else None
-        if not isinstance(plan, dict) or plan.get('policy') not in OPENING_POLICIES or plan.get('state') == 'found':
+        if not isinstance(plan, dict):
+            return None
+        handoff = plan.get('policy') in (confirmation._PERSONAL_HANDOFF_POLICY, HANDOFF_REPLY_POLICY)
+        if handoff:
+            fills = plan.get('fills', ())
+            if (not confirmation.asks_handoff_missing(plan.get('opening', plan.get('request')))
+                    or not isinstance(fills, (tuple, list)) or len(fills) >= 3
+                    or previous_fills is not None and len(fills) != previous_fills):
+                return None
+        elif previous_fills is not None or plan.get('policy') not in OPENING_POLICIES or plan.get('state') == 'found':
             return None
         checked = local_answer_receipts.checked_row(
             db, row[0], context, confirmation.MODE, confirmation.FIELD, confirmation.validate,
             validate_origin=confirmation.validate_origin)['plan']
     except (ValueError, TypeError, KeyError):
         return None
-    contract = parse(checked['request'])
+    if handoff:
+        item = confirmation.pending_handoff_item(checked)
+        if item is None:
+            return None
+        contract = Contract('settings_json', item['key'], item['topic'])
+    else:
+        contract = parse(checked['request'])
     choices = checked.get('choices', [])
     if match is None or (_replies_to(match, contract) and
                          (match.position is None or match.position <= len(choices))):
-        return Pending(row[0], checked['request'], contract, row[2], choices)
+        return Pending(row[0], checked['request'], contract, row[2], choices, checked if handoff else None)
     return None
 
 
 def pending_view(db, sid):
     if result := pending(db, sid):
         contract = result.contract
-        return {'id': str(result.id), 'topic': contract.topic, 'work': contract.work,
+        view = {'id': str(result.id), 'topic': contract.topic, 'work': contract.work,
                 'key': contract.key, 'choices': len(result.choices)}
+        if result.handoff is not None:
+            view['format'] = contract.format
+        return view
     return None
 
 
@@ -177,13 +199,20 @@ def choices_current(db, sid, pending_answer, through=None):
     return observed.get('choices') == pending_answer.choices
 
 
-def capture_reply(db, sid, request, before, *, through=None):
+def capture_reply(db, sid, request, before, *, through=None, previous_fills=None):
     from . import confirmed_answer_read as confirmation
 
-    result = pending(db, sid, before, request=request)
+    result = pending(db, sid, before, request=request, previous_fills=previous_fills)
     if result is None:
         return None
     selected = reply(request)
+    if result.handoff is not None:
+        tip = confirmation._tip(db)
+        if through is not None and not 0 <= through <= tip:
+            return None
+        plan = confirmation.capture_handoff_reply(db, result.handoff, request, before,
+                                                   tip if through is None else through, selected.value)
+        return {**plan, 'question_id': result.id}
     plan = {'policy': REPLY_POLICY, 'request': request, 'state': 'found', 'opening': result.opening,
             'question_id': result.id, 'source': {'id': before, 'quote': request}, 'answer': selected.value}
     if selected.position is not None:
@@ -305,6 +334,9 @@ def _choice_output(choices):
 
 
 def output(plan):
+    if plan['policy'] == HANDOFF_REPLY_POLICY:
+        from . import confirmed_answer_read
+        return confirmed_answer_read.handoff_json_output(plan)
     if plan['policy'] == CHOICE_POLICY:
         return _choice_output(plan['choices'])
     if plan['state'] != 'found':
@@ -349,6 +381,9 @@ def _choice_source(choice):
 
 def validate(plan, delivered, question):
     policy = plan['policy']
+    if policy == HANDOFF_REPLY_POLICY:
+        from . import confirmed_answer_read
+        return confirmed_answer_read.validate_handoff_reply(plan, delivered, question)
     if policy in REPLY_POLICIES:
         contract, match = parse(plan.get('opening')), reply(question)
         source = plan.get('source')
@@ -396,6 +431,9 @@ def validate(plan, delivered, question):
 
 
 def source_detail(plan):
+    if plan['policy'] == HANDOFF_REPLY_POLICY:
+        from . import confirmed_answer_read
+        return confirmed_answer_read.personal_json_notice(plan)
     details = []
     if source := plan['source']:
         details.append(f'來源 · 本對話使用者訊息 #{source["id"]}')

@@ -678,6 +678,8 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                     previous_files = goal_stage_files.available(db, sid, gid, previous_names, goal['steps'])
             file_reads = goal_stage_files.read_sources(goal['steps'], previous_names)
             file_catalog = goal_stage_files.catalog(previous_names, previous_files, file_reads)
+            withdrawn_refs = goal_stage_files.withdrawn_references(goal['steps'], previous_names)
+            withdrawn_steps = goal_stage_files.withdrawn_steps(goal['steps'], withdrawn_refs)
             required_filename = (goal.get('artifact_revision_filename') or artifact_names.requirement(goal)
                                  if goal['file_delivery'] else None)
             pending_filename = artifact_names.awaiting_confirmation(goal['steps'], required_filename)
@@ -723,12 +725,12 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                 break
             checked_calculations = goal_calculation.required(goal['objective'])
             csv_file = csv_layout if goal['file_delivery'] else None
-            excluded = {'companion_profile', 'engine_selection', 'previous_file'}
+            prompt_replies, notes_replacements = goal_stage_files.prompt_replies(reply_sources, withdrawn_refs)
             payload = {'objective': goal['objective'],
-                       'user_notes': goal_guidance_sources.prompt_notes(goal['notes'], guidance_sources),
+                       'user_notes': goal_guidance_sources.prompt_notes(goal['notes'], guidance_sources,
+                                                                      replacements=notes_replacements),
                        'work_plan': goal['work_plan'],
-                       'documents': catalog, 'steps': [{**step, 'observation': {key: value for key, value in step['observation'].items()
-                           if key not in excluded or (key == 'previous_file' and value in file_reads)}} for step in goal['steps']],
+                       'documents': catalog, 'steps': goal_stage_files.prompt_steps(goal['steps'], file_reads, withdrawn_steps),
                        'companion_profile': profile,
                        'previous_stage': goal['previous_stage'],
                        'file_delivery': goal['file_delivery'], 'artifacts': goal['artifacts'],
@@ -807,8 +809,8 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
             delivery_change = goal.get('delivery_mode_change')
             if delivery_change:
                 payload['delivery_mode_change'] = delivery_change
-            if reply_sources:
-                payload['reply_sources'] = goal_reply_sources.without_positions(reply_sources)
+            if prompt_replies:
+                payload['reply_sources'] = prompt_replies
             pinned = (goal['conversation_context'] or {}).get(goal_comparison_current.KEY)
             resolved_current, current_question, current_marker = goal_comparison_current.reviewed_choices(
                 pinned, goal['steps'], reply_sources)
@@ -1283,6 +1285,7 @@ def _run_locked(store, sid, gid, engine, *, max_steps, cancel, progress, failure
                         goal_stage_files.check_single_record(saved['content'], stage_layout)
                         if stage_fields:
                             action['args']['report'], stage_receipt = goal_stage_field_sources.delivery(saved['content'], stage_fields)
+                goal_stage_files.check_delivery_scope(action, goal['steps'], withdrawn_steps)
                 file_checks = goal_stage_files.citations(action, file_reads)
                 checked_draft_rows = False
                 if row_review and action['tool'] == 'write_artifact' and action['args']['filename'] == row_review.filename:

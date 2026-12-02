@@ -213,9 +213,11 @@ def rebound_confirmations(db, query, variant, *, through=2**63 - 1, sid=None, si
                 AND m.session_id=? AND m.role='assistant' AND m.id>=?''' if sid is not None else '')
     rows = cursor.execute('''WITH newest AS (
         SELECT id, MAX(revision) AS revision FROM learning_examples WHERE rowid<=? GROUP BY id
-    ) SELECT q.*, after.rowid AS rebound_at, after.prompt AS after_prompt,
+    ) SELECT q.*, q.rowid AS saved_at, prior.rowid AS previous_at,
+        after.rowid AS rebound_at, after.prompt AS after_prompt,
         after.source_json AS after_source, current.prompt AS current_prompt
         FROM learning_examples q JOIN learning_examples after ON after.id=q.id AND after.revision=q.revision+1
+        LEFT JOIN learning_examples prior ON prior.id=q.id AND prior.revision=q.revision-1
         JOIN newest n ON n.id=q.id
         JOIN learning_examples current ON current.id=n.id AND current.revision=n.revision
         ''' + scope + ''' WHERE after.rowid<=? AND q.prompt<>after.prompt AND q.prompt<>current.prompt
@@ -238,7 +240,7 @@ def rebound_confirmations(db, query, variant, *, through=2**63 - 1, sid=None, si
                 or newer_source['message_id'] != source['message_id']):
             continue
         seen.add(entry['id'])
-        yield {**entry, 'rebound_revision': newer_source['feedback_revision']}
+        yield entry
 
 
 def scope_state(store, db, sid, question, *, since=0, matches=None):
@@ -270,19 +272,16 @@ def _resolve_scope(store, db, sid, question, *, since, matches):
         source = entry['source']
         if entry['answer'] != source['correction'] or not matches(entry['prompt']):
             continue
-        revision = source['feedback_revision']
         withdrawn = False
         if entry['status'] == 'withdrawn':
-            feedback = db.execute('''SELECT f.rating,f.correction,v.revision FROM feedback f
-                JOIN feedback_versions v ON v.message_id=f.message_id WHERE f.message_id=?''',
+            feedback = db.execute('SELECT rating,correction FROM feedback WHERE message_id=?',
                 (source['message_id'],)).fetchone()
-            # A chat withdrawal writes an empty correction. Removing a sample from
-            # training alone does not change the order of chat confirmations.
-            if feedback is not None and feedback[0] == -1 and not feedback[1].strip():
-                revision, withdrawn = feedback[2], True
-        matched.append(((revision, entry['saved_at']), withdrawn, False, source))
+            withdrawn = feedback is not None and feedback[0] == -1 and not feedback[1].strip()
+        # A withdrawal stays attached to the confirmation it invalidated.
+        matched.append(((source['feedback_revision'], entry['saved_at']), withdrawn, False, source))
     for entry in rebound_confirmations(db, query, variant, sid=sid, since=since, matches=matches):
-        matched.append(((entry['rebound_revision'], entry['rebound_at']), False, True, entry['source']))
+        source = entry['source']
+        matched.append(((source['feedback_revision'], entry['saved_at']), False, True, source))
     if not matched:
         return None, (), None
     _, withdrawn, rebound, latest = max(matched, key=lambda item: item[0])

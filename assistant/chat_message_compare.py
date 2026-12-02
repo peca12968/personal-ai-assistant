@@ -2,13 +2,14 @@
 import re
 import unicodedata
 
-from . import document_diff, local_answer_receipts, previous_reply
+from . import document_diff, historical_handoff_compare, historical_handoff_selection, local_answer_receipts, previous_reply
 
 
 MODE = 'local_chat_message_comparison'
 FIELD = 'chat_message_comparison'
 SCHEMA = 'chat_message_comparison_v1'
 PAGED_SCHEMA = 'chat_message_comparison_v2'
+HISTORICAL_SCHEMAS = historical_handoff_compare.SCHEMAS
 _PAIR = r'訊息[ \t]*#(?P<old>[1-9][0-9]{0,18})[ \t]*[和與及、][ \t]*(?:訊息[ \t]*)?#(?P<new>[1-9][0-9]{0,18})'
 _PAGE = r'(?:[ \t]*,[ \t]*第[ \t]*(?P<page>[1-9][0-9]{0,2})[ \t]*頁)?[。.!]?'
 _DIRECT = re.compile(rf'(?:請[ \t]*)?比較[ \t]*{_PAIR}[ \t]*的逐行差異{_PAGE}')
@@ -40,8 +41,10 @@ def _next_match(question):
     return None
 
 
-def matches(question):
-    return parse(question) is not None or _next_match(question) is not None
+def matches(question, *, store=None, sid=None, before=2**63 - 1):
+    return (parse(question) is not None or _next_match(question) is not None
+            or historical_handoff_compare.request(question) is not None
+            or historical_handoff_selection.matches(question, store=store, sid=sid, before=before))
 
 
 def _sources(db, sid, before, selected):
@@ -49,6 +52,11 @@ def _sources(db, sid, before, selected):
 
 
 def capture(db, sid, user_message_id, question):
+    if historical_handoff_compare.request(question) is not None:
+        return historical_handoff_compare.capture(db, sid, user_message_id, question, _read_previous,
+                                                   previous_reply.MAX_SOURCE_BYTES)
+    if historical_handoff_selection.request(question) is not None:
+        return historical_handoff_selection.capture(db, sid, user_message_id, question)
     plan = {'schema': PAGED_SCHEMA, 'request': question, 'sources': [], 'resume': None}
     if selected := parse(question):
         plan['sources'] = _sources(db, sid, user_message_id, selected)
@@ -116,6 +124,12 @@ def _alignment(selected, sources, cancel=None):
 
 
 def output(plan, cancel=None):
+    if plan['schema'] in historical_handoff_selection.SCHEMAS:
+        check_cancel(cancel)
+        return plan['answer']
+    if plan['schema'] in HISTORICAL_SCHEMAS:
+        check_cancel(cancel)
+        return historical_handoff_compare.output(plan)
     resume = plan.get('resume')
     selected = _selection(plan)
     if selected is None:
@@ -166,6 +180,13 @@ def output(plan, cancel=None):
 
 
 def validate(receipt, delivered, question):
+    if isinstance(receipt, dict) and receipt.keys() == {'plan'} and isinstance(plan := receipt['plan'], dict):
+        if plan.get('schema') in HISTORICAL_SCHEMAS:
+            historical_handoff_compare.validate(plan, delivered, question)
+            return receipt
+        if plan.get('schema') in historical_handoff_selection.SCHEMAS:
+            historical_handoff_selection.validate(plan, delivered, question)
+            return receipt
     fields = {SCHEMA: {'schema', 'request', 'sources'}, PAGED_SCHEMA: {'schema', 'request', 'sources', 'resume'}}
     if (not isinstance(receipt, dict) or set(receipt) != {'plan'} or not isinstance(plan := receipt['plan'], dict)
             or not isinstance(schema := plan.get('schema'), str) or fields.get(schema) != plan.keys()
@@ -209,6 +230,9 @@ def _validate_resume(resume, sources, question):
 
 
 def _validate_sources(db, sid, user_message_id, plan):
+    if plan['schema'] in HISTORICAL_SCHEMAS:
+        historical_handoff_compare.validate_sources(db, sid, user_message_id, plan, previous_reply.MAX_SOURCE_BYTES)
+        return
     if (selected := _selection(plan)) is not None and _sources(db, sid, user_message_id, selected) != plan['sources']:
         raise ValueError(_SOURCE_ERROR)
 
@@ -217,4 +241,8 @@ def validate_origin(db, sid, user_message_id, plan):
     if plan['schema'] == SCHEMA:
         _validate_sources(db, sid, user_message_id, plan)
     elif capture(db, sid, user_message_id, plan['request']) != plan:
+        if plan['schema'] in historical_handoff_selection.SCHEMAS:
+            raise ValueError(historical_handoff_selection.ERROR)
+        if plan['schema'] in HISTORICAL_SCHEMAS:
+            raise ValueError(historical_handoff_compare.SOURCE_ERROR)
         raise ValueError(_SOURCE_ERROR)

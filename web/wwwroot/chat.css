@@ -115,8 +115,17 @@ dialog{width:min(600px,calc(100% - 25px));max-height:88dvh;overflow:auto;backgro
 .profile-version{margin:0 0 10px;color:var(--muted);font-size:.86rem}
 .profile-actions{flex-wrap:wrap}
 .learning-dialog .dialog-actions{flex-wrap:wrap}
+#learning-status{white-space:pre-line;overflow-wrap:anywhere}
 #message-lines-form input{font:inherit;color:var(--text);background:#151d1f;border:1px solid var(--line);border-radius:8px;padding:7px 9px;width:12ch}
 #message-lines-form input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.message-line-fields,.message-line-navigation{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.message-line-fields label{display:grid;gap:4px}
+.message-line-navigation p{flex:1 1 12ch;margin:0}
+.message-line-preview{display:grid;gap:4px;max-height:36dvh;overflow:auto;margin-top:8px}
+.message-line-preview:empty{display:none}
+.message-line-preview button{display:grid;grid-template-columns:7ch minmax(0,1fr);gap:8px;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere}
+.message-line-preview button[aria-pressed="true"]{border-color:var(--accent)}
+.message-line-preview button span:first-child{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
 #improvement-dialog{width:min(820px,calc(100% - 25px))}
 #improvement-dialog select{max-width:100%;font:inherit;background:#151d1f;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px}
 #improvement-create{padding:8px 10px;border:1px solid var(--line);border-radius:8px}

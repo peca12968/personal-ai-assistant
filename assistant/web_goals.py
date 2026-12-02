@@ -133,8 +133,12 @@ def _read(store, db, sid, gid):
     prior_stage = None
     stage_confirmation = None
     if previous:
+        stage_files = goal_stage_files.published_files(db, sid, gid)
+        selected = goal_stage_files.requested(goal['objective'], goal.get('reply_sources', ()),
+                                              goal.get('guidance_sources', ()), checked['step_count'] + 1)
         prior_stage = {'goal': previous['parent_goal_id'], 'objective': previous['objective'],
-                       'files': goal_stage_files.published_names(db, sid, gid)}
+                       'files': [file['name'] for file in stage_files], 'file_receipts': stage_files,
+                       'active_files': [file['name'] for file in stage_files if file['name'].casefold() in selected]}
         if file_delivery and not plan:
             last = (db.execute('SELECT observation_json FROM autonomous_steps WHERE goal_id=? ORDER BY sequence DESC LIMIT 1',
                                (gid,)).fetchone() if visible_status == 'report_ready' else None)
@@ -180,7 +184,7 @@ def _read(store, db, sid, gid):
             'can_reply': goal['status'] == 'needs_input' and bool(goal['question']), 'can_correct_scoped_csv': scoped_csv}
 
 
-def download(store, sid, gid, name, digest):
+def download(store, sid, gid, name, digest, *, previous_stage=False):
     gid = identifier(gid)
     name = artifacts.filename(name)
     if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
@@ -188,6 +192,12 @@ def download(store, sid, gid, name, digest):
     with store.connect() as db:
         db.execute('BEGIN')
         chat_history.assert_active(db, sid)
+        if previous_stage:
+            key = name.casefold()
+            file = goal_stage_files.available(db, sid, gid, {key: name}).get(key)
+            if file is not None and file['filename'] == name and file['sha256'] == digest:
+                return {'name': name, 'sha256': digest, 'content': file['content']}
+            raise goal_guidance.StaleGuidance('上一階段檔案或版本已變更，請重新查看選定的階段。')
         checked = goal_guidance._snapshot(db, sid, gid)
         if checked['sources_match'] and artifacts.enabled(db, gid):
             receipt, content = artifacts.saved_delivery(db, sid, gid, name)

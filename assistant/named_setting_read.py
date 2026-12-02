@@ -39,8 +39,12 @@ def _request(question):
     return _ASK.fullmatch(question) or _CARD.fullmatch(question)
 
 
-def matches(question):
+def lookup_matches(question):
     return _request(question) is not None
+
+
+def matches(question):
+    return lookup_matches(question) or _update(question) is not None
 
 
 def _claims(text):
@@ -67,10 +71,27 @@ def _claims(text):
     return found
 
 
+def _update(question):
+    if not isinstance(question, str) or not 1 <= len(question) <= 160:
+        return None
+    clause = question.removesuffix('。')
+    record = _RECORD.fullmatch(clause)
+    if not (_WITHDRAW.fullmatch(clause) or
+            (record and (record['prefix'] or record['verb'] in ('改為', '改成', '換成')))):
+        return None
+    claims = _claims(question)
+    if len(claims) != 1:
+        return None
+    owner, field, _, action, value = claims[0]
+    return {'owner': owner, 'field': field, 'action': action, 'value': value}
+
+
 def capture(db, sid, question, *, before):
     request = _request(question)
     if request is None:
-        raise ValueError('具名助理設定的查閱格式不符。')
+        if update := _update(question):
+            return {'request': question, 'update': update}
+        raise ValueError('具名助理設定需使用單一明確的記錄、更正、撤回或查閱。')
     owner, field = request['owner'], _field(request['field'])
     messages = db.execute('''SELECT id,content FROM messages
                              WHERE session_id=? AND role='user' AND id<? AND instr(content,?)>0
@@ -86,7 +107,7 @@ def capture(db, sid, question, *, before):
     return {'request': question, 'sources': sources}
 
 
-def evaluate(plan):
+def confirmed_value(plan):
     if not isinstance(plan, dict) or set(plan) != {'request', 'sources'} or not (request := _request(plan['request'])):
         raise ValueError('具名助理設定的查閱紀錄不符。')
     owner, field = request['owner'], _field(request['field'])
@@ -94,7 +115,7 @@ def evaluate(plan):
     applied = set()
     order = (0, -1)
     if sources is None:
-        output = f'{owner}的相關訊息太多，請重新提供要採用的{field}原文。'
+        state = 'overflow'
     elif isinstance(sources, list):
         for claim in sources:
             if (not isinstance(claim, dict) or set(claim) != {'id', 'offset', 'action', 'value'}
@@ -115,14 +136,34 @@ def evaluate(plan):
                 raise ValueError('具名助理設定的欄位值不符。')
             else:
                 applied.add(value)
-        if len(applied) > 1:
-            output = f'{owner}有多筆不同的{field}，請確認要採用哪一項。'
-        elif applied:
-            output = next(iter(applied))
-        else:
-            output = '未提供' if _MISSING in plan['request'] else f'這段對話沒有可核對的{owner}{field}原文。'
+        state = 'ambiguous' if len(applied) > 1 else 'found' if applied else 'missing'
     else:
         raise ValueError('具名助理設定的來源清單不符。')
+    return owner, field, state, next(iter(applied)) if state == 'found' else None
+
+
+def evaluate(plan):
+    if isinstance(plan, dict) and set(plan) == {'request', 'update'}:
+        update = _update(plan['request'])
+        if update is None or update != plan['update']:
+            raise ValueError('具名助理設定的更新內容與原話不符。')
+        owner, field, action, value = (update[key] for key in ('owner', 'field', 'action', 'value'))
+        if action == 'withdraw':
+            output = f'已記下這段對話中{owner}的{field}撤回。'
+        elif action == 'change':
+            output = f'已將這段對話中{owner}的{field}改為「{value}」。'
+        else:
+            output = f'已在這段對話記錄{owner}的{field}「{value}」。'
+        return output, {'plan': plan, 'output': output}
+    owner, field, state, value = confirmed_value(plan)
+    if state == 'found':
+        output = value
+    elif state == 'overflow':
+        output = f'{owner}的相關訊息太多，請重新提供要採用的{field}原文。'
+    elif state == 'ambiguous':
+        output = f'{owner}有多筆不同的{field}，請確認要採用哪一項。'
+    else:
+        output = '未提供' if _MISSING in plan['request'] else f'這段對話沒有可核對的{owner}{field}原文。'
     return output, {'plan': plan, 'output': output}
 
 

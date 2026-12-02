@@ -4,7 +4,7 @@ import re
 import sqlite3
 
 from . import answer_feedback, confirmed_field_reference, confirmed_subject_reference, current_chat_field, learning_queue
-from . import current_line_delivery, personal_format_delivery
+from . import current_handoff_context, current_handoff_reply, current_line_delivery, named_setting_read, paired_handoff_export, personal_format_delivery
 from . import schedule_add, schedule_confirmation, schedule_intent, schedule_lookup, schedule_updates, schedule_versions
 from .chat_history import session_id
 from .context import context_reset, is_followup
@@ -17,9 +17,13 @@ _SCOPE_POLICY = 'chat_confirmation_scope_v3'
 _REBOUND_POLICY = 'chat_confirmation_scope_v4'
 _REPEAT_POLICY = 'chat_confirmation_repeat_v5'
 _LOCAL_SCOPE_POLICY = 'chat_confirmation_local_scope_v6'
+_REBOUND_POLICIES = (_REBOUND_POLICY, _REPEAT_POLICY, _LOCAL_SCOPE_POLICY)
+_REBOUND_ORDER = 'rebound_order'
+_CONFIRMATION_ORDER = 'confirmation'
 _PERSONAL_POLICY = 'personal_confirmation_v7'
 _PERSONAL_JSON_POLICY = 'personal_confirmation_json_v1'
 _PERSONAL_HANDOFF_POLICY = 'personal_confirmation_handoff_v1'
+_PERSONAL_PAIR_POLICY = 'personal_named_setting_pair_v1'
 _PERSONAL_POLICIES = (_PERSONAL_POLICY, _PERSONAL_JSON_POLICY)
 _NAMED_POLICY = 'named_confirmation_v8'
 _NAMED_FOLLOWUP = 'named_confirmation_followup_v9'
@@ -46,10 +50,20 @@ _SCOPED_POLICIES = (_SCOPE_POLICY, _REBOUND_POLICY, _REPEAT_POLICY, _LOCAL_SCOPE
 _PREFIX = r'(?:請)?(?:查|查閱|讀取)已確認的答案[：:][ \t]*'
 _REQUEST = re.compile(_PREFIX + r'(.{1,2000})')
 _QUOTED_REQUEST = re.compile(_PREFIX + r'(?:「([^「」\x00]{1,2000})」|『([^『』\x00]{1,2000})』)')
+_DIALOGUE = r'(?:這段|這個|本)對話(?:裡|內|中)?'
 _LOCAL_REQUEST = re.compile(
-    r'(?:請問[，, \t]*)?(?:在)?(?:這段|這個|本)對話(?:裡|內|中)?[，, \t]*'
+    rf'(?:請問[，, \t]*)?(?:在)?{_DIALOGUE}[，, \t]*'
     r'(?:「([^「」\r\n\x00]{1,2000})」|『([^『』\r\n\x00]{1,2000})』)[，, \t]*'
     r'(?:之前|先前|已)?確認(?:過)?的答案(?:是什麼|為何)[？?]')
+_SPOKEN_QUOTED_DETAIL = (
+    r'(?:對|針對)[ \t]*(?:「([^「」\r\n\x00]{1,2000})」|『([^『』\r\n\x00]{1,2000})』)'
+    r'[，, \t]*(?:這(?:道|個|一)題[，, \t]*)?(?:之前|先前|最後|已)?(?:正式)?'
+    r'(?:確認(?:過)?|定案|核定)的(?:答案|答覆|原話)(?:是什麼|為何)[？?]'
+)
+_SPOKEN_QUOTED_REQUEST = re.compile(r'(?:請問[，, \t]*)?我' + _SPOKEN_QUOTED_DETAIL)
+_SPOKEN_LOCAL_REQUEST = re.compile(
+    rf'(?:請問[，, \t]*)?(?:(?:在)?{_DIALOGUE}[，, \t]*我|我在{_DIALOGUE}[ \t]*)' + _SPOKEN_QUOTED_DETAIL
+)
 _RELATIVE_QUESTION = re.compile(r'目前|現在|最新|即時|今天|明天|昨天|今日|明日|昨日|剛才|上次|上[一個]?[輪批則]|'
                                 r'[本今上下][週周年月]|這(?:一)?[次輪批件筆]|那(?:一)?[次輪批件筆]|本[次輪批]|'
                                 r'\b(?:today|now|latest|current)\b', re.I)
@@ -64,6 +78,7 @@ _TRAINING_FIELD = (r'(?:(?:(?:個人|自己的|我的)?(?:AI[ ]?)?(?:助理|模�
                    r'|(?:模型)?底座(?:和|與|及|、)訓練環境(?:的?(?:安排|方案|設定))?)')
 _TRAINING_INTRO = (r'(?:(?:我要|我準備|我打算)(?:開始)?(?:微調|訓練)'
                    r'(?:自己的|我的)(?:AI[ ]?)?(?:助理|模型)[。．.!！][ \t]*)?')
+_LEARNING_TIMING = r'本機(?:模型)?(?:持續)?學習的?(?:時機|開始條件)'
 _TONE_FIELD = r'(?:(?:回覆|說話|回答)風格|(?:回覆|說話)?語氣)'
 _TONE_DEFAULT = r'(?:平常|平時|日常|預設)的?'
 _TONE_CONDITION = (r'(?:平常|平時|日常)(?:沒有|沒|未)(?:特別|另外|另行)'
@@ -146,6 +161,9 @@ _SPOKEN_TONE_RECALL = (
 )
 
 _PERSONAL_REQUESTS = {
+    'timing': re.compile(
+        _approved_original(_LEARNING_TIMING)
+        + rf'|(?:請問[，,]?)?{_APPROVED}{_LEARNING_TIMING}(?:是什麼|為何|是何時|是什麼時候)[？?]'),
     'training': re.compile(
         _PERSONAL_READING + r'(?:助理|個人模型)的?訓練方案(?:原句|原文)?[。！!]?' r'|'
         r'(?:(?:這個|我的|個人)?(?:AI ?)?助理(?:要)?(?:延續|沿用)原定訓練方案[。；])?'
@@ -171,7 +189,39 @@ _PERSONAL_HANDOFF = re.compile(
     rf'(?:交付|匯出)我的(?:個人)?助理設定(?:交接)?[ \t]*JSON。[ \t\r\n]*鍵名[ \t]*{_HANDOFF_FIELD}'
     rf'[，,、][ \t]*{_HANDOFF_FIELD}。[ \t\r\n]*無法確認的欄位填[ \t]*null[。．.]?'
 )
-_HANDOFF_TOPICS = {'日常語氣': 'tone', '訓練方案': 'training'}
+_QUOTED_HANDOFF = re.compile(
+    r'(?:請)?(?:交接|匯出)我的(?:個人)?助理設定[，,][ \t]*(?:請)?只(?:交|回|輸出)'
+    r'(?:一行|單行)[ \t]*JSON。[ \t\r\n]*(?P<fields>[^。\r\n]{1,240})。'
+    r'[ \t\r\n]*(?:(?:缺資料|無法確認的欄位)填[ \t]*null|(?P<ask>缺資料只問缺少的欄位))[。．.]?'
+)
+_QUOTED_HANDOFF_KEY = r'「([\u3400-\u9fffA-Za-z_][\u3400-\u9fffA-Za-z0-9_]{0,31})」'
+_QUOTED_HANDOFF_TOPICS = {
+    '日常語氣': 'tone', '回覆語氣': 'tone', '平常的回覆風格': 'tone',
+    '訓練方案': 'training', '底座與訓練方式': 'training', '底座來源與本機訓練做法': 'training',
+    '本機學習時機': 'timing', '本機學習開始條件': 'timing',
+}
+_QUOTED_HANDOFF_TOPIC = '(' + '|'.join(_QUOTED_HANDOFF_TOPICS) + ')'
+_QUOTED_HANDOFF_FIELD = re.compile(
+    rf'{_QUOTED_HANDOFF_KEY}[ \t]*(?:填|為){_APPROVED}{_QUOTED_HANDOFF_TOPIC}'
+    rf'|填{_QUOTED_HANDOFF_KEY}[ \t]*為{_APPROVED}{_QUOTED_HANDOFF_TOPIC}'
+)
+_PLAIN_TONE = r'(?:(?:平常|平時|日常|預設)的?)?(?:回覆方式|說話方式|' + _TONE_FIELD + ')'
+_PLAIN_TRAINING = r'(?:(?:本機|原定)的?)?(?:訓練|微調)(?:方案|安排|設定)'
+_PLAIN_TOPICS = {'tone': _PLAIN_TONE, 'training': _PLAIN_TRAINING, 'timing': _LEARNING_TIMING}
+_PLAIN_SETTING = '(?:' + '|'.join(_PLAIN_TOPICS.values()) + ')'
+_PLAIN_SETTINGS = re.compile(
+    rf'(?:(?:請問[，,]?)|(?P<list>(?:請)?(?:分別列出|列出|讀回|讀出)))?[ \t]*'
+    rf'{_APPROVED}(?P<first>{_PLAIN_SETTING})[ \t]*(?:以及|和|與|跟|及|、)[ \t]*(?P<second>{_PLAIN_SETTING})'
+    r'(?P<question>(?:各|分別)?(?:是什麼|為何))?[。．！？.!?]?',
+)
+_PAIR_KEY = r'[A-Za-z_][A-Za-z0-9_]{0,31}'
+_PERSONAL_PAIR = re.compile(
+    rf'(?:請)?(?:分別列出|比較)我(?:和|與)(?P<owner>{named_setting_read._NAME})已確認的助理'
+    rf'(?P<field>{named_setting_read._FIELDS})。[ \t]*(?:請)?只輸出[ \t]*JSON[，,][ \t]*'
+    rf'鍵名依序為[ \t]*(?P<own>{_PAIR_KEY})[、，,][ \t]*(?P<peer>{_PAIR_KEY})[，,][ \t]*缺資料填[ \t]*null[。.]?'
+)
+_HANDOFF_TOPICS = {'日常語氣': 'tone', '訓練方案': 'training', '本機學習時機': 'timing'}
+_TOPIC_LABELS = {topic: label for label, topic in _HANDOFF_TOPICS.items()}
 _PERSONAL_MESSAGES = {
     'missing': '找不到這項設定的確認原句。若有保存過，請用原問題查閱。',
     'ambiguous': '這項設定有多筆確認紀錄。請到「本機模型學習」核對要查的問題與版本。',
@@ -180,6 +230,7 @@ _PERSONAL_MESSAGES = {
 # The saved questions identify independent defaults. Conversation feedback and one-off preferences
 # stay in their original scope, even when they mention the same topic.
 _PERSONAL_PROMPTS = {
+    'timing': re.compile(r'你希望本機(?:模型)?(?:持續)?學習(?:平常)?(?:何時|什麼時候)(?:進行|開始|執行)'),
     'training': re.compile(r'你希望(?:自己的|你的|個人)模型從哪裡開始訓練'),
     'tone': re.compile(r'你希望這位 ?AI ?夥伴(?:平常|平時)採用哪種(?:說話|回覆)風格'),
 }
@@ -208,7 +259,7 @@ _STATEMENTS = {
 
 
 def conversation_question(request):
-    if match := _LOCAL_REQUEST.fullmatch(request):
+    if match := _LOCAL_REQUEST.fullmatch(request) or _SPOKEN_LOCAL_REQUEST.fullmatch(request):
         question = (match[1] or match[2]).strip()
         if question and not is_followup(question):
             return question
@@ -218,7 +269,7 @@ def conversation_question(request):
 def lookup_question(request):
     if local_question := conversation_question(request):
         return local_question
-    if match := _QUOTED_REQUEST.fullmatch(request):
+    if match := _QUOTED_REQUEST.fullmatch(request) or _SPOKEN_QUOTED_REQUEST.fullmatch(request):
         question = (match[1] or match[2]).strip()
         return question if question and not is_followup(question) else None
     if match := _REQUEST.fullmatch(request):
@@ -234,28 +285,85 @@ def personal_question(request):
     return next((subject for subject, pattern in _PERSONAL_REQUESTS.items() if pattern.fullmatch(request)), None)
 
 
-def personal_handoff(request):
+def _json_handoff(request):
     if match := _PERSONAL_HANDOFF.fullmatch(request):
         first_key, first_topic, second_key, second_topic = match.groups()
         if first_key != second_key and first_topic != second_topic:
             return ((first_key, _HANDOFF_TOPICS[first_topic]), (second_key, _HANDOFF_TOPICS[second_topic]))
+    if match := _QUOTED_HANDOFF.fullmatch(request):
+        declarations = re.split(r'[，,、][ \t]*(?:並[ \t]*)?', match['fields'])
+        if len(declarations) > len(_TOPIC_LABELS):
+            return None
+        fields = []
+        for declaration in declarations:
+            if not (field := _QUOTED_HANDOFF_FIELD.fullmatch(declaration)):
+                return None
+            key, topic = (field[1], field[2]) if field[1] is not None else (field[3], field[4])
+            fields.append((key, _QUOTED_HANDOFF_TOPICS[topic]))
+        if len({key for key, _ in fields}) == len({topic for _, topic in fields}) == len(fields):
+            return tuple(fields)
     return None
+
+
+def asks_handoff_missing(request):
+    match = _QUOTED_HANDOFF.fullmatch(request) if isinstance(request, str) else None
+    return bool(match and match['ask'])
+
+
+def personal_handoff(request):
+    if fields := _json_handoff(request):
+        return fields
+    if match := _PLAIN_SETTINGS.fullmatch(request):
+        if not (match['list'] or match['question']):
+            return None
+        first, second = (next(topic for topic, pattern in _PLAIN_TOPICS.items() if re.fullmatch(pattern, label))
+                         for label in match.group('first', 'second'))
+        if first != second:
+            return ((_TOPIC_LABELS[first], first), (_TOPIC_LABELS[second], second))
+    return None
+
+
+def _personal_pair(request):
+    match = _PERSONAL_PAIR.fullmatch(request)
+    if match and match['own'] != match['peer']:
+        return match
+    return None
+
+
+def _paired_named_request(pair):
+    return f'逐字查閱{pair["owner"]}的助理{pair["field"]}。'
 
 
 def personal_json_notice(plan):
     if plan.get('policy') == _PERSONAL_JSON_POLICY:
         state = plan['state']
         return _PERSONAL_MESSAGES.get(state) or _STATEMENTS.get(state)
-    if plan.get('policy') == _PERSONAL_HANDOFF_POLICY:
+    if plan.get('policy') in (_PERSONAL_HANDOFF_POLICY, personal_format_delivery.HANDOFF_REPLY_POLICY):
+        fills = {fill['key']: fill for fill in plan.get('fills', ())}
         details = []
         for item in plan['items']:
-            if item['state'] == 'found':
+            if fill := fills.get(item['key']):
+                detail = f'本次補答 · 使用者訊息 #{fill["id"]}'
+            elif item['state'] == 'found':
                 record = item['record']
                 detail = f'確認紀錄 {record["id"][:8]} · 版本 {record["revision"]}'
             else:
                 detail = _PERSONAL_MESSAGES.get(item['state']) or _STATEMENTS[item['state']]
             details.append(f'{item["key"]} · {detail}')
         return '\n'.join(details)
+    if plan.get('policy') == _PERSONAL_PAIR_POLICY:
+        pair = _personal_pair(plan['request'])
+        item = plan['own']
+        record = item['record']
+        own = (f'個人確認紀錄 {record["id"][:8]} · 版本 {record["revision"]}'
+               if item['state'] == 'found' else _PERSONAL_MESSAGES.get(item['state']) or _STATEMENTS[item['state']])
+        owner, _, state, _ = named_setting_read.confirmed_value(plan['named'])
+        if state == 'found':
+            peer = f'{owner} · 本對話訊息 #{plan["named"]["sources"][-1]["id"]}'
+        else:
+            peer = {'ambiguous': '本對話有不同確認值', 'missing': '本對話沒有有效設定',
+                    'overflow': '本對話的相關訊息超過可核對範圍'}[state]
+        return f'{pair["own"]} · {own}\n{pair["peer"]} · {peer}'
     return None
 
 
@@ -281,11 +389,17 @@ def _comparison_requests_json(request):
     return match is not None and match['json'] is not None
 
 
+def personal_settings_read(request):
+    return bool(personal_question(request) or personal_handoff(request) or _personal_pair(request))
+
+
 def independent_lookup(request):
-    return bool(personal_question(request) or personal_handoff(request) or personal_format_delivery.parse(request)
+    return bool(personal_settings_read(request) or personal_format_delivery.parse(request)
                 or named_question(request) or comparison_question(request)
                 or _comparison_operation(request)
                 or confirmed_subject_reference.matches(request) or confirmed_field_reference.matches(request)
+                or current_chat_field.named_revision(request)
+                or paired_handoff_export.source(request)
                 or current_chat_field.matches(request))
 
 
@@ -485,12 +599,17 @@ def _matching_records(db, question, through, *, include_rebound=False, personal=
 
 
 def _confirmation_order(record):
-    if 'rebound_at' in record:
-        return record['rebound_at']
     # Rank a linked withdrawal by the confirmation it modified.
     if record['status'] == 'withdrawn' and _chat_confirmation(record):
         return record['previous_at'] or 0
     return record['saved_at']
+
+
+def _saved_order(plan):
+    if plan.get(_REBOUND_ORDER) == _CONFIRMATION_ORDER:
+        return _confirmation_order
+    # Earlier receipts ranked a moved correction by the date of the move.
+    return lambda record: record['rebound_at'] if 'rebound_at' in record else _confirmation_order(record)
 
 
 def _observed_scopes(db, records):
@@ -505,22 +624,22 @@ def _observed_scopes(db, records):
     return {rid: by_message.get(mid) for rid, mid in ids.items()}
 
 
-def _scoped_record(records, scopes, sid, *, local_only=False):
+def _scoped_record(records, scopes, sid, *, local_only=False, order=_confirmation_order):
     active = [(record, source[0]) for record in records
               if (source := scopes.get(record['id'])) is not None and source[1]]
     local = [record for record, origin in active if origin == sid]
     if local:
-        return max(local, key=_confirmation_order), 'here'
+        return max(local, key=order), 'here'
     if local_only:
         return None, 'missing'
     independent = [record for record in records if record['source'] is None]
     if independent:
-        return max(independent, key=_confirmation_order), 'independent'
+        return max(independent, key=order), 'independent'
     if not active:
         return None, 'missing'
     if len({origin for _, origin in active}) > 1:
         return None, 'ambiguous'
-    return max((record for record, _ in active), key=_confirmation_order), 'other'
+    return max((record for record, _ in active), key=order), 'other'
 
 
 def _reference(record):
@@ -547,6 +666,42 @@ def _capture_personal_handoff(db, request, fields, through):
     items = [_personal_item(key, topic, list(_matching_records(db, None, through, personal=topic)))
              for key, topic in fields]
     return {'policy': _PERSONAL_HANDOFF_POLICY, 'request': request, 'through': through, 'items': items}
+
+
+def pending_handoff_item(plan):
+    if asks_handoff_missing(plan.get('opening', plan['request'])):
+        supplied = {fill['key'] for fill in plan.get('fills', ())}
+        return next((item for item in plan['items'] if item['state'] != 'found' and item['key'] not in supplied), None)
+    return None
+
+
+def capture_handoff_reply(db, pending, request, user_id, through, answer):
+    opening = pending.get('opening', pending['request'])
+    current = _capture_personal_handoff(db, opening, personal_handoff(opening), through)
+    key = pending_handoff_item(pending)['key']
+    fills = [*pending.get('fills', ()), {'key': key, 'id': user_id, 'value': answer}]
+    plan = {**current, 'policy': personal_format_delivery.HANDOFF_REPLY_POLICY, 'request': request,
+            'opening': opening, 'fills': fills}
+    plan['state'] = 'pending' if pending_handoff_item(plan) else 'found'
+    return plan
+
+
+def handoff_json_output(plan):
+    supplied = {fill['key']: fill['value'] for fill in plan.get('fills', ())}
+    line = json.dumps({item['key']: supplied.get(item['key'], item['answer']) for item in plan['items']},
+                      ensure_ascii=False, separators=(',', ':'))
+    if item := pending_handoff_item(plan):
+        key = item['key']
+        return f'{line}\n「{key}」要填什麼？可回覆 這次「{key}」填「完整原句」。'
+    return line
+
+
+def _capture_personal_pair(db, sid, request, before, through, pair):
+    topic = 'training' if pair['field'].startswith('訓練') else 'tone'
+    records = list(_matching_records(db, None, through, personal=topic))
+    return {'policy': _PERSONAL_PAIR_POLICY, 'request': request, 'through': through,
+            'own': _personal_item(pair['own'], topic, records),
+            'named': named_setting_read.capture(db, sid, _paired_named_request(pair), before=before)}
 
 
 def _capture_personal_format(db, sid, request, before, through, contract, *, allow_choices=True):
@@ -602,7 +757,7 @@ def _capture_comparison(db, request, names, through):
                       for subject, field, query in _comparison_requests(names)]}
 
 
-def _scoped_named_records(db, sid, subjects, field, before, through):
+def _scoped_named_records(db, sid, subjects, field, before, through, *, order=_confirmation_order):
     def scope(prompt):
         match = _NAMED_PROMPT.fullmatch(answer_feedback.question_variant_key(prompt) or '')
         return tuple(label.strip() for label in match.groups()) if match else None
@@ -621,7 +776,7 @@ def _scoped_named_records(db, sid, subjects, field, before, through):
             db, None, None, through=through, sid=sid, matches=lambda prompt: scope(prompt) == (subject, field)))
         scopes = _observed_scopes(db, records)
         yield max((record for record in records if (origin := scopes.get(record['id'])) and origin[0] == sid
-                   and record['source']['message_id'] < before), key=_confirmation_order, default=None)
+                   and record['source']['message_id'] < before), key=order, default=None)
 
 
 def _confirmation_state(store, db, record):
@@ -646,7 +801,7 @@ def _capture_scoped_comparison(store, db, sid, request, names, before, through):
     corrections = [_scoped_correction(store, db, record)
                    for record in _scoped_named_records(db, sid, (first, second), field, before, through)]
     policy = _COMPARISON_JSON if _comparison_requests_json(request) else _COMPARISON_OPTIONS
-    return {**plan, 'policy': policy, 'corrections': corrections}
+    return {**plan, 'policy': policy, 'corrections': corrections, _REBOUND_ORDER: _CONFIRMATION_ORDER}
 
 
 def _scoped_correction(store, db, record):
@@ -700,11 +855,11 @@ def comparison_options(plan, mid):
             for kind in _comparison_offers(plan, snapshot, index, subject)]
 
 
-def comparison_pending_file(plan):
-    return comparison_snapshot(plan).get('policy') == _COMPARISON_JSON and comparison_json(plan) is None
+def comparison_supports_json(plan):
+    return comparison_snapshot(plan).get('policy') == _COMPARISON_JSON
 
 
-def _comparison_parent(db, sid, mid, before):
+def _comparison_parent(db, sid, mid, before, *, verify_reply=False):
     from .local_answer_receipts import checked_row, load_context
 
     row = db.execute('''SELECT c.payload FROM messages m JOIN answer_contexts c ON c.message_id=m.id
@@ -718,8 +873,9 @@ def _comparison_parent(db, sid, mid, before):
     plan = receipt.get('plan') if isinstance(receipt, dict) else None
     if not isinstance(plan, dict) or plan.get('policy') not in (*_SCOPED_COMPARISONS, *_COMPARISON_REPLIES):
         return None
-    checked_row(db, mid, context, MODE, FIELD, validate,
-                validate_origin=lambda db, sid, uid, plan: validate_origin(db, sid, uid, comparison_snapshot(plan)))
+    origin_check = (validate_origin if verify_reply else
+                    lambda db, sid, uid, plan: validate_origin(db, sid, uid, comparison_snapshot(plan)))
+    checked_row(db, mid, context, MODE, FIELD, validate, validate_origin=origin_check)
     return plan
 
 
@@ -730,7 +886,7 @@ def _comparison_decision(parent, snapshot, subject, kind):
         return None
     requested = list(parent.get('selected', [None, None]))
     if kind is None:
-        if not comparison_pending_file(parent):
+        if not comparison_supports_json(parent):
             return None
     elif subject in subjects:
         index = subjects.index(subject)
@@ -837,6 +993,10 @@ def capture(store, db, sid, request, *, repeat=False, before=2**63 - 1, named_pa
             UNION ALL SELECT 1 FROM autonomous_goals WHERE session_id=?
             UNION ALL SELECT 1 FROM task_runs WHERE session_id=? LIMIT 1''', (sid, sid, sid, sid)).fetchone()):
         return None
+    if not repeat and paired_handoff_export.source(request):
+        return paired_handoff_export.capture(db, sid, request, before)
+    if not repeat and current_handoff_context.requested_fields(request):
+        return current_handoff_context.capture_local(db, sid, request, before)
     if not repeat and schedule_lookup.parse(request):
         return schedule_lookup.capture(db, sid, before, request)
     if not repeat and schedule_intent.parse(request):
@@ -849,11 +1009,15 @@ def capture(store, db, sid, request, *, repeat=False, before=2**63 - 1, named_pa
         return schedule_confirmation.capture(db, sid, before, request)
     if not repeat and schedule_updates.matches(request):
         return schedule_updates.capture(db, sid, before, request)
+    if not repeat and current_chat_field.named_revision(request):
+        return current_chat_field.capture_named_revision(db, sid, request, before)
     if not repeat and (policy := current_chat_field.structured_read_policy(request)):
         return current_chat_field.capture(db, sid, request, before, policy=policy)
     if not repeat and (policy := current_chat_field.update_policy(request)):
-        plan = current_chat_field.capture(db, sid, request, before, policy=policy)
+        plan = current_chat_field.capture_update(db, sid, request, before, policy)
         if plan is not None:
+            return plan
+        if policy == current_chat_field.JSON_REPLY_POLICY and (plan := current_handoff_reply.capture(db, sid, request, before)):
             return plan
     if not repeat and (current_chat_field.matches(request) or current_chat_field.followup_field(request)):
         return current_chat_field.capture(db, sid, request, before)
@@ -861,6 +1025,8 @@ def capture(store, db, sid, request, *, repeat=False, before=2**63 - 1, named_pa
         return line
     if not repeat and (fields := personal_handoff(request)):
         return _capture_personal_handoff(db, request, fields, _tip(db))
+    if not repeat and (pair := _personal_pair(request)):
+        return _capture_personal_pair(db, sid, request, before, _tip(db), pair)
     if not repeat and (contract := personal_format_delivery.parse(request)):
         return _capture_personal_format(db, sid, request, before, _tip(db), contract)
     if not repeat and (plan := personal_format_delivery.capture_reply(db, sid, request, before)):
@@ -902,6 +1068,8 @@ def capture(store, db, sid, request, *, repeat=False, before=2**63 - 1, named_pa
         plan.update(policy=_LOCAL_SCOPE_POLICY, source_message_id=record['source']['message_id'] if record else None)
     elif personal:
         plan['policy'] = _PERSONAL_JSON_POLICY if _PERSONAL_JSON.fullmatch(request) else _PERSONAL_POLICY
+    if any('rebound_at' in candidate for candidate in records):
+        plan[_REBOUND_ORDER] = _CONFIRMATION_ORDER
     return plan
 
 
@@ -921,25 +1089,33 @@ def _comparison_value(item, correction, *, can_select=False, render=None):
     return render(value) if render is not None else value
 
 
-def comparison_json(plan):
+def _comparison_json_rows(plan):
     snapshot = comparison_snapshot(plan)
-    if snapshot.get('policy') != _COMPARISON_JSON or plan.get('changed'):
-        return None
+    if snapshot.get('policy') != _COMPARISON_JSON:
+        return []
     names = comparison_question(snapshot['request'])
     selected = plan.get('selected', (None, None))
+    changed = _comparison_changed(plan)
     rows = []
     for index, (subject, field, _) in enumerate(_comparison_requests(names)):
         kind = selected[index]
-        if kind is None:
-            correction = snapshot['corrections'][index]
-            item = snapshot['items'][index]
-            if correction and (correction['state'] != 'found' or item['state'] == 'ambiguous'
-                               or _selectable_conflict(snapshot, index)):
-                return None
-            kind = '本對話更正' if correction else '獨立紀錄'
-        current = _comparison_source(snapshot, index, kind)
+        item = snapshot['items'][index]
+        correction = snapshot['corrections'][index]
+        row = {'subject': subject, 'field': field, 'value': None, 'source': None}
+        if subject in changed:
+            state = 'source_changed'
+        elif kind is None and correction and correction['state'] != 'found':
+            state = correction['state']
+        elif kind is None and _selectable_conflict(snapshot, index):
+            state = 'choice_required'
+        else:
+            state = 'ambiguous' if kind is None and item['state'] == 'ambiguous' else None
+        kind = kind or ('本對話更正' if correction else '獨立紀錄')
+        current = _comparison_source(snapshot, index, kind) if state is None else None
         if current is None:
-            return None
+            row['state'] = state or item['state']
+            rows.append(row)
+            continue
         record = current['record']
         reference = {'kind': 'chat_correction' if kind == '本對話更正' else 'independent',
                      'id': record['id'], 'revision': record['revision']}
@@ -947,11 +1123,60 @@ def comparison_json(plan):
             reference['message_id'] = current['source_message_id']
             if current['training_only']:
                 reference['training_only'] = True
-        rows.append({'subject': subject, 'field': field, 'value': current['answer'], 'source': reference})
-    return json.dumps(rows, ensure_ascii=False, indent=2)
+        rows.append({**row, 'value': current['answer'], 'source': reference})
+    return rows
+
+
+def comparison_json(plan):
+    rows = _comparison_json_rows(plan)
+    if rows and all(row['source'] is not None for row in rows):
+        return json.dumps(rows, ensure_ascii=False, indent=2)
+
+
+def comparison_partial_json(plan):
+    rows = _comparison_json_rows(plan)
+    if 0 < sum(row['source'] is not None for row in rows) < len(rows):
+        return json.dumps(rows, ensure_ascii=False, indent=2)
+
+
+def download_comparison_json(store, sid, answer_id):
+    return _download_comparison(store, sid, answer_id, comparison_json, '請選擇可下載的完整比較。')
+
+
+def download_comparison_partial(store, sid, answer_id):
+    return _download_comparison(store, sid, answer_id, comparison_partial_json, '請選擇一則仍有已核對欄位的待確認比較。')
+
+
+def _download_comparison(store, sid, answer_id, render, unavailable):
+    from .chat_history import assert_active
+
+    sid = session_id(sid)
+    before = 2**63 - 1
+    if not 0 < answer_id < before:
+        raise ValueError(unavailable)
+    with store.connect() as db:
+        db.execute('BEGIN')
+        assert_active(db, sid)
+        plan = _comparison_parent(db, sid, answer_id, before, verify_reply=True)
+        if plan is None or (artifact := render(plan)) is None:
+            raise ValueError(unavailable)
+        snapshot = comparison_snapshot(plan)
+        request = snapshot['request']
+        current = _capture_scoped_comparison(store, db, sid, request, comparison_question(request), before, _tip(db))
+        policy, selected, changed = _comparison_decision(plan, current, None, None)
+        checked = {'policy': policy, 'snapshot': current, 'selected': selected, 'changed': changed}
+        if render(checked) != artifact:
+            raise ValueError('比較的來源已變更，請重新核對比較再下載。')
+        return artifact
 
 
 def output(plan):
+    if plan.get('policy') == current_handoff_context.LOCAL_POLICY:
+        return current_handoff_context.render(plan['scope'])
+    if plan.get('policy') in paired_handoff_export.POLICIES:
+        return paired_handoff_export.output(plan)
+    if plan.get('policy') == current_handoff_reply.POLICY:
+        return current_handoff_reply.output(plan)
     if plan.get('policy') in personal_format_delivery.POLICIES:
         return personal_format_delivery.output(plan)
     if plan.get('policy') == schedule_lookup.POLICY:
@@ -1017,7 +1242,18 @@ def output(plan):
     if plan.get('policy') == _LOCAL_SCOPE_POLICY and plan['state'] == 'missing':
         return '在這段對話裡找不到這個完整問題的確認答案。'
     if plan.get('policy') == _PERSONAL_HANDOFF_POLICY:
-        return json.dumps({item['key']: item['answer'] for item in plan['items']},
+        if _json_handoff(plan['request']):
+            return handoff_json_output(plan)
+        values = []
+        for item in plan['items']:
+            state = item['state']
+            value = item['answer'] if state == 'found' else _PERSONAL_MESSAGES.get(state) or _STATEMENTS[state]
+            values.append(f'{item["key"]} · {value}')
+        return '\n'.join(values)
+    if plan.get('policy') == _PERSONAL_PAIR_POLICY:
+        pair = _personal_pair(plan['request'])
+        _, _, _, value = named_setting_read.confirmed_value(plan['named'])
+        return json.dumps({pair['own']: plan['own']['answer'], pair['peer']: value},
                           ensure_ascii=False, separators=(',', ':'))
     if plan.get('policy') == _PERSONAL_JSON_POLICY:
         delivery = _PERSONAL_JSON.fullmatch(plan['request'])
@@ -1066,6 +1302,8 @@ def _validate_comparison(plan, delivered, question):
     keys = {'policy', 'request', 'through', 'items'}
     if plan['policy'] in _SCOPED_COMPARISONS:
         keys.add('corrections')
+        if plan.get(_REBOUND_ORDER) == _CONFIRMATION_ORDER:
+            keys.add(_REBOUND_ORDER)
     if (set(plan) != keys or plan['request'] != question or not names
             or _comparison_requests_json(question) != (plan['policy'] == _COMPARISON_JSON)
             or type(through) is not int or not 0 <= through < 2**63
@@ -1118,6 +1356,27 @@ def _validate_comparison_reply(plan, delivered, question):
         raise ValueError('比較補答的來源紀錄不符。') from exc
 
 
+def _validate_personal_item(item, key, topic):
+    error = '個人設定交接的欄位、來源或保存結果不符。'
+    if (not isinstance(item, dict) or set(item) != {'key', 'topic', 'state', 'record', 'answer'}
+            or (item['key'], item['topic']) != (key, topic)):
+        raise ValueError(error)
+    state, record, answer = item['state'], item['record'], item['answer']
+    if state in ('found', 'withdrawn'):
+        if (not isinstance(record, dict) or set(record) != {'id', 'revision', 'fingerprint'}
+                or not isinstance(record['id'], str) or not re.fullmatch('[0-9a-f]{32}', record['id'])
+                or type(record['revision']) is not int or record['revision'] < 1
+                or not isinstance(record['fingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', record['fingerprint'])):
+            raise ValueError(error)
+    elif state not in ('missing', 'ambiguous') or record is not None:
+        raise ValueError(error)
+    if state == 'found':
+        if not isinstance(answer, str) or not 1 <= len(answer) <= 2000:
+            raise ValueError(error)
+    elif answer is not None:
+        raise ValueError(error)
+
+
 def _validate_personal_handoff(plan, delivered, question):
     error = '個人設定交接的欄位、來源或保存結果不符。'
     fields = personal_handoff(question)
@@ -1127,24 +1386,49 @@ def _validate_personal_handoff(plan, delivered, question):
             or not isinstance(items, list) or len(items) != len(fields)):
         raise ValueError(error)
     for (key, topic), item in zip(fields, items, strict=True):
-        if (not isinstance(item, dict) or set(item) != {'key', 'topic', 'state', 'record', 'answer'}
-                or (item['key'], item['topic']) != (key, topic)):
-            raise ValueError(error)
-        state, record, answer = item['state'], item['record'], item['answer']
-        if state in ('found', 'withdrawn'):
-            if (not isinstance(record, dict) or set(record) != {'id', 'revision', 'fingerprint'}
-                    or not isinstance(record['id'], str) or not re.fullmatch('[0-9a-f]{32}', record['id'])
-                    or type(record['revision']) is not int or record['revision'] < 1
-                    or not isinstance(record['fingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', record['fingerprint'])):
-                raise ValueError(error)
-        elif state not in ('missing', 'ambiguous') or record is not None:
-            raise ValueError(error)
-        if state == 'found':
-            if not isinstance(answer, str) or not 1 <= len(answer) <= 2000:
-                raise ValueError(error)
-        elif answer is not None:
-            raise ValueError(error)
+        _validate_personal_item(item, key, topic)
     if output(plan) != delivered:
+        raise ValueError(error)
+
+
+def validate_handoff_reply(plan, delivered, question):
+    match = personal_format_delivery.reply(question)
+    fields = personal_handoff(plan['opening']) if asks_handoff_missing(plan.get('opening')) else None
+    expected = {'policy', 'request', 'opening', 'through', 'items', 'fills', 'state', 'question_id'}
+    if (set(plan) != expected or plan['request'] != question or not fields or not match or match.value is None
+            or type(plan['through']) is not int or not 0 <= plan['through'] < 2**63
+            or type(plan['question_id']) is not int or plan['question_id'] < 1
+            or not isinstance(plan['items'], list) or len(plan['items']) != len(fields)
+            or not isinstance(plan['fills'], list) or not 1 <= len(plan['fills']) <= len(fields)):
+        raise ValueError(personal_format_delivery.ERROR)
+    for (key, topic), item in zip(fields, plan['items'], strict=True):
+        _validate_personal_item(item, key, topic)
+    valid_keys = {key for key, _ in fields}
+    previous_id = 0
+    for fill in plan['fills']:
+        if (not isinstance(fill, dict) or set(fill) != {'key', 'id', 'value'} or not isinstance(fill['key'], str)
+                or fill['key'] not in valid_keys or type(fill['id']) is not int or not previous_id < fill['id'] < 2**63
+                or not personal_format_delivery._usable_value(fill['value'])):
+            raise ValueError(personal_format_delivery.ERROR)
+        valid_keys.remove(fill['key'])
+        previous_id = fill['id']
+    last = plan['fills'][-1]
+    if ((last['key'], last['value']) != (match.scope, match.value) or plan['question_id'] >= last['id']
+            or plan['state'] != ('pending' if pending_handoff_item(plan) else 'found')
+            or handoff_json_output(plan) != delivered):
+        raise ValueError(personal_format_delivery.ERROR)
+
+
+def _validate_personal_pair(plan, delivered, question):
+    error = '並列的個人與具名設定和原始要求或來源不符。'
+    pair = _personal_pair(question)
+    if (pair is None or set(plan) != {'policy', 'request', 'through', 'own', 'named'} or plan['request'] != question
+            or type(plan['through']) is not int or not 0 <= plan['through'] < 2**63):
+        raise ValueError(error)
+    topic = 'training' if pair['field'].startswith('訓練') else 'tone'
+    _validate_personal_item(plan['own'], pair['own'], topic)
+    if (not isinstance(plan['named'], dict) or plan['named'].get('request') != _paired_named_request(pair)
+            or output(plan) != delivered):
         raise ValueError(error)
 
 
@@ -1154,8 +1438,20 @@ def validate(receipt, delivered, question):
         fields = {'request', 'through', 'record', 'state', 'answer'}
         if isinstance(plan, dict):
             policy = plan.get('policy')
+            if policy == current_handoff_context.LOCAL_POLICY:
+                current_handoff_context.validate_local(plan, delivered, question)
+                return receipt
+            if policy in paired_handoff_export.POLICIES:
+                paired_handoff_export.validate(plan, delivered, question)
+                return receipt
+            if policy == current_handoff_reply.POLICY:
+                current_handoff_reply.validate(plan, delivered, question)
+                return receipt
             if policy == _PERSONAL_HANDOFF_POLICY:
                 _validate_personal_handoff(plan, delivered, question)
+                return receipt
+            if policy == _PERSONAL_PAIR_POLICY:
+                _validate_personal_pair(plan, delivered, question)
                 return receipt
             if policy in personal_format_delivery.POLICIES:
                 personal_format_delivery.validate(plan, delivered, question)
@@ -1234,6 +1530,8 @@ def validate(receipt, delivered, question):
             expected = fields if policy is None else fields | {'policy', 'training_only'}
             if policy in _SCOPED_POLICIES:
                 expected |= {'sources', 'scope'}
+            if policy in _REBOUND_POLICIES and plan.get(_REBOUND_ORDER) == _CONFIRMATION_ORDER:
+                expected.add(_REBOUND_ORDER)
             if policy == _REPEAT_POLICY:
                 expected |= {'repeat_anchor'}
                 if (not repeat_question(question) or plan.get('scope') != 'here'
@@ -1305,9 +1603,16 @@ def _comparison_correction_matches(record, saved):
 
 def validate_origin(db, sid, user_message_id, plan):
     policy = plan.get('policy')
+    if policy == current_handoff_context.LOCAL_POLICY:
+        return current_handoff_context.validate_local_origin(db, sid, user_message_id, plan)
+    if policy in paired_handoff_export.POLICIES:
+        return paired_handoff_export.validate_origin(db, sid, user_message_id, plan)
+    if policy == current_handoff_reply.POLICY:
+        return current_handoff_reply.validate_origin(db, sid, user_message_id, plan)
     if policy in personal_format_delivery.REPLY_POLICIES:
+        previous_fills = len(plan['fills']) - 1 if policy == personal_format_delivery.HANDOFF_REPLY_POLICY else None
         if personal_format_delivery.capture_reply(db, sid, plan['request'], user_message_id,
-                                                   through=plan.get('through')) != plan:
+                                                  through=plan.get('through'), previous_fills=previous_fills) != plan:
             raise ValueError(personal_format_delivery.ERROR)
         return
     if policy in personal_format_delivery.OPENING_POLICIES:
@@ -1323,6 +1628,13 @@ def validate_origin(db, sid, user_message_id, plan):
         if (not fields or plan['through'] > _tip(db)
                 or _capture_personal_handoff(db, plan['request'], fields, plan['through']) != plan):
             raise ValueError('個人設定交接與當時確認的來源不符。')
+        return
+    if policy == _PERSONAL_PAIR_POLICY:
+        request, through = plan['request'], plan['through']
+        pair = _personal_pair(request)
+        if (pair is None or through > _tip(db)
+                or _capture_personal_pair(db, sid, request, user_message_id, through, pair) != plan):
+            raise ValueError('並列的個人或具名設定來源已變更。')
         return
     if policy == schedule_lookup.POLICY:
         return schedule_lookup.validate_origin(db, sid, user_message_id, plan)
@@ -1354,13 +1666,14 @@ def validate_origin(db, sid, user_message_id, plan):
     if policy in (_COMPARISON_POLICY, *_SCOPED_COMPARISONS):
         request, through = plan['request'], plan['through']
         names = comparison_question(request)
-        independent = {key: value for key, value in plan.items() if key != 'corrections'}
+        independent = {key: value for key, value in plan.items() if key not in ('corrections', _REBOUND_ORDER)}
         independent['policy'] = _COMPARISON_POLICY
         if through > _tip(db) or _capture_comparison(db, request, names, through) != independent:
             raise ValueError('比較的確認答案與當時保存的來源不符。')
         if policy in _SCOPED_COMPARISONS:
             first, second, field = names
-            records = _scoped_named_records(db, sid, (first, second), field, user_message_id, through)
+            records = _scoped_named_records(db, sid, (first, second), field, user_message_id, through,
+                                            order=_saved_order(plan))
             if not all(_comparison_correction_matches(record, saved)
                        for record, saved in zip(records, plan['corrections'])):
                 raise ValueError('比較的確認答案與當時保存的對話更正不符。')
@@ -1379,12 +1692,13 @@ def validate_origin(db, sid, user_message_id, plan):
     question = plan['request'] if policy == _REPEAT_POLICY else lookup_question(plan['request'])
     personal = personal_question(plan['request']) if policy in _PERSONAL_POLICIES else None
     records = _matching_records(db, question, plan['through'],
-                                include_rebound=policy in (_REBOUND_POLICY, _REPEAT_POLICY, _LOCAL_SCOPE_POLICY), personal=personal)
+                                include_rebound=policy in _REBOUND_POLICIES, personal=personal)
     if policy in _SCOPED_POLICIES:
         records = list(records)
         scopes = plan['sources']
         record, scope = (_personal_record(records) if personal else
-                         _scoped_record(records, scopes, sid, local_only=policy == _LOCAL_SCOPE_POLICY))
+                         _scoped_record(records, scopes, sid, local_only=policy == _LOCAL_SCOPE_POLICY,
+                                        order=_saved_order(plan)))
         if (scope != plan['scope'] or (record is None and scope != plan['state'])
                 or not _scope_sources_match(db, records, scopes)):
             raise ValueError('確認答案與當時保存的對話來源不符。')
@@ -1412,6 +1726,12 @@ def validate_origin(db, sid, user_message_id, plan):
 
 def still_current(store, db, sid, plan, user_message_id):
     policy = plan.get('policy')
+    if policy == current_handoff_context.LOCAL_POLICY:
+        return current_handoff_context.local_still_current(db, sid, user_message_id, plan)
+    if policy in paired_handoff_export.POLICIES:
+        return paired_handoff_export.capture(db, sid, plan['request'], user_message_id) == plan
+    if policy == current_handoff_reply.POLICY:
+        return current_handoff_reply.still_current(db, sid, user_message_id, plan)
     if policy in personal_format_delivery.REPLY_POLICIES:
         current = personal_format_delivery.capture_reply(db, sid, plan['request'], user_message_id)
         if current is not None and 'through' in plan:
@@ -1425,6 +1745,10 @@ def still_current(store, db, sid, plan, user_message_id):
     if policy == _PERSONAL_HANDOFF_POLICY:
         fields = personal_handoff(plan['request'])
         return bool(fields and _capture_personal_handoff(db, plan['request'], fields, _tip(db))['items'] == plan['items'])
+    if policy == _PERSONAL_PAIR_POLICY:
+        request = plan['request']
+        current = _capture_personal_pair(db, sid, request, user_message_id, _tip(db), _personal_pair(request))
+        return {**current, 'through': plan['through']} == plan
     if policy == schedule_confirmation.POLICY:
         return schedule_confirmation.still_current(db, sid, user_message_id, plan)
     if policy == schedule_versions.POLICY:
