@@ -372,6 +372,8 @@ def begin(store, sid, run_id, question, context, retry=None, draft=None, *, conf
             source = previous_reply.capture_scope(db, sid, uid, context)
             if retry and field == previous_reply.LINES_FIELD and context.get(field) != source:
                 raise ValueError('重試所指的訊息原文已變更，請重新指定。')
+            if retry and field == previous_reply.TURN_FIELD and context.get(field) != source:
+                raise ValueError('重試所指的上一輪問答已變更，請重新指定。')
             context[field] = source
         if context.get('response_mode') == previous_reply.COPY_MODE:
             context[previous_reply.COPY_FIELD] = previous_reply.capture_copy(db, sid, uid, question)

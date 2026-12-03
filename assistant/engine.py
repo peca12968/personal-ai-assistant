@@ -613,7 +613,7 @@ class Assistant:
             raise ValueError('本機遊戲使用文字設定，請先取消圖片選取。')
         if tool_plan is not None and image_metadata:
             raise ValueError('工具工作使用本輪文字，請先取消圖片選取。')
-        if scoped_chat and image_metadata and (previous_reply.requested_scope(question) == previous_reply.LINES_SCOPE
+        if scoped_chat and image_metadata and (previous_reply.requested_scope(question) in (previous_reply.LINES_SCOPE, previous_reply.TURN_SCOPE)
                                               or previous_reply.numbered_copy_matches(question)
                                               or chat_message_compare.matches(question, store=self.store, sid=sid)):
             raise ValueError('本輪只使用指定訊息的原文，請先取消圖片選取。')
@@ -722,6 +722,9 @@ class Assistant:
         else:
             context = (previous_reply.prepare(self.engine, question)
                        if self.allow_local_evidence and self.allow_local_calculation and not image_metadata else None)
+            if (retry and context is not None and context.get('context_scope') == previous_reply.TURN_SCOPE
+                    and previous.get('context_scope') != previous_reply.TURN_SCOPE):
+                context = None  # Keep the route of older attempts created before this scope was supported.
             if context is None:
                 context = self.prepare_context(sid, question, exclude_message_id=retry['user_message_id'] if retry else None)
             if (self.allow_local_evidence and not image_metadata and is_iis_chat(context)
@@ -783,6 +786,10 @@ class Assistant:
                 if previous.get('context_scope') != previous_reply.LINES_SCOPE or previous_reply.LINES_FIELD not in previous:
                     raise ValueError('原回答沒有可核對的指定訊息行，請重新送出。')
                 context[previous_reply.LINES_FIELD] = previous[previous_reply.LINES_FIELD]
+            if context.get('context_scope') == previous_reply.TURN_SCOPE:
+                if previous.get('context_scope') != previous_reply.TURN_SCOPE or previous_reply.TURN_FIELD not in previous:
+                    raise ValueError('原回答沒有可核對的上一輪問答，請重新送出。')
+                context[previous_reply.TURN_FIELD] = previous[previous_reply.TURN_FIELD]
             selection = previous.get('autonomous_goals', {}).get('reference', {}).get('selection')
             if selection and selection != context.get('autonomous_goals', {}).get('reference', {}).get('selection'):
                 raise ValueError('重試所需的候選工作已變更，請重新查詢。')

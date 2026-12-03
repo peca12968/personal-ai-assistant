@@ -748,7 +748,7 @@ def answer_source(context, *, message_id=None):
     if context.get('context_scope') == previous_reply.LINES_SCOPE:
         if label := previous_reply.numbered_source_label(context.get(previous_reply.LINES_FIELD)):
             detail = '\n'.join(filter(None, (detail, label)))
-    if context.get('context_scope') in (previous_reply.SELECTED_SCOPE, *previous_reply.PAIR_SCOPES):
+    if context.get('context_scope') in (previous_reply.SELECTED_SCOPE, *previous_reply.TWO_MESSAGE_SCOPES):
         source = previous_reply.pair_sources(context)
         items = source if isinstance(source, list) else [source]
         ids = [f'#{item["message_id"]}' for item in items if isinstance(item, dict)

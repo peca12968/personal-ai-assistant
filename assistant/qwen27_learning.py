@@ -274,11 +274,13 @@ def missing_evaluation_source(question, case=None):
     scope = previous_reply.requested_scope(question)
     history = {role for role, _ in learning_draft.history_messages(case)} if case is not None else set()
     if (scope == previous_reply.SCOPE and 'assistant' in history
-            or scope == previous_reply.USER_SCOPE and 'user' in history):
+            or scope == previous_reply.USER_SCOPE and 'user' in history
+            or scope == previous_reply.TURN_SCOPE and _last_complete_turn(case) is not None):
         return None
     prior = {previous_reply.SCOPE: '上一則助理回答', previous_reply.USER_SCOPE: '上一則使用者訊息',
              previous_reply.SELECTED_SCOPE: '指定的歷史訊息', previous_reply.PAIR_SCOPE: '指定的歷史訊息',
              previous_reply.LINES_SCOPE: '指定的歷史訊息行',
+             previous_reply.TURN_SCOPE: '上一輪已完成的問答',
              previous_reply.CONTINUED_SCOPE: '上一輪比較的來源'}
     if scope in prior:
         return prior[scope]
@@ -368,10 +370,33 @@ def check_model_cases(items, suite, *, holdouts=1, probe_dir=None, recall_policy
         probe_evaluation_routes(probe_dir, cases)
 
 
+def _last_complete_turn(case):
+    turns = learning_draft.history_turns(case) if case is not None else ()
+    if turns and all(turns[-1][role].strip() for role in learning_draft.HISTORY_ROLES):
+        return turns[-1]
+
+
+class _LearningEvaluationEngine(WebChatEngine):
+    # Resolve the saved turn inside the isolated evaluation chat.
+    evaluates_completed_turn = True
+
+
 def evaluation_session(store, case):
+    from . import answer_runs, previous_reply
+    from .context import make_context
+
     sid = store.new_session()
-    for role, text in learning_draft.history_messages(case):
+    history = learning_draft.history_messages(case)
+    pair = _last_complete_turn(case) if previous_reply.requested_scope(case['prompt']) == previous_reply.TURN_SCOPE else None
+    earlier_messages = history if pair is None else history[:-2]
+    for role, text in earlier_messages:
         store.add_message(sid, role, text)
+    if pair is not None:
+        context = make_context(pair['user'], [], [])
+        run_id = uuid.uuid4().hex
+        with answer_runs.lease(store, run_id):
+            answer_runs.begin(store, sid, run_id, pair['user'], context)
+            answer_runs.finish(store, run_id, pair['assistant'], context, [])
     return sid
 
 
@@ -473,7 +498,7 @@ def probe_evaluation_routes(data_dir, cases, *, description=None, cancel=None):
 
     with TemporaryDirectory(dir=data_dir, prefix='evaluation-route-') as work, observe_evaluation_stages(lambda stage: None):
         isolated = DisposableStore(Path(work) / 'assistant.sqlite3')
-        driver = DailyAssistant(isolated, WebChatEngine(RouteProbe()))
+        driver = DailyAssistant(isolated, _LearningEvaluationEngine(RouteProbe()))
         with _evaluation_chat_admission(isolated, description) as check_admission:
             for label, case in cases:
                 if cancel is not None and cancel.is_set():
@@ -912,7 +937,7 @@ def process_job(path, phase, command, gate, *, gpu=False):
             except GpuLeaseBusy as exc:
                 raise batches.Stopped('微調開始前 GPU 正由其他工作使用。已保存底座驗收，可稍後續做微調。') from exc
             proof = stack.enter_context(fit_launch_ticket(path))
-        log = stack.enter_context((path / (phase + '.log')).open('wb'))
+        log = stack.enter_context((path / (phase + '.log')).open('w+b'))
         temporary = stack.enter_context(TemporaryDirectory(prefix=f'{phase}-tmp-', dir=path.resolve()))
         environment = {**os.environ, 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
                        'HF_HUB_DISABLE_PROGRESS_BARS': '1', 'PYTHONUTF8': '1',
@@ -935,10 +960,23 @@ def process_job(path, phase, command, gate, *, gpu=False):
                 raise CandidateUnavailable('fit_checkpoint_unverified', '微調檢查點與目前批次或本機環境不符。詳細原因保存在 fit.log。')
             if phase == 'fit' and process.returncode == qwen27_checkpoints.WRITE_INTERRUPTED_EXIT:
                 raise batches.Stopped('微調寫入未完成，已停止工作。下次續做會核對最後一次完整保存的進度。')
+            if phase == 'fit' and process.returncode == 1 and _fit_cuda_oom(log):
+                raise batches.Stopped('CUDA 可用顯存不足，微調已停止。釋放顯存後可續做同一批次。')
             if phase == 'convert' and process.returncode == qwen27_checkpoints.WRITE_INTERRUPTED_EXIT:
                 raise batches.Stopped(_CONVERSION_WRITE_INTERRUPTED)
             raise ValueError(f'{phase} 程序結束碼 {process.returncode}。詳細紀錄存於本機 {phase}.log。')
     gate.check()
+
+
+def _fit_cuda_oom(log):
+    try:
+        end = log.seek(0, os.SEEK_END)
+        log.seek(max(0, end - 8192))
+        final = log.read(8192).rstrip().rsplit(b'\n', 1)[-1]
+    except OSError:
+        return False
+    # Require the terminal typed exception, not a warning or earlier traceback line.
+    return re.match(rb'torch(?:\.cuda)?\.OutOfMemoryError: CUDA out of memory(?:[.: ]|$)', final) is not None
 
 
 def score(store, path, suite, gate, *, adapter=None, on_case=None, phase=None):
@@ -979,7 +1017,7 @@ def score(store, path, suite, gate, *, adapter=None, on_case=None, phase=None):
             def start_driver(database, scope):
                 isolated = Store(database)
                 admission = scope.enter_context(_evaluation_chat_admission(isolated, description))
-                return isolated, DailyAssistant(isolated, WebChatEngine(CheckedEngine())), admission
+                return isolated, DailyAssistant(isolated, _LearningEvaluationEngine(CheckedEngine())), admission
 
             if not matched:
                 isolated, driver, check_admission = start_driver(phase_dir / 'assistant.sqlite3', resources)

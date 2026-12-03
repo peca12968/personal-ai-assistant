@@ -2239,6 +2239,11 @@ class Qwen27Engine:
                 scoped = {'原文': source['content'], '訊息編號': source['message_id'], '要求': context['current_request']}
                 return [{'role': 'system', 'content': previous_reply.LINES_GUIDANCE},
                         {'role': 'user', 'content': scoped_prompt_data(scoped)}]
+            if field == previous_reply.TURN_FIELD:
+                question, answer = previous_reply.pair_sources(context)
+                scoped = {'上一輪問題': question, '上一輪回答': answer, '本輪要求': context['current_request']}
+                return [{'role': 'system', 'content': previous_reply.TURN_GUIDANCE},
+                        {'role': 'user', 'content': scoped_prompt_data(scoped)}]
             if context.get('context_scope') in previous_reply.PAIR_SCOPES:
                 scoped = {'來源': previous_reply.pair_sources(context), '要求': context['current_request']}
                 if field == previous_reply.CONTINUED_FIELD:
